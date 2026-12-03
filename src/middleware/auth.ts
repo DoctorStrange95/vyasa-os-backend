@@ -27,11 +27,22 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const token = header.slice(7);
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
-    req.user = payload;
+    req.user = { ...payload, clinicId: effectiveClinicId(payload) };
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired token' });
   }
+}
+
+// A user with no clinic of their own used to carry clinicId ''. Because the
+// data queries compare `clinic_id = ${clinicId}`, every such user matched every
+// other one's rows — so independent solo doctors could read each other's
+// patients. Falling back to a per-user value puts each of them in their own
+// bucket, while doctors sharing a real clinic_id still share data as intended.
+// Done here so every route is covered, including any added later.
+export function effectiveClinicId(payload: AuthPayload): string {
+  const id = (payload.clinicId ?? '').trim();
+  return id === '' ? `solo_${payload.userId}` : id;
 }
 
 export function requireSuperAdmin(req: Request, res: Response, next: NextFunction) {

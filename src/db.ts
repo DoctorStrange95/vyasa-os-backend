@@ -856,6 +856,51 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read, created_at DESC)`;
 
+  // ── Backfill: rescue rows stranded on an empty clinic_id ───────────────────
+  // A user with no clinic of their own carried clinicId '' in their JWT, so
+  // their records were written with clinic_id = '' — and every such user's
+  // queries then matched every other one's rows. requireAuth now substitutes a
+  // per-user 'solo_<id>' bucket, which would leave these older rows orphaned,
+  // so re-home each one to its owning doctor using that same scheme.
+  // Idempotent: once a row has a real clinic_id it is never touched again.
+  const strandedPatients = await sql`
+    UPDATE patients p
+    SET clinic_id = COALESCE(NULLIF(u.clinic_id, ''), 'solo_' || u.id)
+    FROM users u
+    WHERE p.attending_doctor_id = u.id
+      AND (p.clinic_id IS NULL OR p.clinic_id = '')
+    RETURNING p.id
+  `;
+  const strandedRx = await sql`
+    UPDATE prescriptions r
+    SET clinic_id = COALESCE(NULLIF(u.clinic_id, ''), 'solo_' || u.id)
+    FROM users u
+    WHERE r.doctor_id = u.id
+      AND (r.clinic_id IS NULL OR r.clinic_id = '')
+    RETURNING r.id
+  `;
+  const strandedVisits = await sql`
+    UPDATE visits v
+    SET clinic_id = COALESCE(NULLIF(u.clinic_id, ''), 'solo_' || u.id)
+    FROM users u
+    WHERE v.doctor_id = u.id
+      AND (v.clinic_id IS NULL OR v.clinic_id = '')
+    RETURNING v.id
+  `;
+  const strandedLabs = await sql`
+    UPDATE lab_orders l
+    SET clinic_id = COALESCE(NULLIF(u.clinic_id, ''), 'solo_' || u.id)
+    FROM users u
+    WHERE l.doctor_id = u.id
+      AND (l.clinic_id IS NULL OR l.clinic_id = '')
+    RETURNING l.id
+  `;
+  const stranded = strandedPatients.length + strandedRx.length + strandedVisits.length + strandedLabs.length;
+  if (stranded > 0) {
+    console.log(`   ↳ re-homed ${stranded} row(s) off empty clinic_id ` +
+      `(patients ${strandedPatients.length}, rx ${strandedRx.length}, visits ${strandedVisits.length}, labs ${strandedLabs.length})`);
+  }
+
   console.log('✅ DB migrations complete');
 }
 

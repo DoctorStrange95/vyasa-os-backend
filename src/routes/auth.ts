@@ -109,9 +109,13 @@ router.post('/register', async (req: Request, res: Response) => {
     `;
   }
 
-  // Auto-create a default clinic for clinic_admin
+  // Auto-create a default clinic for anyone who owns their own practice.
+  // Solo doctors previously kept a NULL clinic_id, which became '' in the JWT.
+  // Because the data queries matched `clinic_id = ''`, every independent solo
+  // doctor shared a single bucket and could read the others' patients. Giving
+  // each practice owner their own clinic keeps them isolated.
   let clinicId = user.clinic_id as string | null;
-  if (effectiveRole === 'clinic_admin' && !clinicId) {
+  if ((effectiveRole === 'clinic_admin' || effectiveRole === 'doctor') && !clinicId) {
     clinicId = `clinic_${user.id}`;
     const clinicName = `${name}'s Clinic`;
     await sql`
