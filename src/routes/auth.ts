@@ -115,7 +115,12 @@ router.post('/register', async (req: Request, res: Response) => {
   // doctor shared a single bucket and could read the others' patients. Giving
   // each practice owner their own clinic keeps them isolated.
   let clinicId = user.clinic_id as string | null;
-  if ((effectiveRole === 'clinic_admin' || effectiveRole === 'doctor') && !clinicId) {
+  // Someone joining an existing clinic must not be handed a clinic of their
+  // own — they belong to the inviter's, and receive it when approved.
+  const joiningExistingClinic = invitedByUserId != null || !!clinicIds;
+  const ownsTheirPractice = effectiveRole === 'clinic_admin'
+    || (effectiveRole === 'doctor' && !joiningExistingClinic);
+  if (ownsTheirPractice && !clinicId) {
     clinicId = `clinic_${user.id}`;
     const clinicName = `${name}'s Clinic`;
     await sql`
@@ -129,6 +134,16 @@ router.post('/register', async (req: Request, res: Response) => {
       VALUES (${user.id}, ${name}, ${clinicName})
       ON CONFLICT DO NOTHING
     `;
+  }
+
+  // Nobody leaves registration without a tenant of their own. Invited staff
+  // hold this personal bucket only until a clinic owner approves them, at
+  // which point their records move into that clinic. Storing it, rather than
+  // leaving NULL and deriving it per request, means the database itself can
+  // never put two doctors in one unassigned bucket again.
+  if (!clinicId) {
+    clinicId = `solo_${user.id}`;
+    await sql`UPDATE users SET clinic_id = ${clinicId} WHERE id = ${user.id}`;
   }
 
   const payload: AuthPayload = {

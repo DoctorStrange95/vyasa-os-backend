@@ -856,6 +856,51 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read, created_at DESC)`;
 
+  // ── Backfill: every practising user gets a tenant id ──────────────────────
+  // Runs before the row-level backfill below, so rescued records are filed
+  // under the clinic their owner ends up with rather than a placeholder.
+  //   1. approved staff inherit the clinic of whoever invited them
+  //   2. practice owners (solo doctors, clinic admins) get a clinic of their own
+  //   3. anyone still unassigned gets a personal bucket, so no two users ever
+  //      share the empty one again
+  // Pending invitees stay in their own bucket until a clinic owner approves
+  // them, at which point staff.approve carries their records across.
+  const inherited = await sql`
+    UPDATE users s SET clinic_id = o.clinic_id
+    FROM users o
+    WHERE (s.clinic_id IS NULL OR s.clinic_id = '')
+      AND s.invited_by_user_id = o.id
+      AND o.clinic_id IS NOT NULL AND o.clinic_id <> ''
+      AND s.approval_status = 'approved'
+    RETURNING s.id
+  `;
+  await sql`
+    INSERT INTO clinics (id, owner_id, name, address, fee, max_patients)
+    SELECT 'clinic_' || u.id, u.id, concat(u.name, ' Clinic'), '', 200, 30
+    FROM users u
+    WHERE (u.clinic_id IS NULL OR u.clinic_id = '')
+      AND u.role IN ('clinic_admin', 'doctor')
+      AND u.invited_by_user_id IS NULL
+    ON CONFLICT DO NOTHING
+  `;
+  const owners = await sql`
+    UPDATE users SET clinic_id = 'clinic_' || id
+    WHERE (clinic_id IS NULL OR clinic_id = '')
+      AND role IN ('clinic_admin', 'doctor')
+      AND invited_by_user_id IS NULL
+    RETURNING id
+  `;
+  const personal = await sql`
+    UPDATE users SET clinic_id = 'solo_' || id
+    WHERE (clinic_id IS NULL OR clinic_id = '')
+      AND role <> 'patient'
+    RETURNING id
+  `;
+  if (inherited.length || owners.length || personal.length) {
+    console.log(`   \u21b3 assigned tenant ids: ${inherited.length} inherited, ` +
+      `${owners.length} practice owner(s), ${personal.length} personal bucket(s)`);
+  }
+
   // ── Backfill: rescue rows stranded on an empty clinic_id ───────────────────
   // A user with no clinic of their own carried clinicId '' in their JWT, so
   // their records were written with clinic_id = '' — and every such user's

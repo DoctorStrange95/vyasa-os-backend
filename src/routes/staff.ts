@@ -124,6 +124,10 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
   // Legacy registrations with no invite metadata: assign to this doctor's first clinic
   const assignClinic = matchedClinic ?? clinicIds[0];
 
+  // What bucket were they in before this approval?
+  const [before] = await sql`SELECT clinic_id FROM users WHERE id = ${targetId}`;
+  const prevClinic = (before?.clinic_id as string | null) ?? '';
+
   await sql`
     UPDATE users
     SET approval_status = 'approved',
@@ -132,6 +136,27 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
         approved_at = NOW()
     WHERE id = ${targetId}
   `;
+
+  // Anything they recorded while waiting for approval sits in their personal
+  // bucket. Carry it into the clinic they just joined, otherwise it would stay
+  // addressed to a tenant nobody queries and look like lost data.
+  // Only a personal bucket is moved: if they are transferring from another real
+  // clinic, that clinic's records stay with it rather than following the person.
+  const personalBuckets = [`solo_${targetId}`, `clinic_${targetId}`, ''];
+  if (prevClinic !== assignClinic && personalBuckets.includes(prevClinic)) {
+    const [p, v, r, l, vi] = await Promise.all([
+      sql`UPDATE patients      SET clinic_id = ${assignClinic} WHERE clinic_id = ${prevClinic} RETURNING id`,
+      sql`UPDATE visits        SET clinic_id = ${assignClinic} WHERE clinic_id = ${prevClinic} RETURNING id`,
+      sql`UPDATE prescriptions SET clinic_id = ${assignClinic} WHERE clinic_id = ${prevClinic} RETURNING id`,
+      sql`UPDATE lab_orders    SET clinic_id = ${assignClinic} WHERE clinic_id = ${prevClinic} RETURNING id`,
+      sql`UPDATE vitals        SET clinic_id = ${assignClinic} WHERE clinic_id = ${prevClinic} RETURNING id`,
+    ]);
+    const moved = { patients: p.length, visits: v.length, prescriptions: r.length, labs: l.length, vitals: vi.length };
+    const total = Object.values(moved).reduce((a, b) => a + b, 0);
+    if (total > 0) {
+      auditFromReq(req, 'staff.approve', 'user', String(targetId), { recordsMovedFrom: prevClinic, to: assignClinic, moved });
+    }
+  }
 
   auditFromReq(req, 'staff.approve', 'user', String(targetId), { clinicId: assignClinic });
   res.json({ ok: true, clinicId: assignClinic });
