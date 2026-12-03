@@ -901,6 +901,47 @@ export async function runMigrations() {
       `(patients ${strandedPatients.length}, rx ${strandedRx.length}, visits ${strandedVisits.length}, labs ${strandedLabs.length})`);
   }
 
+  // ── Backfill: recover rows whose doctor_id was never recorded ─────────────
+  // Visits and prescriptions saved by older builds sometimes stored only
+  // doctor_name, leaving doctor_id NULL. The read queries match on doctor_id,
+  // so those rows stayed invisible to the very doctor who wrote them even
+  // though the admin view (which also matches on name) counted them.
+  // Attribute them by name, but only where exactly one user bears that name,
+  // so an ambiguous name is left alone rather than handed to the wrong doctor.
+  // A leading "Dr." is ignored on both sides. Idempotent: once doctor_id is
+  // set the row no longer qualifies.
+  const namedVisits = await sql`
+    UPDATE visits v SET doctor_id = u.id
+    FROM users u
+    WHERE v.doctor_id IS NULL
+      AND v.doctor_name IS NOT NULL
+      AND regexp_replace(lower(trim(v.doctor_name)), '^dr\\.?\\s+', '')
+        = regexp_replace(lower(trim(u.name)),         '^dr\\.?\\s+', '')
+      AND (
+        SELECT COUNT(*) FROM users u2
+        WHERE regexp_replace(lower(trim(u2.name)), '^dr\\.?\\s+', '')
+            = regexp_replace(lower(trim(v.doctor_name)), '^dr\\.?\\s+', '')
+      ) = 1
+    RETURNING v.id
+  `;
+  const namedRx = await sql`
+    UPDATE prescriptions r SET doctor_id = u.id
+    FROM users u
+    WHERE r.doctor_id IS NULL
+      AND r.doctor_name IS NOT NULL
+      AND regexp_replace(lower(trim(r.doctor_name)), '^dr\\.?\\s+', '')
+        = regexp_replace(lower(trim(u.name)),         '^dr\\.?\\s+', '')
+      AND (
+        SELECT COUNT(*) FROM users u2
+        WHERE regexp_replace(lower(trim(u2.name)), '^dr\\.?\\s+', '')
+            = regexp_replace(lower(trim(r.doctor_name)), '^dr\\.?\\s+', '')
+      ) = 1
+    RETURNING r.id
+  `;
+  if (namedVisits.length || namedRx.length) {
+    console.log(`   \u21b3 recovered owner for ${namedVisits.length} visit(s) and ${namedRx.length} prescription(s) via doctor_name`);
+  }
+
   console.log('✅ DB migrations complete');
 }
 

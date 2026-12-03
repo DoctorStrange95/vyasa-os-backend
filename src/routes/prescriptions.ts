@@ -51,6 +51,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
     SELECT * FROM prescriptions
     WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
        OR clinic_id = ${clinicId}
+       OR doctor_id = ${userId}
     ORDER BY prescribed_at DESC
     LIMIT 1000
   `;

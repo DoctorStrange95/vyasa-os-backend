@@ -53,6 +53,7 @@ router.get('/', async (req: Request, res: Response) => {
     SELECT * FROM patients
     WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
        OR clinic_id = ${jwtClinicId}
+       OR attending_doctor_id = ${userId}
     ORDER BY created_at DESC
   `;
   const patients = rows.map(mapPatient);
@@ -71,6 +72,7 @@ router.get('/:id', async (req: Request, res: Response) => {
       AND (
         clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
         OR clinic_id = ${jwtClinicId}
+        OR attending_doctor_id = ${userId}
       )
   `;
   if (!p) { res.status(404).json({ error: 'Patient not found' }); return; }
