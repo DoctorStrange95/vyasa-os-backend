@@ -367,6 +367,14 @@ router.post('/email-logs', async (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// The list below is capped at 500 rows, so its length is not a count. Once
+// more than 500 emails had been sent the panel's "emails sent" badge froze at
+// 500 and looked as though sending had stopped. Report the real total here.
+router.get('/email-logs/count', async (_req: Request, res: Response) => {
+  const [r] = await sql`SELECT COUNT(*)::int AS total FROM email_logs`;
+  res.json({ total: r?.total ?? 0 });
+});
+
 router.get('/email-logs', async (_req: Request, res: Response) => {
   const rows = await sql`
     SELECT id, recipient_id, recipient_email, recipient_name, template_name, subject, sent_at
