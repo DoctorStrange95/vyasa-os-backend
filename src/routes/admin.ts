@@ -554,7 +554,10 @@ router.get('/analytics/features', async (_req: Request, res: Response) => {
              COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')     AS d1,
              COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')    AS d7,
              COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')   AS d30,
-             COUNT(DISTINCT user_id)                                           AS users
+             COUNT(DISTINCT user_id)                                           AS users,
+             COUNT(DISTINCT user_id) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')   AS users_d1,
+             COUNT(DISTINCT user_id) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')  AS users_d7,
+             COUNT(DISTINCT user_id) FILTER (WHERE created_at > NOW() - INTERVAL '30 days') AS users_d30
       FROM page_events
       GROUP BY event_type ORDER BY d30 DESC, total DESC LIMIT 80`;
     res.json(rows);
