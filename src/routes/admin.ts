@@ -118,7 +118,7 @@ router.get('/stats', async (_req: Request, res: Response) => {
            SUM(CASE WHEN role IN ('clinic_admin','doctor') THEN 1 ELSE 0 END) as doctors,
            SUM(CASE WHEN created_at > NOW() - INTERVAL '7 days' THEN 1 ELSE 0 END) as new_this_week
     FROM users WHERE role != 'superadmin'`;
-  const [patients] = await sql`SELECT COUNT(*) as total FROM patients`;
+  const [patients] = await sql`SELECT COUNT(*) as total FROM patients WHERE deleted_at IS NULL`;
   const [visits] = await sql`SELECT COUNT(*) as total FROM visits`;
   const [bookings] = await sql`
     SELECT COUNT(*) as total,
@@ -192,7 +192,7 @@ router.get('/doctors/overview', async (_req: Request, res: Response) => {
     ) v ON true
     LEFT JOIN (
       SELECT attending_doctor_id, COUNT(DISTINCT id) AS total_patients
-      FROM patients WHERE attending_doctor_id IS NOT NULL
+      FROM patients WHERE attending_doctor_id IS NOT NULL AND deleted_at IS NULL
       GROUP BY attending_doctor_id
     ) p ON p.attending_doctor_id = u.id
     LEFT JOIN (

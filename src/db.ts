@@ -856,6 +856,13 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read, created_at DESC)`;
 
+  // Soft delete for patients. A hard DELETE kept no memory of the deletion, so
+  // a device still holding a queued save simply re-created the patient (seen in
+  // production: create/delete/create every minute). Deleted rows stay, marked,
+  // so they can refuse resurrection and so other devices can learn of them.
+  await sql`ALTER TABLE patients ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
+
   // ── Backfill: every practising user gets a tenant id ──────────────────────
   // Runs before the row-level backfill below, so rescued records are filed
   // under the clinic their owner ends up with rather than a placeholder.

@@ -51,9 +51,12 @@ router.get('/', async (req: Request, res: Response) => {
   const jwtClinicId = req.user!.clinicId;
   const rows = await sql`
     SELECT * FROM patients
-    WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
-       OR clinic_id = ${jwtClinicId}
-       OR attending_doctor_id = ${userId}
+    WHERE (
+            clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+         OR clinic_id = ${jwtClinicId}
+         OR attending_doctor_id = ${userId}
+          )
+      AND deleted_at IS NULL
     ORDER BY created_at DESC
   `;
   const patients = rows.map(mapPatient);
@@ -62,6 +65,24 @@ router.get('/', async (req: Request, res: Response) => {
 });
 
 // ─── Single patient ───────────────────────────────────────────────────────────
+
+// Ids of patients this doctor's scope has deleted. Devices use this during
+// sync to drop their own copies — and any saves still queued for them — so a
+// deletion on one device actually takes effect on every other device.
+router.get('/deleted', async (req: Request, res: Response) => {
+  const userId = req.user!.userId;
+  const jwtClinicId = req.user!.clinicId;
+  const rows = await sql`
+    SELECT id FROM patients
+    WHERE deleted_at IS NOT NULL
+      AND (
+        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        OR clinic_id = ${jwtClinicId}
+        OR attending_doctor_id = ${userId}
+      )
+  `;
+  res.json(rows.map(r => r.id as string));
+});
 
 router.get('/:id', async (req: Request, res: Response) => {
   const userId = req.user!.userId;
@@ -74,6 +95,7 @@ router.get('/:id', async (req: Request, res: Response) => {
         OR clinic_id = ${jwtClinicId}
         OR attending_doctor_id = ${userId}
       )
+      AND deleted_at IS NULL
   `;
   if (!p) { res.status(404).json({ error: 'Patient not found' }); return; }
   auditFromReq(req, 'patient.read', 'patient', req.params.id);
@@ -96,10 +118,22 @@ router.post('/', async (req: Request, res: Response) => {
     return;
   }
 
+  const userId = req.user!.userId;
+  const [existing] = await sql`SELECT deleted_at FROM patients WHERE id = ${d.id}`;
+  if (existing?.deleted_at) {
+    // A device replaying a save for a patient someone deleted. Refuse it with
+    // 410 so the client drops the queued write instead of re-creating the row.
+    res.status(410).json({ error: 'Patient was deleted', code: 'deleted' });
+    return;
+  }
+
   const encName = maybeEncrypt(d.name);
   const encPhone = maybeEncrypt(d.phone ?? null);
   const encDiagnosis = maybeEncrypt(d.diagnosis ?? null);
 
+  // The ON CONFLICT ... WHERE below only overwrites a row this doctor can
+  // already see. Without it, any signed-in user could overwrite another
+  // clinic's patient by reusing its id.
   const [patient] = await sql`
     INSERT INTO patients (
       id, clinic_id, name, age, gender, mrn, phone, email, blood_group,
@@ -132,8 +166,15 @@ router.post('/', async (req: Request, res: Response) => {
       referred_hospital = EXCLUDED.referred_hospital, referred_dept = EXCLUDED.referred_dept,
       referred_doctor = EXCLUDED.referred_doctor, referral_reason = EXCLUDED.referral_reason,
       referral_urgency = EXCLUDED.referral_urgency, locality = EXCLUDED.locality, updated_at = NOW()
+    WHERE patients.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+       OR patients.clinic_id = ${clinicId}
+       OR patients.attending_doctor_id = ${userId}
     RETURNING *
   `;
+  if (!patient) {
+    res.status(409).json({ error: 'A patient with this id belongs to another clinic', code: 'conflict' });
+    return;
+  }
 
   auditFromReq(req, 'patient.create', 'patient', d.id, { mrn: d.mrn, status: d.status });
   res.status(201).json(mapPatient(patient as Record<string, unknown>));
@@ -175,7 +216,13 @@ router.patch('/:id', async (req: Request, res: Response) => {
       referral_reason = COALESCE(${d.referralReason ?? null}, referral_reason),
       referral_urgency = COALESCE(${d.referralUrgency ?? null}, referral_urgency),
       updated_at = NOW()
-    WHERE id = ${req.params.id} AND clinic_id = ${req.user!.clinicId}
+    WHERE id = ${req.params.id}
+      AND deleted_at IS NULL
+      AND (
+        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${req.user!.userId})
+        OR clinic_id = ${req.user!.clinicId}
+        OR attending_doctor_id = ${req.user!.userId}
+      )
     RETURNING *
   `;
   if (!patient) { res.status(404).json({ error: 'Patient not found' }); return; }
@@ -191,15 +238,23 @@ router.patch('/:id', async (req: Request, res: Response) => {
 router.delete('/:id', async (req: Request, res: Response) => {
   const userId = req.user!.userId;
   const jwtClinicId = req.user!.clinicId;
-  await sql`
-    DELETE FROM patients WHERE id = ${req.params.id}
+  // Soft delete, matched with the same scope as reads. Previously a patient
+  // visible through attending_doctor_id could not be deleted, yet the endpoint
+  // still answered ok, so it silently reappeared on the next sync.
+  const rows = await sql`
+    UPDATE patients SET deleted_at = NOW(), updated_at = NOW()
+    WHERE id = ${req.params.id}
+      AND deleted_at IS NULL
       AND (
         clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
         OR clinic_id = ${jwtClinicId}
+        OR attending_doctor_id = ${userId}
       )
+    RETURNING id
   `;
-  auditFromReq(req, 'patient.delete', 'patient', req.params.id);
-  res.json({ ok: true });
+  if (rows.length) auditFromReq(req, 'patient.delete', 'patient', req.params.id);
+  // Idempotent: deleting an already-deleted patient is still a success.
+  res.json({ ok: true, deleted: rows.length > 0 });
 });
 
 export default router;
