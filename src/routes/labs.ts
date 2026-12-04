@@ -5,38 +5,14 @@ import sql from '../db';
 const router = Router();
 router.use(requireAuth);
 
-// ─── Create lab order ─────────────────────────────────────────────────────────
+// A lab order is visible to whoever can see the patient: the clinic in the
+// token, clinics this user owns, or the doctor who ordered it. Each query
+// spells this out because the driver does not compose query fragments.
 
-router.post('/', async (req: Request, res: Response) => {
-  const doctorId = req.user!.userId;
-  const clinicId = req.user!.clinicId;
-  const { id, patientId, testName, panel, orderedBy, orderedAt, status, urgency } = req.body as Record<string, string>;
-
-  if (!id || !patientId || !testName) return res.status(400).json({ error: 'id, patientId, testName required' });
-
-  const [row] = await sql`
-    INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, panel, ordered_by, ordered_at, status, urgency)
-    VALUES (${id}, ${patientId}, ${clinicId}, ${doctorId}, ${testName}, ${panel ?? null}, ${orderedBy ?? null}, ${orderedAt}, ${status ?? 'ordered'}, ${urgency ?? null})
-    ON CONFLICT (id) DO NOTHING
-    RETURNING *
-  `;
-  res.json({ ok: true, row });
-});
-
-// ─── Get all lab orders for the clinic (doctor + their staff portals) ────────
-
-router.get('/clinic', async (req: Request, res: Response) => {
-  const userId = req.user!.userId;
-  const clinicId = req.user!.clinicId;
-  const rows = await sql`
-    SELECT * FROM lab_orders
-    WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
-       OR clinic_id = ${clinicId}
-       OR doctor_id = ${userId}
-    ORDER BY ordered_at DESC
-    LIMIT 1000
-  `;
-  res.json(rows.map(r => ({
+// Report files can be several hundred KB each, so lists only say whether one
+// exists; the file itself comes from GET /labs/:id/report when opened.
+function toApi(r: Record<string, any>) {
+  return {
     id: r.id,
     patientId: r.patient_id,
     testName: r.test_name,
@@ -50,38 +26,99 @@ router.get('/clinic', async (req: Request, res: Response) => {
     refRange: r.ref_range,
     critical: r.critical,
     resultTime: r.result_time,
-    reportDataUrl: r.report_data_url,
-  })));
+    params: r.params ?? undefined,
+    notes: r.notes ?? undefined,
+    labName: r.lab_name ?? undefined,
+    reportDate: r.report_date ?? undefined,
+    hasReport: !!r.has_report,
+  };
+}
+
+// ─── Create lab order ─────────────────────────────────────────────────────────
+
+router.post('/', async (req: Request, res: Response) => {
+  const doctorId = req.user!.userId;
+  const clinicId = req.user!.clinicId;
+  const { id, patientId, testName, panel, orderedBy, orderedAt, status, urgency } = req.body as Record<string, string>;
+
+  if (!id || !patientId || !testName) return res.status(400).json({ error: 'id, patientId, testName required' });
+
+  const [row] = await sql`
+    INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, panel, ordered_by, ordered_at, status, urgency)
+    VALUES (${id}, ${patientId}, ${clinicId}, ${doctorId}, ${testName}, ${panel ?? null}, ${orderedBy ?? null}, ${orderedAt ?? new Date().toISOString()}, ${status ?? 'ordered'}, ${urgency ?? null})
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id
+  `;
+  res.json({ ok: true, created: !!row });
+});
+
+// ─── Get all lab orders for the clinic (doctor + their staff portals) ────────
+
+router.get('/clinic', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
+  const rows = await sql`
+    SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
+      critical, result_time, params, notes, lab_name, report_date,
+      (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
+    FROM lab_orders
+    WHERE (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    ORDER BY ordered_at DESC
+    LIMIT 1000
+  `;
+  res.json(rows.map(toApi));
 });
 
 // ─── Get lab orders for a patient ────────────────────────────────────────────
 
 router.get('/patient/:patientId', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
   const rows = await sql`
-    SELECT * FROM lab_orders
-    WHERE patient_id = ${req.params.patientId}
-      AND clinic_id  = ${req.user!.clinicId}
+    SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
+      critical, result_time, params, notes, lab_name, report_date,
+      (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
+    FROM lab_orders
+    WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
     ORDER BY ordered_at DESC
   `;
-  res.json(rows);
+  res.json(rows.map(toApi));
+});
+
+// ─── The uploaded report file ────────────────────────────────────────────────
+
+router.get('/:id/report', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
+  const [row] = await sql`
+    SELECT report_data_url FROM lab_orders WHERE id = ${req.params.id} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+  `;
+  if (!row?.report_data_url) return res.status(404).json({ error: 'No report uploaded' });
+  res.json({ reportDataUrl: row.report_data_url });
 });
 
 // ─── Enter / update result ────────────────────────────────────────────────────
+// Fields left out of the body are kept as they are, so editing a value does
+// not wipe the uploaded report. Send reportDataUrl: null to remove a report.
 
 router.patch('/:id/result', async (req: Request, res: Response) => {
-  const { result, unit, refRange, critical, resultTime, reportDataUrl, status } = req.body as Record<string, any>;
-  await sql`
+  const b = req.body as Record<string, any>;
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(b, k);
+  const { userId, clinicId } = req.user!;
+  const [row] = await sql`
     UPDATE lab_orders SET
-      result         = ${result ?? null},
-      unit           = ${unit ?? null},
-      ref_range      = ${refRange ?? null},
-      critical       = ${critical ?? false},
-      result_time    = ${resultTime ?? new Date().toISOString()},
-      report_data_url = ${reportDataUrl ?? null},
-      status         = ${status ?? 'resulted'}
-    WHERE id = ${req.params.id}
-      AND clinic_id = ${req.user!.clinicId}
+      result          = CASE WHEN ${has('result')}        THEN ${b.result ?? null}        ELSE result END,
+      unit            = CASE WHEN ${has('unit')}          THEN ${b.unit ?? null}          ELSE unit END,
+      ref_range       = CASE WHEN ${has('refRange')}      THEN ${b.refRange ?? null}      ELSE ref_range END,
+      critical        = CASE WHEN ${has('critical')}      THEN ${!!b.critical}            ELSE critical END,
+      params          = CASE WHEN ${has('params')}        THEN ${b.params ? JSON.stringify(b.params) : null}::jsonb ELSE params END,
+      notes           = CASE WHEN ${has('notes')}         THEN ${b.notes ?? null}         ELSE notes END,
+      lab_name        = CASE WHEN ${has('labName')}       THEN ${b.labName ?? null}       ELSE lab_name END,
+      report_date     = CASE WHEN ${has('reportDate')}    THEN ${b.reportDate ?? null}    ELSE report_date END,
+      report_data_url = CASE WHEN ${has('reportDataUrl')} THEN ${b.reportDataUrl ?? null} ELSE report_data_url END,
+      result_time     = ${b.resultTime ?? new Date().toISOString()},
+      status          = ${b.status ?? 'resulted'}
+    WHERE id = ${req.params.id} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    RETURNING id
   `;
+  if (!row) return res.status(404).json({ error: 'Lab order not found' });
   res.json({ ok: true });
 });
 

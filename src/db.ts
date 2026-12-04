@@ -866,6 +866,12 @@ export async function runMigrations() {
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.
   // Kept on pad_settings so it follows the doctor across devices.
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
+  // Lab results with several values (CBC: Hb, TLC, platelets …), where the
+  // report came from and the doctor's comment.
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS params JSONB`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS notes TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_name TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS report_date TEXT`;
 
   // ── Backfill: every practising user gets a tenant id ──────────────────────
   // Runs before the row-level backfill below, so rescued records are filed
