@@ -863,6 +863,10 @@ export async function runMigrations() {
   await sql`ALTER TABLE patients ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
 
+  // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.
+  // Kept on pad_settings so it follows the doctor across devices.
+  await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
+
   // ── Backfill: every practising user gets a tenant id ──────────────────────
   // Runs before the row-level backfill below, so rescued records are filed
   // under the clinic their owner ends up with rather than a placeholder.

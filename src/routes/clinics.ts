@@ -138,7 +138,26 @@ router.get('/pad', async (req: Request, res: Response) => {
     theme: row.theme,
     customFields: row.custom_fields,
     eSignUrl: row.e_sign_url ?? '',
+    consultLayout: row.consult_layout ?? 'full',
   });
+});
+
+// ─── Consultation layout preference ───────────────────────────────────────────
+// Its own endpoint rather than part of PUT /pad: that PUT overwrites every
+// column, so an older app version saving its pad settings would silently reset
+// this preference on every save.
+router.patch('/pad/consult-layout', async (req: Request, res: Response) => {
+  const layout = req.body?.layout;
+  if (layout !== 'quick' && layout !== 'full') {
+    res.status(400).json({ error: "layout must be 'quick' or 'full'" });
+    return;
+  }
+  await sql`
+    INSERT INTO pad_settings (user_id, consult_layout, updated_at)
+    VALUES (${req.user!.userId}, ${layout}, NOW())
+    ON CONFLICT (user_id) DO UPDATE SET consult_layout = EXCLUDED.consult_layout, updated_at = NOW()
+  `;
+  res.json({ ok: true, consultLayout: layout });
 });
 
 // ─── Save pad settings ────────────────────────────────────────────────────────
