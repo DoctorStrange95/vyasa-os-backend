@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import sql from '../db';
+import { maybeEncrypt } from '../lib/crypto';
 import { sendMail, approvalEmail } from '../lib/mailer';
 
 const router = Router();
@@ -108,6 +109,72 @@ router.post('/users/:id/unblock', async (req: Request, res: Response) => {
 });
 
 // ─── Analytics ───────────────────────────────────────────────────────────────
+
+// ─── Data health: are all clinical records on the server and linked? ─────────
+// Clinical records whose patient row is missing ("orphans") cannot be seen in
+// any patient file. GET reports them; POST /data-health/repair recreates the
+// missing patients (dry run unless {"apply": true}).
+
+router.get('/data-health', async (_req: Request, res: Response) => {
+  const [counts] = await sql`
+    SELECT
+      (SELECT COUNT(*) FROM visits)::int AS visits,
+      (SELECT COUNT(*) FROM visits WHERE created_at > NOW() - INTERVAL '1 day')::int AS visits_24h,
+      (SELECT COUNT(*) FROM visits WHERE created_at > NOW() - INTERVAL '7 days')::int AS visits_7d,
+      (SELECT COUNT(*) FROM visits v WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = v.patient_id))::int AS orphan_visits,
+      (SELECT COUNT(*) FROM prescriptions r WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = r.patient_id))::int AS orphan_prescriptions,
+      (SELECT COUNT(*) FROM lab_orders l WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = l.patient_id))::int AS orphan_labs,
+      (SELECT COUNT(DISTINCT v.patient_id) FROM visits v WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = v.patient_id))::int AS orphan_patients,
+      (SELECT COUNT(*) FROM visits WHERE doctor_id IS NULL)::int AS visits_without_doctor,
+      (SELECT COUNT(*) FROM visits WHERE jsonb_array_length(history) > 0)::int AS edited_visits
+  `;
+  const perDoctor = await sql`
+    SELECT doctor_id, MAX(doctor_name) AS doctor_name, COUNT(*)::int AS visits,
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::int AS visits_7d,
+           MAX(created_at) AS last_visit_at,
+           COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = visits.patient_id))::int AS orphan_visits
+    FROM visits GROUP BY doctor_id ORDER BY last_visit_at DESC NULLS LAST
+  `;
+  res.json({ ...counts, perDoctor });
+});
+
+router.post('/data-health/repair', async (req: Request, res: Response) => {
+  const apply = req.body?.apply === true;
+  // One row per missing patient, with the best name we can find: an
+  // appointment for that patient, else a clearly-marked placeholder.
+  const missing = await sql`
+    SELECT o.patient_id, MIN(o.clinic_id) AS clinic_id, MIN(o.doctor_id) AS doctor_id, MIN(o.doctor_name) AS doctor_name,
+           (SELECT a.patient_name FROM appointments a WHERE a.patient_id = o.patient_id ORDER BY a.created_at DESC LIMIT 1) AS appt_name,
+           (SELECT a.patient_age FROM appointments a WHERE a.patient_id = o.patient_id ORDER BY a.created_at DESC LIMIT 1) AS appt_age
+    FROM (
+      SELECT patient_id, clinic_id, doctor_id, doctor_name FROM visits
+      UNION ALL SELECT patient_id, clinic_id, doctor_id, doctor_name FROM prescriptions
+      UNION ALL SELECT patient_id, clinic_id, doctor_id, NULL FROM lab_orders
+    ) o
+    WHERE o.patient_id IS NOT NULL AND o.patient_id <> ''
+      AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = o.patient_id)
+    GROUP BY o.patient_id
+  `;
+  const plan = missing.map(m => ({
+    patientId: m.patient_id as string,
+    clinicId: m.clinic_id as string,
+    name: (m.appt_name as string | null)?.trim() || `Restored patient ${String(m.patient_id).slice(-6)}`,
+    fromAppointment: !!(m.appt_name as string | null)?.trim(),
+    doctorId: m.doctor_id as number | null,
+    doctorName: m.doctor_name as string | null,
+    age: (m.appt_age as number | null) ?? null,
+  }));
+  if (apply) {
+    for (const p of plan) {
+      await sql`
+        INSERT INTO patients (id, clinic_id, name, age, gender, status, priority, attending_doctor, attending_doctor_id)
+        VALUES (${p.patientId}, ${p.clinicId}, ${maybeEncrypt(p.name)}, ${p.age}, 'M', 'OPD', 'Stable', ${p.doctorName}, ${p.doctorId})
+        ON CONFLICT (id) DO NOTHING
+      `;
+    }
+  }
+  res.json({ applied: apply, count: plan.length, patients: plan });
+});
 
 router.get('/stats', async (_req: Request, res: Response) => {
   const [users] = await sql`

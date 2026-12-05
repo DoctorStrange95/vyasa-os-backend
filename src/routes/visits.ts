@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { ensurePatient } from '../lib/ensurePatient';
 
 const router = Router();
 router.use(requireAuth);
@@ -62,6 +63,13 @@ async function applyEdit(v: VisitRow, data: Record<string, unknown>) {
     RETURNING *
   `;
   return row;
+}
+
+async function keepRefusedEdit(v: VisitRow, data: Record<string, unknown>, by: string, reason: string) {
+  if (JSON.stringify(v.data ?? {}) === JSON.stringify(data)) return;
+  const history = Array.isArray(v.history) ? v.history : [];
+  const entry = { savedAt: new Date().toISOString(), savedBy: by, data, notApplied: reason };
+  await sql`UPDATE visits SET history = ${JSON.stringify([...history, entry].slice(-MAX_HISTORY))}::jsonb WHERE id = ${v.id}`;
 }
 
 function toApi(v: VisitRow) {
@@ -126,7 +134,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
         WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
            OR clinic_id = ${clinicId}
            OR doctor_id = ${userId}
-        ORDER BY date DESC, created_at DESC LIMIT 200`;
+        ORDER BY date DESC, created_at DESC LIMIT 1000`;
   // Map snake_case DB fields to camelCase for frontend
   const result = visits.map(v => ({
     ...((v.data as Record<string, unknown>) ?? {}),
@@ -147,18 +155,24 @@ router.post('/', async (req: Request, res: Response) => {
   const { userId, clinicId, name } = req.user!;
 
   // Separate top-level fields from data blob (edit metadata is the server's, not the client's)
-  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, ...visitData } = d;
+  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, patient, ...visitData } = d;
   void createdAt; void updatedAt; void editCount; void addenda;
   if (!id || !patientId) return res.status(400).json({ error: 'id and patientId required' });
 
   const existing = await findVisit(id, userId, clinicId);
   if (existing) {
     const block = editBlock(existing, userId, name);
-    if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
+    if (block) {
+      // Never lose what a doctor wrote: a refused edit (late, or not the
+      // author's) is kept in the history, marked as not applied.
+      await keepRefusedEdit(existing, visitData, name, block);
+      return res.status(403).json({ error: block, code: 'visit_locked' });
+    }
     const row = await applyEdit(existing, visitData);
     return res.status(200).json(toApi(row));
   }
 
+  await ensurePatient(patient, clinicId, userId, name);
   const [visit] = await sql`
     INSERT INTO visits (id, patient_id, clinic_id, date, doctor_name, doctor_id, data)
     VALUES (${id}, ${patientId}, ${clinicId}, ${date}, ${doctorName}, ${doctorId ?? null}, ${JSON.stringify(visitData)})
@@ -178,8 +192,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
   if (!v) return res.status(404).json({ error: 'Consultation not found' });
   const block = editBlock(v, userId, name);
   if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
-  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, ...patch } = req.body ?? {};
-  void id; void patientId; void date; void doctorName; void doctorId; void createdAt; void updatedAt; void editCount; void addenda;
+  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, patient, ...patch } = req.body ?? {};
+  void id; void patientId; void date; void doctorName; void doctorId; void createdAt; void updatedAt; void editCount; void addenda; void patient;
   const row = await applyEdit(v, { ...((v.data as Record<string, unknown>) ?? {}), ...patch });
   res.json(toApi(row));
 });

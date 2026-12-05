@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { ensurePatient, type PatientSnapshot } from '../lib/ensurePatient';
 
 const router = Router();
 router.use(requireAuth);
@@ -15,12 +16,14 @@ router.post('/', async (req: Request, res: Response) => {
   const items = Array.isArray(req.body) ? req.body : [req.body];
 
   const saved: unknown[] = [];
+  const skipped: { id?: string; reason: string }[] = [];
 
   for (const rx of items) {
     const { id, patientId, visitId, drug, dose, route: rxRoute, frequency,
             duration, instructions, status, time, prescribedBy } = rx as Record<string, string>;
 
-    if (!id || !patientId || !drug) continue;
+    if (!id || !patientId || !drug) { skipped.push({ id, reason: 'id, patientId and drug are required' }); continue; }
+    await ensurePatient((rx as { patient?: PatientSnapshot }).patient, clinicId, doctorId, req.user!.name);
 
     const [row] = await sql`
       INSERT INTO prescriptions
@@ -39,7 +42,9 @@ router.post('/', async (req: Request, res: Response) => {
     saved.push(row);
   }
 
-  res.json({ ok: true, saved });
+  // Say what was not saved instead of reporting success for everything.
+  if (skipped.length && !saved.length) return res.status(400).json({ error: skipped[0].reason, skipped });
+  res.json({ ok: skipped.length === 0, saved, skipped });
 });
 
 // ─── Get all prescriptions for the clinic (doctor + their staff portals) ─────
