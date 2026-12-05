@@ -4,7 +4,7 @@ import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
-import { sendMail, approvalEmail } from '../lib/mailer';
+import { sendMail, approvalEmail, partnerApprovedEmail } from '../lib/mailer';
 
 const router = Router();
 
@@ -13,18 +13,24 @@ router.use(requireSuperAdmin);
 
 // ─── List all pending users ───────────────────────────────────────────────────
 
-router.get('/users', async (_req: Request, res: Response) => {
+router.get('/users', async (req: Request, res: Response) => {
+  // Patient accounts are not staff to approve; they are left out unless asked for.
+  const withPatients = req.query.patients === '1';
   const users = await sql`
     SELECT u.id, u.name, u.email, u.role, u.specialty, u.degrees, u.phone,
            u.reg_number, u.license_number, u.medical_council, u.reg_state,
            u.state, u.city, u.profile_slug,
            u.approval_status, u.rejection_reason, u.created_at,
-           ls.last_login, COALESCE(ls.login_count, 0) AS login_count
+           ls.last_login, COALESCE(ls.login_count, 0) AS login_count,
+           pt.kind AS partner_kind, pt.contact_name AS partner_contact, pt.address AS partner_address,
+           pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence
     FROM users u
     LEFT JOIN (
       SELECT user_id, MAX(logged_in_at) AS last_login, COUNT(*) AS login_count
       FROM login_sessions GROUP BY user_id
     ) ls ON ls.user_id = u.id
+    LEFT JOIN partners pt ON pt.user_id = u.id
+    WHERE ${withPatients} OR u.role <> 'patient'
     ORDER BY u.created_at DESC
   `;
   res.json(users);
@@ -75,6 +81,9 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
 
   if (existing.email && ['clinic_admin', 'doctor'].includes(existing.role as string)) {
     const mail = approvalEmail(existing.name as string);
+    sendMail(existing.email as string, mail.subject, mail.html);
+  } else if (existing.email && ['pharmacy', 'lab'].includes(existing.role as string)) {
+    const mail = partnerApprovedEmail(existing.name as string, existing.role as string);
     sendMail(existing.email as string, mail.subject, mail.html);
   }
   res.json({ ok: true });
@@ -207,7 +216,7 @@ router.get('/stats', async (_req: Request, res: Response) => {
            SUM(CASE WHEN approval_status='rejected' THEN 1 ELSE 0 END) as rejected,
            SUM(CASE WHEN role IN ('clinic_admin','doctor') THEN 1 ELSE 0 END) as doctors,
            SUM(CASE WHEN created_at > NOW() - INTERVAL '7 days' THEN 1 ELSE 0 END) as new_this_week
-    FROM users WHERE role != 'superadmin'`;
+    FROM users WHERE role NOT IN ('superadmin', 'patient')`;
   const [patients] = await sql`SELECT COUNT(*) as total FROM patients WHERE deleted_at IS NULL`;
   const [visits] = await sql`SELECT COUNT(*) as total FROM visits`;
   const [bookings] = await sql`
@@ -763,7 +772,7 @@ router.get('/analytics/growth-funnel', async (_req: Request, res: Response) => {
         COUNT(*) FILTER (WHERE approval_status = 'approved')              AS approved,
         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')    AS signups_7d,
         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')   AS signups_30d
-      FROM users WHERE role != 'superadmin'`;
+      FROM users WHERE role NOT IN ('superadmin', 'patient')`;
     const [activated] = await sql`
       SELECT COUNT(DISTINCT doctor_id) AS activated FROM visits`;
     const signupTrend = await sql`
@@ -771,7 +780,7 @@ router.get('/analytics/growth-funnel', async (_req: Request, res: Response) => {
       FROM generate_series(CURRENT_DATE - INTERVAL '29 days', CURRENT_DATE, INTERVAL '1 day') d
       LEFT JOIN (
         SELECT date_trunc('day', created_at) AS day, COUNT(*) AS n
-        FROM users WHERE role != 'superadmin' AND created_at > NOW() - INTERVAL '30 days'
+        FROM users WHERE role NOT IN ('superadmin', 'patient') AND created_at > NOW() - INTERVAL '30 days'
         GROUP BY 1
       ) c ON c.day = d ORDER BY d`;
     res.json({ ...u, activated: Number(activated?.activated ?? 0), signupTrend });

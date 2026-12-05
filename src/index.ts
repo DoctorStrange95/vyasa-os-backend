@@ -32,7 +32,8 @@ import referralsRouter from './routes/referrals';
 import notificationsRouter from './routes/notifications';
 import nursingRouter from './routes/nursing';
 import billingRouter from './routes/billing';
-import { requireAuth, requireSuperAdmin, AuthPayload } from './middleware/auth';
+import portalRouter from './routes/portal';
+import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES } from './middleware/auth';
 
 const app = express();
 const server = http.createServer(app);
@@ -88,6 +89,9 @@ const partnerApplicationLimiter = rateLimit({
 app.use('/auth/login', authLimiter);
 app.use('/auth/register', authLimiter);
 app.use('/auth/google', authLimiter);
+app.use('/portal/email-code', authLimiter);
+app.use('/portal/signup', authLimiter);
+app.use('/portal/reset-password', authLimiter);
 
 // ─── Socket.io ────────────────────────────────────────────────────────────────
 
@@ -100,6 +104,7 @@ io.use((socket, next) => {
   if (!token) { next(new Error('Missing token')); return; }
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
+    if (PORTAL_ROLES.includes(payload.role)) { next(new Error('Not available for this account')); return; }
     (socket as unknown as { user: AuthPayload }).user = payload;
     next();
   } catch {
@@ -283,6 +288,7 @@ app.use('/discharge', dischargeRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
+app.use('/portal', portalRouter);
 app.use('/', nursingRouter);   // /nursing-notes, /mar
 
 app.get('/health', (_req, res) => {

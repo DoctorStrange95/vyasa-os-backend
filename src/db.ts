@@ -874,6 +874,63 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
   // Server-issued MRNs: one running number per organisation / solo doctor.
   await sql`CREATE TABLE IF NOT EXISTS mrn_counters (scope TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)`;
+
+  // ── Patient, pharmacy and lab accounts ──
+  // One-time codes sent by email (sign-up, password reset). Only a hash is kept.
+  await sql`
+    CREATE TABLE IF NOT EXISTS email_codes (
+      id BIGSERIAL PRIMARY KEY,
+      email TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_email_codes ON email_codes(email, purpose, created_at)`;
+  // People a patient account looks after: themself and family members.
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_profiles (
+      id TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      relation TEXT NOT NULL DEFAULT 'self',
+      name TEXT NOT NULL,
+      dob DATE,
+      age INTEGER,
+      sex TEXT,
+      blood_group TEXT,
+      allergies JSONB NOT NULL DEFAULT '[]',
+      phone TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patient_profiles_account ON patient_profiles(account_id)`;
+  // A pharmacy's or lab's business details.
+  await sql`
+    CREATE TABLE IF NOT EXISTS partners (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('pharmacy', 'lab')),
+      name TEXT NOT NULL,
+      contact_name TEXT,
+      licence_no TEXT,
+      nabl_no TEXT,
+      gstin TEXT,
+      phone TEXT,
+      address TEXT,
+      city TEXT,
+      state TEXT,
+      pincode TEXT,
+      lat DOUBLE PRECISION,
+      lng DOUBLE PRECISION,
+      hours TEXT,
+      home_service BOOLEAN NOT NULL DEFAULT FALSE,
+      radius_km NUMERIC,
+      tests JSONB NOT NULL DEFAULT '[]',
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partners_kind_city ON partners(kind, city)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.

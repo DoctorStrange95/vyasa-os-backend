@@ -8,6 +8,8 @@ import { requireAuth, AuthPayload } from '../middleware/auth';
 
 const router = Router();
 
+const SELF_SIGNUP_ROLES = ['clinic_admin', 'doctor', 'nurse', 'pharmacist', 'labtech', 'receptionist', 'billing', 'admin'];
+
 const RegisterSchema = z.object({
   name: z.string().min(2),
   email: z.string().email(),
@@ -36,7 +38,7 @@ const LoginSchema = z.object({
   locationLabel: z.string().optional(),
 });
 
-async function logLoginSession(
+export async function logLoginSession(
   req: Request,
   user: { id: number; name: string; email: string; role: string },
   geo?: { lat?: number; lng?: number; locationLabel?: string },
@@ -51,7 +53,7 @@ async function logLoginSession(
   `;
 }
 
-function makeTokens(payload: AuthPayload) {
+export function makeTokens(payload: AuthPayload) {
   const accessToken = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: '15m' });
   const refreshToken = uuidv4();
   return { accessToken, refreshToken };
@@ -67,11 +69,18 @@ router.post('/register', async (req: Request, res: Response) => {
   }
   const { name, email, password, role, specialty, degrees, phone, licenseNumber, medicalCouncil, regState, state, city, googleId, profilePhotoUrl, clinicIds, clinicName: invitedClinicName, invitedByUserId } = parsed.data;
 
-  const passwordHash = await bcrypt.hash(password, 12);
+  // Only doctors and invited clinic staff sign up here, and every one of them
+  // waits for approval. The role used to be taken from the request as-is, and
+  // 'superadmin' was auto-approved — anyone could have made themselves one.
+  // Superadmins come from env (see index.ts), clinic managers from /org/register,
+  // patients, pharmacies and labs from /portal/signup.
   const effectiveRole = role ?? 'clinic_admin';
-  // Superadmins are auto-approved; all others start as pending until license verified
-  // Superadmins and clinic managers are auto-approved; all others start as pending until license verified
-  const approvalStatus = (effectiveRole === 'superadmin' || effectiveRole === 'clinic_manager') ? 'approved' : 'pending';
+  if (!SELF_SIGNUP_ROLES.includes(effectiveRole)) {
+    res.status(400).json({ error: 'This kind of account cannot be created here' });
+    return;
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  const approvalStatus = 'pending';
 
   // Check existing. A previously REJECTED account is allowed to reapply — we
   // reuse the same row (overwriting it with the new application and resetting
@@ -287,6 +296,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
     FROM refresh_tokens rt
     JOIN users u ON u.id = rt.user_id
     WHERE rt.token = ${refreshToken} AND rt.expires_at > NOW()
+      AND COALESCE(u.approval_status, '') NOT IN ('suspended', 'rejected')
   `;
   if (!row) {
     res.status(401).json({ error: 'Invalid or expired refresh token' });

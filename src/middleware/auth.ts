@@ -18,6 +18,12 @@ declare global {
   }
 }
 
+// Patients, pharmacies and labs have their own accounts. They must never reach
+// the clinic's records (patients, visits, billing …) through the staff API —
+// only their own portal API and the sign-in endpoints.
+export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
+const PORTAL_PATHS = ['/portal', '/auth'];
+
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) {
@@ -27,6 +33,10 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const token = header.slice(7);
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
+    if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => req.baseUrl === p || req.baseUrl.startsWith(`${p}/`))) {
+      res.status(403).json({ error: 'Not available for this account' });
+      return;
+    }
     req.user = { ...payload, clinicId: effectiveClinicId(payload) };
     next();
   } catch {

@@ -269,3 +269,41 @@ export function bookingConfirmedPatientEmail(d: {
       </p>`),
   };
 }
+
+// ─── Patient / pharmacy / lab accounts ───────────────────────────────────────
+
+/** A one-time code for sign-up or password reset. */
+export function emailCodeEmail(code: string, purpose: 'signup' | 'reset'): { subject: string; html: string } {
+  const what = purpose === 'reset' ? 'reset your Vyasa password' : 'create your Vyasa account';
+  return {
+    subject: `${code} is your Vyasa code`,
+    html: layout('Your Vyasa code', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Use this code to ${what}:</p>
+      <p style="font-size:32px;font-weight:800;letter-spacing:8px;color:#0f172a;margin:18px 0">${code}</p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">It works for 10 minutes. If you did not ask for it, you can ignore this email — nothing changes without the code.</p>`),
+  };
+}
+
+/** Sent when the superadmin approves a pharmacy or lab. */
+export function partnerApprovedEmail(name: string, kind: string): { subject: string; html: string } {
+  const label = kind === 'lab' ? 'lab' : 'pharmacy';
+  return {
+    subject: `Your ${label} is approved on Vyasa`,
+    html: layout(`${escapeHtml(name)} is approved`, `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Your ${label} account has been verified and is now active.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/login" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Sign in to Vyasa →</a></p>`),
+  };
+}
+
+/** Tells the superadmin a pharmacy or lab signed up and is waiting for approval. */
+export function newPartnerSignupEmail(d: { kind: string; name: string; contactName: string; email: string; phone: string; licence: string; address: string }): { subject: string; html: string } {
+  const label = d.kind === 'lab' ? 'Lab' : 'Pharmacy';
+  const field = (l: string, v: string) => `<p style="margin:0 0 10px;color:#475569;font-size:14px"><strong style="color:#0f172a">${l}:</strong> ${escapeHtml(v || '—')}</p>`;
+  return {
+    subject: `New ${label.toLowerCase()} waiting for approval — ${d.name}`,
+    html: layout(`New ${label} sign-up`, `
+      ${field('Name', d.name)}${field('Contact', d.contactName)}${field('Email', d.email)}${field('Phone', d.phone)}
+      ${field(d.kind === 'lab' ? 'Registration / NABL' : 'Drug licence', d.licence)}${field('Address', d.address)}
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/app/admin" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Review in Super Admin →</a></p>`),
+  };
+}
