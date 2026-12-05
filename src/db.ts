@@ -575,6 +575,16 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_bills_org ON bills(org_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_bills_patient ON bills(patient_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(org_id, status)`;
+  // Patient billing: items and payments live on the bill; totals are
+  // recomputed by the server on every change.
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS bill_no TEXT`;
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS mrn TEXT`;
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS payments JSONB NOT NULL DEFAULT '[]'`;
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS paid NUMERIC DEFAULT 0`;
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_bills_clinic ON bills(clinic_id, created_at)`;
+  // Each clinic's price list (consultation, bed per day by type, tests, procedures …)
+  await sql`ALTER TABLE clinics ADD COLUMN IF NOT EXISTS tariff JSONB NOT NULL DEFAULT '[]'`;
 
   // Backfill: patients stored under deleted auto-generated clinic IDs (clinic_{userId})
   // Re-point them to that doctor's current active clinic so simple clinic-based lookups work.

@@ -30,6 +30,7 @@ import dischargeRouter from './routes/discharge';
 import referralsRouter from './routes/referrals';
 import notificationsRouter from './routes/notifications';
 import nursingRouter from './routes/nursing';
+import billingRouter from './routes/billing';
 import { requireAuth, requireSuperAdmin, AuthPayload } from './middleware/auth';
 
 const app = express();
@@ -280,6 +281,7 @@ app.use('/labs', labsRouter);
 app.use('/discharge', dischargeRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
+app.use('/billing', billingRouter);
 app.use('/', nursingRouter);   // /nursing-notes, /mar
 
 app.get('/health', (_req, res) => {
