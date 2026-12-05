@@ -5,6 +5,77 @@ import sql from '../db';
 const router = Router();
 router.use(requireAuth);
 
+// ─── Editing rules ────────────────────────────────────────────────────────────
+// A consultation can be edited by the doctor who wrote it for 24 hours after
+// it was first saved (plus a short grace so an edit queued offline still
+// lands). Every earlier version is kept in `history`. After that, colleagues
+// and the author add dated addenda instead.
+const EDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const GRACE_MS = 30 * 60 * 1000;
+const MAX_HISTORY = 30;
+
+type VisitRow = Record<string, any>;
+
+function editMeta(v: VisitRow) {
+  return {
+    createdAt: v.created_at ?? undefined,
+    updatedAt: v.updated_at ?? undefined,
+    editCount: Array.isArray(v.history) ? v.history.length : 0,
+    addenda: Array.isArray(v.addenda) ? v.addenda : [],
+  };
+}
+
+/** null when this user may edit the visit now, otherwise the reason. */
+function editBlock(v: VisitRow, userId: number, userName: string): string | null {
+  const author = v.doctor_id != null ? v.doctor_id === userId : v.doctor_name === userName;
+  if (!author) return 'Only the doctor who wrote this consultation can edit it. Add an addendum instead.';
+  const created = new Date(v.created_at ?? v.date).getTime();
+  if (Number.isFinite(created) && Date.now() - created > EDIT_WINDOW_MS + GRACE_MS) {
+    return 'This consultation is more than 24 hours old and is locked. Add an addendum instead.';
+  }
+  return null;
+}
+
+async function findVisit(id: string, userId: number, clinicId: string): Promise<VisitRow | undefined> {
+  const [v] = await sql`
+    SELECT * FROM visits
+    WHERE id = ${id}
+      AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+  `;
+  return v;
+}
+
+/** Saves an edit, keeping the previous version. The visit keeps its original date. */
+async function applyEdit(v: VisitRow, data: Record<string, unknown>) {
+  const prev = (v.data as Record<string, unknown>) ?? {};
+  const changed = JSON.stringify(prev) !== JSON.stringify(data);
+  const history = Array.isArray(v.history) ? v.history : [];
+  const nextHistory = changed
+    ? [...history, { savedAt: v.updated_at ?? v.created_at, savedBy: v.doctor_name, data: prev }].slice(-MAX_HISTORY)
+    : history;
+  const [row] = await sql`
+    UPDATE visits SET
+      data = ${JSON.stringify(data)},
+      history = ${JSON.stringify(nextHistory)}::jsonb,
+      updated_at = ${changed ? new Date().toISOString() : v.updated_at ?? null}
+    WHERE id = ${v.id}
+    RETURNING *
+  `;
+  return row;
+}
+
+function toApi(v: VisitRow) {
+  return {
+    ...((v.data as Record<string, unknown>) ?? {}),
+    id: v.id,
+    patientId: v.patient_id,
+    date: v.date,
+    doctorName: v.doctor_name,
+    doctorId: v.doctor_id,
+    ...editMeta(v),
+  };
+}
+
 // ─── All visits for a patient ─────────────────────────────────────────────────
 
 router.get('/patient/:patientId', async (req: Request, res: Response) => {
@@ -29,6 +100,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
     date: v.date,
     doctorName: v.doctor_name,
     doctorId: v.doctor_id,
+    ...editMeta(v),
   }));
   res.json(result);
 });
@@ -63,6 +135,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
     date: v.date,
     doctorName: v.doctor_name,
     doctorId: v.doctor_id,
+    ...editMeta(v),
   }));
   res.json(result);
 });
@@ -71,35 +144,83 @@ router.get('/clinic', async (req: Request, res: Response) => {
 
 router.post('/', async (req: Request, res: Response) => {
   const d = req.body;
-  const clinicId = req.user!.clinicId;
+  const { userId, clinicId, name } = req.user!;
 
-  // Separate top-level fields from data blob
-  const { id, patientId, date, doctorName, doctorId, ...visitData } = d;
+  // Separate top-level fields from data blob (edit metadata is the server's, not the client's)
+  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, ...visitData } = d;
+  void createdAt; void updatedAt; void editCount; void addenda;
+  if (!id || !patientId) return res.status(400).json({ error: 'id and patientId required' });
+
+  const existing = await findVisit(id, userId, clinicId);
+  if (existing) {
+    const block = editBlock(existing, userId, name);
+    if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
+    const row = await applyEdit(existing, visitData);
+    return res.status(200).json(toApi(row));
+  }
 
   const [visit] = await sql`
     INSERT INTO visits (id, patient_id, clinic_id, date, doctor_name, doctor_id, data)
     VALUES (${id}, ${patientId}, ${clinicId}, ${date}, ${doctorName}, ${doctorId ?? null}, ${JSON.stringify(visitData)})
-    ON CONFLICT (id) DO UPDATE SET
-      date = EXCLUDED.date,
-      doctor_name = EXCLUDED.doctor_name,
-      data = EXCLUDED.data
+    ON CONFLICT (id) DO NOTHING
     RETURNING *
   `;
-  res.status(201).json({
-    ...((visit.data as Record<string, unknown>) ?? {}),
-    id: visit.id,
-    patientId: visit.patient_id,
-    date: visit.date,
-    doctorName: visit.doctor_name,
-  });
+  // The id exists but is outside this user's clinic: never overwrite it.
+  if (!visit) return res.status(403).json({ error: 'This consultation belongs to another clinic.', code: 'visit_locked' });
+  res.status(201).json(toApi(visit));
+});
+
+// ─── Edit part of a visit (same rules as a full save) ────────────────────────
+
+router.patch('/:id', async (req: Request, res: Response) => {
+  const { userId, clinicId, name } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  const block = editBlock(v, userId, name);
+  if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
+  const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, ...patch } = req.body ?? {};
+  void id; void patientId; void date; void doctorName; void doctorId; void createdAt; void updatedAt; void editCount; void addenda;
+  const row = await applyEdit(v, { ...((v.data as Record<string, unknown>) ?? {}), ...patch });
+  res.json(toApi(row));
+});
+
+// ─── Earlier versions of a visit ─────────────────────────────────────────────
+
+router.get('/:id/history', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  res.json(Array.isArray(v.history) ? v.history : []);
+});
+
+// ─── Addenda: dated notes added later, by the author or a colleague ──────────
+
+router.post('/:id/addenda', async (req: Request, res: Response) => {
+  const { userId, clinicId, name } = req.user!;
+  const text = String(req.body?.text ?? '').trim();
+  if (!text) return res.status(400).json({ error: 'Addendum text is required' });
+  if (text.length > 4000) return res.status(400).json({ error: 'Addendum is too long' });
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  const entry = { id: String(req.body?.id || `add-${Date.now()}`), text, at: new Date().toISOString(), by: name, doctorId: userId };
+  const list = Array.isArray(v.addenda) ? v.addenda : [];
+  if (list.some((a: { id: string }) => a.id === entry.id)) return res.json(list); // retried request
+  const [row] = await sql`
+    UPDATE visits SET addenda = ${JSON.stringify([...list, entry])}::jsonb WHERE id = ${v.id} RETURNING addenda
+  `;
+  res.status(201).json(row.addenda);
 });
 
 // ─── Delete visit ─────────────────────────────────────────────────────────────
 
 router.delete('/:id', async (req: Request, res: Response) => {
-  await sql`
-    DELETE FROM visits WHERE id = ${req.params.id} AND clinic_id = ${req.user!.clinicId}
-  `;
+  const { userId, clinicId, name } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.json({ ok: true });
+  // Deleting is an edit: same author + 24-hour rule.
+  const block = editBlock(v, userId, name);
+  if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
+  await sql`DELETE FROM visits WHERE id = ${v.id}`;
   res.json({ ok: true });
 });
 

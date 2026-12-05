@@ -868,6 +868,11 @@ export async function runMigrations() {
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
   // Lab results with several values (CBC: Hb, TLC, platelets …), where the
   // report came from and the doctor's comment.
+  // Consultation edits: who can edit and for how long is enforced in routes/visits.
+  // Every earlier version is kept; addenda are dated notes added after the fact.
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS history JSONB NOT NULL DEFAULT '[]'`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS addenda JSONB NOT NULL DEFAULT '[]'`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS params JSONB`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS notes TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_name TEXT`;
