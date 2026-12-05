@@ -866,6 +866,10 @@ export async function runMigrations() {
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.
   // Kept on pad_settings so it follows the doctor across devices.
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
+  // Prescription wording the doctor can change: the "Note:" lines at the bottom
+  // and section headings. NULL means "use the app's defaults".
+  await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS note_lines JSONB`;
+  await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS headings JSONB`;
   // Lab results with several values (CBC: Hb, TLC, platelets …), where the
   // report came from and the doctor's comment.
   // Consultation edits: who can edit and for how long is enforced in routes/visits.
