@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { requireAuth } from '../middleware/auth';
@@ -93,7 +94,65 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     if (!user?.org_id) return res.json({ org: null });
 
     const [org] = await sql`SELECT * FROM organizations WHERE id = ${user.org_id}`;
-    res.json({ org: org ?? null });
+    if (!org) return res.json({ org: null });
+    // Who I am in this clinic, who runs it, and how big it is — shown on profiles.
+    const [membership] = await sql`SELECT role, department, joined_at FROM org_members WHERE org_id = ${org.id} AND user_id = ${userId}`;
+    const [owner] = org.owner_id ? await sql`SELECT name, email, phone FROM users WHERE id = ${org.owner_id}` : [];
+    const [counts] = await sql`
+      SELECT COUNT(*) FILTER (WHERE u.role IN ('doctor','clinic_admin'))::int AS doctors, COUNT(*)::int AS members
+      FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ${org.id}`;
+    const [clinic] = org.owner_id ? await sql`SELECT id, fee, timings FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC LIMIT 1` : [];
+    res.json({ org: { ...org, membership: membership ?? null, owner: owner ?? null, counts, clinic: clinic ?? null } });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── PATCH /org/me ───────────────────────────────────────────────────────────
+// The clinic manager edits the clinic's details. The matching clinic row (used
+// for bookings and the public page) is kept in step.
+router.patch('/me', requireAuth, async (req: Request, res: Response) => {
+  const userId = (req as any).user?.userId;
+  try {
+    const [user] = await sql`SELECT org_id, role FROM users WHERE id = ${userId}`;
+    if (!user?.org_id) return res.status(403).json({ error: 'Not part of an organisation' });
+    const [org] = await sql`SELECT id, owner_id FROM organizations WHERE id = ${user.org_id}`;
+    const [member] = await sql`SELECT role FROM org_members WHERE org_id = ${user.org_id} AND user_id = ${userId}`;
+    const canEdit = org?.owner_id === userId || ['clinic_admin', 'admin'].includes(String(member?.role)) || user.role === 'clinic_manager';
+    if (!canEdit) return res.status(403).json({ error: 'Only the clinic manager can edit clinic details' });
+
+    const b = req.body ?? {};
+    const str = (v: unknown, max = 300) => (typeof v === 'string' ? v.trim().slice(0, max) : undefined);
+    const name = str(b.name, 120);
+    if (name !== undefined && name.length < 2) return res.status(400).json({ error: 'Clinic name is too short' });
+    if (b.type !== undefined && !['clinic', 'hospital'].includes(b.type)) return res.status(400).json({ error: 'Type must be clinic or hospital' });
+    if (typeof b.logo_url === 'string' && b.logo_url.length > 400_000) return res.status(400).json({ error: 'Logo is too large (max ~300 KB)' });
+
+    const [updated] = await sql`
+      UPDATE organizations SET
+        name       = COALESCE(${name ?? null}, name),
+        type       = COALESCE(${b.type ?? null}, type),
+        address    = COALESCE(${str(b.address) ?? null}, address),
+        city       = COALESCE(${str(b.city, 80) ?? null}, city),
+        state      = COALESCE(${str(b.state, 80) ?? null}, state),
+        phone      = COALESCE(${str(b.phone, 30) ?? null}, phone),
+        email      = COALESCE(${str(b.email, 120) ?? null}, email),
+        gstin      = COALESCE(${str(b.gstin, 30) ?? null}, gstin),
+        reg_number = COALESCE(${str(b.reg_number, 60) ?? null}, reg_number),
+        logo_url   = COALESCE(${typeof b.logo_url === 'string' ? b.logo_url : null}, logo_url)
+      WHERE id = ${user.org_id}
+      RETURNING *
+    `;
+    if (org?.owner_id) {
+      await sql`
+        UPDATE clinics SET
+          name = ${updated.name}, address = ${updated.address},
+          phone = ${updated.phone}, city = ${updated.city}, state = ${updated.state}
+        WHERE owner_id = ${org.owner_id}
+          AND id = (SELECT id FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC LIMIT 1)
+      `;
+    }
+    res.json({ org: updated });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -128,6 +187,10 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
   const { name, email, role, department, phone, temp_password } = req.body;
 
   if (!name || !email || !role) return res.status(400).json({ error: 'name, email, role required' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) return res.status(400).json({ error: 'Enter a valid email address' });
+  // Doctors are always shown as "Dr. …" — on prescriptions, profiles and the staff list.
+  const displayName = role === 'doctor' && !/^dr\.?\s/i.test(String(name).trim())
+    ? `Dr. ${String(name).trim()}` : String(name).trim();
 
   const validRoles = ['doctor', 'nurse', 'receptionist', 'pharmacist', 'labtech', 'billing', 'admin'];
   if (!validRoles.includes(role)) return res.status(400).json({ error: 'Invalid role' });
@@ -151,7 +214,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
       return res.json({ success: true, user_id: existing.id, existed: true });
     }
 
-    const password = temp_password || Math.random().toString(36).slice(-8);
+    const password = temp_password || randomBytes(6).toString('base64url');
     const hash = await bcrypt.hash(password, 10);
 
     const [org] = await sql`SELECT id, name FROM clinics WHERE owner_id = ${adminId} LIMIT 1`;
@@ -159,7 +222,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
     const [newUser] = await sql`
       INSERT INTO users (name, email, password_hash, role, phone, department, approval_status, org_id, clinic_id)
       VALUES (
-        ${name.trim()}, ${email.toLowerCase().trim()}, ${hash},
+        ${displayName}, ${email.toLowerCase().trim()}, ${hash},
         ${role}, ${phone ?? ''}, ${department ?? ''},
         'approved', ${admin.org_id as string}, ${org?.id ?? null}
       )
@@ -213,8 +276,17 @@ router.delete('/staff/:id', requireAuth, async (req: Request, res: Response) => 
     if (!admin?.org_id || !['clinic_admin', 'admin', 'clinic_manager'].includes(admin.admin_role as string)) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
+    if (targetId === adminId) return res.status(400).json({ error: 'You cannot remove yourself' });
     await sql`DELETE FROM org_members WHERE org_id = ${admin.org_id as string} AND user_id = ${targetId}`;
-    await sql`UPDATE users SET org_id = NULL WHERE id = ${targetId}`;
+    // Removed staff must lose access to the clinic's patients too, not just
+    // drop off the list: clear the clinic link that grants it. Their tokens
+    // carry the old clinic until they expire, so revoke their sessions.
+    await sql`
+      UPDATE users SET org_id = NULL,
+        clinic_id = CASE WHEN clinic_id IN (SELECT id FROM clinics WHERE owner_id = (SELECT owner_id FROM organizations WHERE id = ${admin.org_id as string}))
+                         THEN NULL ELSE clinic_id END
+      WHERE id = ${targetId}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${targetId}`;
     res.json({ success: true });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
