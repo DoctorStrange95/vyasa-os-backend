@@ -117,6 +117,16 @@ async function mainClinicId(ownerId: number | null | undefined): Promise<string 
   return (first?.id as string) ?? null;
 }
 
+/** A doctor's public profile address, e.g. vyasaa.com/dr/rakhi-sen. */
+async function ensureProfileSlug(userId: number): Promise<void> {
+  const [u] = await sql`SELECT name, role, profile_slug FROM users WHERE id = ${userId}`;
+  if (!u || u.profile_slug || !['doctor', 'clinic_admin'].includes(u.role as string)) return;
+  const base = String(u.name).toLowerCase().replace(/^dr\.?\s+/i, '').replace(/[^a-z0-9\s]/g, '').trim().replace(/\s+/g, '-').slice(0, 80) || `doctor-${userId}`;
+  let slug = base, n = 2;
+  while ((await sql`SELECT 1 FROM users WHERE profile_slug = ${slug}`).length) slug = `${base}-${n++}`;
+  await sql`UPDATE users SET profile_slug = ${slug} WHERE id = ${userId} AND profile_slug IS NULL`;
+}
+
 /**
  * Which of the organisation's clinics a staff member works at. Only clinics
  * of this organisation are accepted. Their primary clinic (users.clinic_id)
@@ -181,7 +191,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
       FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ${org.id}`;
     const mainId = await mainClinicId(org.owner_id as number);
     const locations = org.owner_id
-      ? await sql`SELECT id, name, address, phone, fee, max_patients, timings, schedule FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC` : [];
+      ? await sql`SELECT id, name, address, phone, fee, max_patients, timings, schedule, beds FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC` : [];
     const clinic = locations.find(l => l.id === mainId) ?? null;
     // Staff with no clinic, or a clinic outside this organisation, are attached
     // to the main location so they share its patients.
@@ -195,7 +205,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     res.json({ org: {
       ...org, membership: membership ?? null, owner: owner ?? null, counts, myClinicIds: myClinics,
       clinic: clinic ? { ...clinic, main: true } : null,
-      locations: locations.map(l => ({ id: l.id, name: l.name, address: l.address, phone: l.phone ?? '', fee: Number(l.fee) || 0, maxPatients: l.max_patients, timings: l.timings, schedule: l.schedule ?? [], main: l.id === mainId })),
+      locations: locations.map(l => ({ id: l.id, name: l.name, address: l.address, phone: l.phone ?? '', fee: Number(l.fee) || 0, maxPatients: l.max_patients, timings: l.timings, schedule: l.schedule ?? [], beds: l.beds ?? [], main: l.id === mainId })),
     } });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -268,21 +278,23 @@ router.get('/bills', requireAuth, async (req: Request, res: Response) => {
     const [org] = me?.org_id ? await sql`SELECT owner_id FROM organizations WHERE id = ${me.org_id}` : [];
     const ownerId = (org?.owner_id as number | undefined) ?? userId;
     const rows = await sql`
-      SELECT id, patient_id, patient_name, doctor_name, date, time, status,
-             COALESCE(consultation_fee, 0)::float AS fee, COALESCE(amount_paid, 0)::float AS paid, payment_mode
-      FROM appointments
-      WHERE date >= ${since}
-        AND status NOT IN ('cancelled')
-        AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${ownerId})
-             OR clinic_id = ${clinicId}
-             OR clinic_id IN (SELECT clinic_id FROM users WHERE org_id = ${me?.org_id ?? '__none__'} AND clinic_id IS NOT NULL))
-      ORDER BY date DESC, time DESC
+      SELECT a.id, a.patient_id, a.patient_name, a.doctor_name, a.date, a.time, a.status, a.clinic_id, c.name AS clinic_name,
+             COALESCE(a.consultation_fee, 0)::float AS fee, COALESCE(a.amount_paid, 0)::float AS paid, a.payment_mode
+      FROM appointments a
+      LEFT JOIN clinics c ON c.id = a.clinic_id
+      WHERE a.date >= ${since}
+        AND a.status NOT IN ('cancelled')
+        AND (a.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${ownerId})
+             OR a.clinic_id = ${clinicId}
+             OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)))
+      ORDER BY a.date DESC, a.time DESC
       LIMIT 3000
     `;
     const bills = rows.map(r => {
       const fee = Number(r.fee) || 0, paid = Number(r.paid) || 0;
       return {
         id: r.id, patient: r.patient_name, patientId: r.patient_id, doctor: r.doctor_name, date: r.date, time: r.time,
+        clinicId: r.clinic_id ?? '', clinic: r.clinic_name ?? '',
         total: fee, paid, mode: r.payment_mode ?? '',
         status: fee > 0 && paid >= fee ? 'paid' : paid > 0 ? 'partial' : fee > 0 ? 'pending' : 'free',
       };
@@ -303,7 +315,7 @@ router.get('/staff', requireAuth, async (req: Request, res: Response) => {
     const user = { org_id: orgIdForList };
 
     const staff = await sql`
-      SELECT u.id, u.name, u.email, u.phone, u.specialty, u.department,
+      SELECT u.id, u.name, u.email, u.phone, u.specialty, u.department, u.degrees, u.reg_number, u.profile_slug,
              om.role, om.department AS om_department, om.joined_at,
              COALESCE((SELECT array_agg(sc.clinic_id) FROM staff_clinics sc WHERE sc.user_id = u.id), '{}') AS clinic_ids
       FROM org_members om
@@ -349,6 +361,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
       `;
       await sql`UPDATE users SET org_id = ${admin.org_id as string}, department = ${department ?? ''} WHERE id = ${existing.id}`;
       await setStaffClinics(admin.org_id as string, existing.id as number, clinic_ids);
+      await ensureProfileSlug(existing.id as number);
       return res.json({ success: true, user_id: existing.id, existed: true });
     }
 
@@ -374,6 +387,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
       VALUES (${admin.org_id as string}, ${newUser.id as number}, ${role}, ${department ?? ''})
     `;
     await setStaffClinics(admin.org_id as string, newUser.id as number, clinic_ids);
+    await ensureProfileSlug(newUser.id as number);
 
     res.json({ success: true, user_id: newUser.id, temp_password: password, existed: false });
   } catch (e: any) {
@@ -388,12 +402,22 @@ router.patch('/staff/:id', requireAuth, async (req: Request, res: Response) => {
   const adminId = (req as any).user?.userId;
   const targetId = Number(req.params.id);
   const { role, department, clinic_ids } = req.body;
+  const b = req.body ?? {};
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : undefined);
+  // Staff roles only — this route must never make someone a manager or superadmin.
+  if (role !== undefined && !['doctor', 'nurse', 'receptionist', 'pharmacist', 'labtech', 'billing', 'admin'].includes(role)) {
+    return res.status(400).json({ error: 'Invalid role' });
+  }
 
   try {
     const [admin] = await sql`SELECT org_id, role AS admin_role FROM users WHERE id = ${adminId}`;
     if (!admin?.org_id || !['clinic_admin', 'admin', 'clinic_manager'].includes(admin.admin_role as string)) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
+    // Only people in this clinic can be edited, and the manager's own role is not changed here.
+    const [isMember] = await sql`SELECT 1 FROM org_members WHERE org_id = ${admin.org_id as string} AND user_id = ${targetId}`;
+    if (!isMember) return res.status(404).json({ error: 'Staff member not found' });
+    if (targetId === adminId && role) return res.status(400).json({ error: 'You cannot change your own role' });
     await sql`
       UPDATE org_members SET role = COALESCE(${role ?? null}, role),
         department = COALESCE(${department ?? null}, department)
@@ -402,7 +426,54 @@ router.patch('/staff/:id', requireAuth, async (req: Request, res: Response) => {
     if (role) await sql`UPDATE users SET role = ${role} WHERE id = ${targetId}`;
     if (department) await sql`UPDATE users SET department = ${department} WHERE id = ${targetId}`;
     await setStaffClinics(admin.org_id as string, targetId, clinic_ids);
+
+    // Profile details the manager keeps up to date for their staff.
+    const [member] = await sql`SELECT 1 FROM org_members WHERE org_id = ${admin.org_id as string} AND user_id = ${targetId}`;
+    if (member) {
+      const [cur] = await sql`SELECT role, name FROM users WHERE id = ${targetId}`;
+      let name = str(b.name, 120);
+      if (name !== undefined && name.length < 2) return res.status(400).json({ error: 'Name is too short' });
+      if (name && (role ?? cur?.role) === 'doctor' && !/^dr\.?\s/i.test(name)) name = `Dr. ${name}`;
+      const email = str(b.email, 160)?.toLowerCase();
+      if (email !== undefined) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+        const [taken] = await sql`SELECT id FROM users WHERE email = ${email} AND id <> ${targetId}`;
+        if (taken) return res.status(409).json({ error: 'Another account already uses this email' });
+      }
+      await sql`
+        UPDATE users SET
+          name       = COALESCE(${name ?? null}, name),
+          email      = COALESCE(${email ?? null}, email),
+          phone      = COALESCE(${str(b.phone, 30) ?? null}, phone),
+          specialty  = COALESCE(${str(b.specialty, 120) ?? null}, specialty),
+          degrees    = COALESCE(${str(b.degrees, 200) ?? null}, degrees),
+          reg_number = COALESCE(${str(b.reg_number, 60) ?? null}, reg_number)
+        WHERE id = ${targetId}`;
+      // A doctor gets a public profile address (vyasaa.com/dr/…) like a solo doctor.
+      await ensureProfileSlug(targetId);
+    }
     res.json({ success: true });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── POST /org/staff/:id/reset-password ──────────────────────────────────────
+// The manager gives a staff member a new temporary password (shown once).
+router.post('/staff/:id/reset-password', requireAuth, async (req: Request, res: Response) => {
+  const adminId = (req as any).user?.userId;
+  const targetId = Number(req.params.id);
+  try {
+    const [admin] = await sql`SELECT org_id, role AS admin_role FROM users WHERE id = ${adminId}`;
+    if (!admin?.org_id || !['clinic_admin', 'admin', 'clinic_manager'].includes(admin.admin_role as string)) {
+      return res.status(403).json({ error: 'Unauthorized' });
+    }
+    const [member] = await sql`SELECT 1 FROM org_members WHERE org_id = ${admin.org_id as string} AND user_id = ${targetId}`;
+    if (!member || targetId === adminId) return res.status(404).json({ error: 'Staff member not found' });
+    const password = randomBytes(6).toString('base64url');
+    await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)} WHERE id = ${targetId}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${targetId}`;   // sign out everywhere
+    res.json({ success: true, temp_password: password });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }

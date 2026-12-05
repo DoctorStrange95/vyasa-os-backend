@@ -70,22 +70,16 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
     if (!rows.length) { res.status(404).json({ error: 'Doctor not found' }); return; }
     const r = rows[0];
 
-    // Fetch ALL clinics this doctor is associated with:
-    // primary clinic_id, clinics they own, and clinics they were invited to
-    const clinicIds: string[] = [];
-    if (r.clinic_id) clinicIds.push(r.clinic_id as string);
-
-    const staffRows = await sql`SELECT invited_clinic_ids FROM users WHERE id = ${r.id}`;
-    if (staffRows[0]?.invited_clinic_ids) {
-      const extra = (staffRows[0].invited_clinic_ids as string).split(',').map((s: string) => s.trim()).filter(Boolean);
-      for (const cid of extra) if (!clinicIds.includes(cid)) clinicIds.push(cid);
-    }
-
+    // Every clinic the doctor works at (own chamber, clinics of their
+    // organisation they are assigned to, older invite links).
     const clinics = await sql`
-      SELECT DISTINCT id, name, address, phone, timings, schedule,
-                      state, city, pincode, lat, lng
-      FROM clinics
-      WHERE id = ANY(${clinicIds.length ? clinicIds : ['__none__']}) OR owner_id = ${r.id}
+      SELECT c.id, c.name, c.address, c.phone, c.timings, c.schedule, c.fee,
+             c.state, c.city, c.pincode, c.lat, c.lng, o.name AS org_name
+      FROM clinics c
+      LEFT JOIN organizations o ON o.owner_id = c.owner_id
+      WHERE c.id IN (SELECT doctor_clinics(${r.id}::int))
+        AND c.public_enabled IS NOT false
+      ORDER BY c.created_at ASC
     `;
 
     res.json({
@@ -119,7 +113,10 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       // All clinics
       clinics: clinics.map(c => ({
         id: c.id,
-        name: c.name,
+        // "Nilkant — Branch 2" for a branch of an organisation
+        name: c.org_name && c.org_name !== c.name ? `${c.org_name} — ${c.name}` : c.name,
+        organisation: c.org_name || '',
+        fee: c.fee != null ? Number(c.fee) : null,
         address: c.address || '',
         phone: c.phone || '',
         timings: c.timings || '',
@@ -161,12 +158,11 @@ router.get('/doctor/:slug/slots', async (req: Request, res: Response) => {
     const clinicRows = requestedClinic
       ? await sql`
           SELECT schedule, max_patients FROM clinics
-          WHERE id = ${requestedClinic}
-            AND (id = ${clinicId ?? '__none__'} OR owner_id = ${doctorId})
+          WHERE id = ${requestedClinic} AND id IN (SELECT doctor_clinics(${doctorId}::int))
         `
       : await sql`
           SELECT schedule, max_patients FROM clinics
-          WHERE id = ${clinicId ?? '__none__'} OR owner_id = ${doctorId}
+          WHERE id IN (SELECT doctor_clinics(${doctorId}::int))
         `;
     if (requestedClinic && !clinicRows.length) {
       res.status(404).json({ error: 'Clinic not found for this doctor' }); return;
@@ -303,9 +299,7 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
     let bookClinic: string | null = null;
     if (clinic_id) {
       const owned = await sql`
-        SELECT c.id FROM clinics c
-        JOIN users u ON u.id = ${doctorId}
-        WHERE c.id = ${clinic_id} AND (c.owner_id = ${doctorId} OR c.id = u.clinic_id)
+        SELECT id FROM clinics WHERE id = ${clinic_id} AND id IN (SELECT doctor_clinics(${doctorId}::int))
       `;
       if (owned.length) bookClinic = clinic_id as string;
     }
@@ -361,7 +355,7 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
     const scheduleExists = sql`
       EXISTS (
         SELECT 1 FROM clinics c2, jsonb_array_elements(c2.schedule) d
-        WHERE (c2.owner_id = u.id OR c2.id = u.clinic_id)
+        WHERE c2.id IN (SELECT doctor_clinics(u.id))
           AND (d->>'open')::boolean
       )`;
 
@@ -460,35 +454,41 @@ router.get('/doctors', async (req: Request, res: Response) => {
       SELECT u.id, u.name, u.specialty, u.degrees,
              u.profile_slug, u.profile_photo_url,
              u.years_experience, u.consultation_fee,
-             u.accepting_patients, u.city, u.state,
+             u.accepting_patients,
+             COALESCE(NULLIF(u.city, ''), o.city) AS city, COALESCE(NULLIF(u.state, ''), o.state) AS state,
              u.bio, u.is_featured,
-             p.doctor_name, p.clinic_name, p.address, p.timings, p.phone,
+             p.doctor_name, p.timings,
+             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
+             COALESCE(NULLIF(o.phone, ''), p.phone) AS phone,
              EXISTS (
                SELECT 1 FROM clinics c2, jsonb_array_elements(c2.schedule) d
-               WHERE (c2.owner_id = u.id OR c2.id = u.clinic_id)
+               WHERE c2.id IN (SELECT doctor_clinics(u.id))
                  AND (d->>'open')::boolean
              ) AS has_schedule
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
+      LEFT JOIN organizations o ON o.id = u.org_id
       WHERE u.public_profile_enabled = true
         AND u.approval_status = 'approved'
         AND u.profile_slug IS NOT NULL
         AND u.show_in_directory IS NOT false
-        AND (${state ?? null}::text IS NULL OR LOWER(u.state) = LOWER(${state ?? ''}))
-        AND (${city ?? null}::text IS NULL OR LOWER(u.city) = LOWER(${city ?? ''}))
+        AND (${state ?? null}::text IS NULL OR LOWER(COALESCE(NULLIF(u.state, ''), o.state)) = LOWER(${state ?? ''}))
+        AND (${city ?? null}::text IS NULL OR LOWER(COALESCE(NULLIF(u.city, ''), o.city)) = LOWER(${city ?? ''}))
         AND (${specialty ?? null}::text IS NULL OR LOWER(u.specialty) ILIKE ${specialty ? `%${specialty}%` : ''})
         AND (${search ?? null}::text IS NULL
              OR LOWER(u.name) ILIKE ${search ? `%${search}%` : ''}
              OR LOWER(u.specialty) ILIKE ${search ? `%${search}%` : ''}
              OR LOWER(u.city) ILIKE ${search ? `%${search}%` : ''}
-             OR LOWER(p.clinic_name) ILIKE ${search ? `%${search}%` : ''})
+             OR LOWER(p.clinic_name) ILIKE ${search ? `%${search}%` : ''}
+             OR LOWER(o.name) ILIKE ${search ? `%${search}%` : ''})
       ORDER BY
         CASE WHEN ${sortKey} = 'experience' THEN u.years_experience END DESC NULLS LAST,
         CASE WHEN ${sortKey} = 'newest'     THEN u.created_at END DESC,
         CASE WHEN ${sortKey} = 'name'       THEN LOWER(u.name) END ASC NULLS LAST,
         (u.accepting_patients IS NOT FALSE AND EXISTS (
            SELECT 1 FROM clinics c2, jsonb_array_elements(c2.schedule) d
-           WHERE (c2.owner_id = u.id OR c2.id = u.clinic_id)
+           WHERE c2.id IN (SELECT doctor_clinics(u.id))
              AND (d->>'open')::boolean
          )) DESC,
         u.is_featured DESC NULLS LAST,

@@ -896,6 +896,30 @@ export async function runMigrations() {
       UNION SELECT clinic_id FROM staff_clinics WHERE user_id = uid
     $$
   `;
+  // The clinics a doctor works at ("chambers"): clinics they own, their own
+  // clinic, clinics of their organisation they are assigned to, and older
+  // invite-based links. Drives the public profile, booking slots and checks.
+  await sql`
+    CREATE OR REPLACE FUNCTION doctor_clinics(uid integer) RETURNS SETOF text
+    LANGUAGE sql STABLE AS $$
+      SELECT id FROM clinics WHERE owner_id = uid
+      UNION SELECT clinic_id FROM users WHERE id = uid AND clinic_id IS NOT NULL
+      UNION SELECT clinic_id FROM staff_clinics WHERE user_id = uid
+      UNION SELECT TRIM(x) FROM users, unnest(string_to_array(COALESCE(invited_clinic_ids, ''), ',')) AS x
+            WHERE id = uid AND TRIM(x) <> ''
+    $$
+  `;
+  // Doctors working in a clinic get a public profile like solo doctors.
+  {
+    const noSlugDocs = await sql`SELECT id, name FROM users WHERE role IN ('doctor', 'clinic_admin') AND profile_slug IS NULL AND approval_status = 'approved'`;
+    for (const u of noSlugDocs) {
+      const base = String(u.name).toLowerCase().replace(/^dr\.?\s+/i, '').replace(/[^a-z0-9\s]/g, '').trim().replace(/\s+/g, '-').slice(0, 80) || `doctor-${u.id}`;
+      let slug = base, n = 2;
+      while ((await sql`SELECT 1 FROM users WHERE profile_slug = ${slug}`).length) slug = `${base}-${n++}`;
+      await sql`UPDATE users SET profile_slug = ${slug} WHERE id = ${u.id} AND profile_slug IS NULL`;
+    }
+  }
+
   // Nurse's work, shared across the clinic.
   await sql`
     CREATE TABLE IF NOT EXISTS nursing_notes (
