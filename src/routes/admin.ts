@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
+import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
 import { sendMail, approvalEmail } from '../lib/mailer';
 
 const router = Router();
@@ -109,6 +110,27 @@ router.post('/users/:id/unblock', async (req: Request, res: Response) => {
 });
 
 // ─── Analytics ───────────────────────────────────────────────────────────────
+
+// ─── Clinical insights: what is diagnosed and prescribed, de-identified ─────
+
+router.get('/clinical-insights', async (req: Request, res: Response) => {
+  const days = Math.min(730, Math.max(7, Number(req.query.days) || 90));
+  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+  // Test and demo accounts are left out so they do not skew the picture.
+  const rows = await sql`
+    SELECT v.created_at, v.doctor_id,
+           v.data->>'diagnosis' AS diagnosis, v.data->>'icdCode' AS icd, v.data->'drugs' AS drugs,
+           p.age, p.gender, COALESCE(NULLIF(c.state, ''), NULLIF(oc.state, '')) AS state
+    FROM visits v
+    LEFT JOIN patients p ON p.id = v.patient_id
+    LEFT JOIN clinics c ON c.id = v.clinic_id
+    LEFT JOIN LATERAL (SELECT state FROM clinics WHERE owner_id = v.doctor_id AND state <> '' LIMIT 1) oc ON true
+    LEFT JOIN users u ON u.id = v.doctor_id
+    WHERE v.created_at >= ${since}
+      AND (u.email IS NULL OR (u.email NOT LIKE 'claude-%' AND u.email NOT LIKE '%@example.com'))
+  `;
+  res.json(buildInsights(rows as unknown as InsightRow[], days));
+});
 
 // ─── Data health: are all clinical records on the server and linked? ─────────
 // Clinical records whose patient row is missing ("orphans") cannot be seen in
