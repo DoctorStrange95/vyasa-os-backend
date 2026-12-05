@@ -1,0 +1,55 @@
+import { randomUUID } from 'crypto';
+import sql from '../db';
+import { maybeDecrypt, maybeEncrypt } from './crypto';
+import { nextMrn } from './mrn';
+
+/**
+ * A booking made from a patient's Vyasa account is tied to the clinic's own
+ * patient record when the doctor confirms it. The same family member is
+ * always the same patient (same MRN) within one clinic / organisation; the
+ * first booking there creates the record from their profile — name, age,
+ * sex, phone, blood group and allergies — so the doctor sees them at once.
+ * The link is what later lets the patient see their prescriptions and reports.
+ */
+export async function linkBookingPatient(booking: Record<string, any>, clinicId: string): Promise<string | null> {
+  if (!booking.account_id) return null;
+  if (booking.patient_record_id) return booking.patient_record_id as string;
+  const profileId = (booking.profile_id as string | null) ?? null;
+
+  // Same person already known to this clinic or another clinic of the same organisation?
+  if (profileId) {
+    const [known] = await sql`
+      SELECT pl.patient_id FROM patient_links pl
+      JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
+      WHERE pl.profile_id = ${profileId}
+        AND (p.clinic_id = ${clinicId}
+             OR p.clinic_id IN (SELECT id FROM clinics WHERE owner_id = (SELECT owner_id FROM clinics WHERE id = ${clinicId})))
+      ORDER BY pl.created_at ASC LIMIT 1`;
+    if (known) {
+      await sql`UPDATE booking_requests SET patient_record_id = ${known.patient_id} WHERE id = ${booking.id}`;
+      return known.patient_id as string;
+    }
+  }
+
+  const [profile] = profileId
+    ? await sql`SELECT * FROM patient_profiles WHERE id = ${profileId} AND account_id = ${booking.account_id}`
+    : [];
+  const [account] = await sql`SELECT phone FROM users WHERE id = ${booking.account_id}`;
+  const name = (profile ? maybeDecrypt(profile.name as string) : null) || (booking.patient_name as string);
+  const age = profile?.dob
+    ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000))
+    : (profile?.age ?? booking.patient_age ?? null);
+  const phone = (profile ? maybeDecrypt(profile.phone as string | null) : null) || (account?.phone as string | null) || (booking.patient_phone as string | null) || null;
+  const [doctor] = await sql`SELECT name FROM users WHERE id = ${booking.doctor_id}`;
+  const id = `pt-${randomUUID()}`;
+  await sql`
+    INSERT INTO patients (id, clinic_id, name, age, gender, mrn, phone, blood_group, status, priority, allergies, attending_doctor, attending_doctor_id)
+    VALUES (${id}, ${clinicId}, ${maybeEncrypt(name)}, ${age}, ${(profile?.sex as string) ?? (booking.patient_gender as string) ?? 'M'},
+            ${await nextMrn(clinicId)}, ${maybeEncrypt(phone)}, ${(profile?.blood_group as string | null) ?? null}, 'OPD', 'Stable',
+            ${JSON.stringify(profile?.allergies ?? [])}, ${(doctor?.name as string) ?? null}, ${booking.doctor_id ?? null})`;
+  await sql`
+    INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id)
+    VALUES (${booking.account_id}, ${id}, ${profileId}, ${clinicId}) ON CONFLICT DO NOTHING`;
+  await sql`UPDATE booking_requests SET patient_record_id = ${id} WHERE id = ${booking.id}`;
+  return id;
+}

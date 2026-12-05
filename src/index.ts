@@ -14,6 +14,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import sql, { runMigrations } from './db';
 import { backfillMissingMrns } from './lib/mrn';
+import { linkBookingPatient } from './lib/portalLink';
 import authRouter from './routes/auth';
 import patientsRouter from './routes/patients';
 import visitsRouter from './routes/visits';
@@ -393,8 +394,9 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
     // Still isolated per clinic: a doctor never sees another clinic's bookings.
     const rows = status
       ? await sql`
-          SELECT br.*, c.name AS clinic_name FROM booking_requests br
+          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
+          LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
           WHERE br.status = ${status as string}
             AND (
               br.doctor_id = ${userId}
@@ -404,8 +406,9 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
             )
           ORDER BY br.created_at DESC`
       : await sql`
-          SELECT br.*, c.name AS clinic_name FROM booking_requests br
+          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
+          LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
           WHERE (
               br.doctor_id = ${userId}
               OR (${clinicId} <> '' AND br.clinic_id = ${clinicId})
@@ -465,11 +468,15 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
           meetLink = (docRow?.video_meet_link as string) ?? '';
         }
 
+        // Booked from a patient account: tie it to the clinic's record for that
+        // person (created with an MRN on first visit), so the queue, the
+        // prescription and the patient's own app all point at one record.
+        const recordId = await linkBookingPatient(booking, aptClinicId).catch(e => { console.error('[booking→patient link]', e); return null; });
         await sql`
           INSERT INTO appointments (id, clinic_id, patient_id, patient_name, patient_age, patient_gender, doctor_id,
             date, time, reason, status, consultation_type, google_meet_link)
           VALUES (
-            ${aptId}, ${aptClinicId}, NULL, ${booking.patient_name as string},
+            ${aptId}, ${aptClinicId}, ${recordId}, ${booking.patient_name as string},
             ${booking.patient_age ? Number(booking.patient_age) : null},
             ${(booking.patient_gender as string | null) ?? 'M'},
             ${(booking.doctor_id as number | null) ?? userId},
@@ -482,7 +489,20 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
           )
           ON CONFLICT DO NOTHING
         `.catch((e) => console.error('[booking→appointment]', e));
+        await sql`UPDATE booking_requests SET appointment_id = ${aptId} WHERE id = ${booking.id}`.catch(() => {});
       }
+    }
+
+    // A booking from a patient account that the clinic declines: tell the patient.
+    if (status === 'cancelled' && booking.account_id && booking.patient_email) {
+      try {
+        const [doc] = await sql`SELECT name FROM users WHERE id = ${booking.doctor_id}`;
+        const { bookingDeclinedPatientEmail, sendMail } = await import('./lib/mailer');
+        const mail = bookingDeclinedPatientEmail({ patientName: booking.patient_name as string, doctorName: (doc?.name as string) ?? 'The doctor',
+          date: booking.preferred_date as string, time: booking.preferred_time as string, note: (booking.notes as string) || '' });
+        sendMail(booking.patient_email as string, mail.subject, mail.html);
+      } catch (e) { console.error('[decline notify]', e); }
+      if (booking.appointment_id) await sql`UPDATE appointments SET status = 'cancelled' WHERE id = ${booking.appointment_id}`.catch(() => {});
     }
 
     // Notify the patient when their booking is confirmed: email + WhatsApp (fire-and-forget)

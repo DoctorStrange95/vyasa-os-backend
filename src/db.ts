@@ -931,6 +931,24 @@ export async function runMigrations() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partners_kind_city ON partners(kind, city)`;
+  // Bookings made from a patient account, and the clinic record they were tied to.
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS account_id INTEGER`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS profile_id TEXT`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS patient_record_id TEXT`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS appointment_id TEXT`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_booking_requests_account ON booking_requests(account_id)`;
+  // Which clinic patient records belong to which patient account (and family member).
+  // Only these records' prescriptions and reports are shown in the patient's app.
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_links (
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      patient_id TEXT NOT NULL,
+      profile_id TEXT,
+      clinic_id TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (account_id, patient_id)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patient_links_profile ON patient_links(profile_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.

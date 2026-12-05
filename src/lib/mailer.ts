@@ -307,3 +307,15 @@ export function newPartnerSignupEmail(d: { kind: string; name: string; contactNa
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/app/admin" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Review in Super Admin →</a></p>`),
   };
 }
+
+/** A booking made from the patient's account that the clinic could not take. */
+export function bookingDeclinedPatientEmail(d: { patientName: string; doctorName: string; date: string; time: string; note: string }): { subject: string; html: string } {
+  return {
+    subject: `Your booking with ${d.doctorName} was not confirmed`,
+    html: layout('Booking not confirmed', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Dear ${escapeHtml(d.patientName)}, ${escapeHtml(d.doctorName)} could not confirm your visit on
+        <b>${escapeHtml(d.date)}</b> at <b>${escapeHtml(d.time)}</b>.</p>
+      ${d.note ? `<p style="color:#475569;font-size:14px;line-height:1.7"><b>Note from the clinic:</b> ${escapeHtml(d.note)}</p>` : ''}
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient/book" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Book another time →</a></p>`),
+  };
+}

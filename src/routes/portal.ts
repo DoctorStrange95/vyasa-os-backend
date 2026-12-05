@@ -5,7 +5,8 @@ import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
 import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
-import { sendMail, emailCodeEmail, newPartnerSignupEmail } from '../lib/mailer';
+import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
+import { waNewBookingDoctor } from '../lib/whatsapp';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -351,6 +352,162 @@ router.patch('/partner', requireAuth, handle(async (req, res) => {
   await sql`UPDATE users SET name = ${p.name}, phone = ${p.phone}, city = ${p.city}, state = ${p.state},
     license_number = ${p.licence_no ?? p.nabl_no} WHERE id = ${userId}`;
   res.json(partnerToApi(row));
+}));
+
+// ─── Bookings from the patient's account ─────────────────────────────────────
+const todayIST = () => new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+
+function bookingToApi(b: Record<string, any>) {
+  return {
+    id: Number(b.id), status: b.status, date: b.preferred_date, time: b.preferred_time, reason: b.reason ?? '', notes: b.notes ?? '',
+    patientName: b.patient_name, profileId: b.profile_id ?? null, createdAt: b.created_at,
+    doctorName: b.doctor_name ?? '', specialty: b.specialty ?? '', doctorSlug: b.profile_slug ?? '',
+    clinicName: b.org_name && b.org_name !== b.clinic_name ? `${b.org_name} — ${b.clinic_name}` : (b.clinic_name ?? ''),
+    clinicAddress: b.clinic_address ?? '', clinicPhone: b.clinic_phone ?? '', fee: b.clinic_fee != null ? Number(b.clinic_fee) : null,
+  };
+}
+
+router.post('/bookings', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const accountId = req.user!.userId;
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const slug = str(b.doctorSlug, 120);
+  const date = str(b.date, 10), time = str(b.time, 5);
+  const reason = str(b.reason, 300);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) fail('Choose a date and time');
+  if (date < todayIST()) fail('That date has passed — choose another');
+  const [profile] = await sql`SELECT * FROM patient_profiles WHERE id = ${str(b.profileId, 80)} AND account_id = ${accountId}`;
+  if (!profile) fail('Choose who the visit is for');
+  const [doctor] = await sql`
+    SELECT id, name, email, phone FROM users
+    WHERE profile_slug = ${slug} AND public_profile_enabled = true AND accepting_patients = true AND approval_status = 'approved'`;
+  if (!doctor) { res.status(404).json({ error: 'This doctor is not taking bookings right now' }); return; }
+  let clinicId: string | null = null;
+  const wanted = str(b.clinicId, 80);
+  if (wanted) {
+    const [ok] = await sql`SELECT id FROM clinics WHERE id = ${wanted} AND id IN (SELECT doctor_clinics(${doctor.id}::int))`;
+    if (!ok) fail('Choose one of the doctor’s clinics');
+    clinicId = wanted;
+  }
+  const [taken] = await sql`
+    SELECT id FROM booking_requests WHERE doctor_id = ${doctor.id} AND preferred_date = ${date} AND preferred_time = ${time}
+      AND status IN ('pending', 'confirmed')`;
+  if (taken) { res.status(409).json({ error: 'This time was just booked by someone else. Please choose another.' }); return; }
+  const [twice] = await sql`
+    SELECT id FROM booking_requests WHERE account_id = ${accountId} AND profile_id = ${profile.id} AND doctor_id = ${doctor.id}
+      AND preferred_date = ${date} AND status IN ('pending', 'confirmed')`;
+  if (twice) { res.status(409).json({ error: 'There is already a booking for this person with this doctor that day.' }); return; }
+  const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM booking_requests WHERE account_id = ${accountId} AND status = 'pending'`;
+  if (n >= 5) fail('You have 5 bookings waiting for confirmation. Wait for the clinics to reply before booking more.');
+
+  const [acct] = await sql`SELECT email, phone FROM users WHERE id = ${accountId}`;
+  const name = maybeDecrypt(profile.name as string) ?? '';
+  const phone = maybeDecrypt(profile.phone as string | null) || (acct?.phone as string | null) || '';
+  const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
+  const [row] = await sql`
+    INSERT INTO booking_requests (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender,
+                                  reason, preferred_date, preferred_time, account_id, profile_id)
+    VALUES (${doctor.id}, ${clinicId}, ${name}, ${phone.replace(/\D/g, '').slice(-10)}, ${acct?.email ?? ''}, ${age},
+            ${profile.sex ?? 'M'}, ${reason}, ${date}, ${time}, ${accountId}, ${profile.id})
+    RETURNING *`;
+  try {
+    const [c] = clinicId ? await sql`SELECT name FROM clinics WHERE id = ${clinicId}` : [];
+    if (doctor.email) {
+      const mail = newBookingDoctorEmail({ doctorName: doctor.name, patientName: name, patientPhone: phone, date, time,
+        clinicName: (c?.name as string) || undefined, reason: reason || undefined });
+      sendMail(doctor.email as string, mail.subject, mail.html);
+    }
+    if (doctor.phone) waNewBookingDoctor(doctor.phone as string, { patientName: name, patientPhone: phone, date, time });
+  } catch (e) { console.error('[portal booking notify]', e); }
+  res.status(201).json(bookingToApi({ ...row, doctor_name: doctor.name }));
+}));
+
+router.get('/bookings', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const rows = await sql`
+    SELECT br.*, u.name AS doctor_name, u.specialty, u.profile_slug, c.name AS clinic_name, c.address AS clinic_address,
+           c.phone AS clinic_phone, c.fee AS clinic_fee, o.name AS org_name
+    FROM booking_requests br
+    JOIN users u ON u.id = br.doctor_id
+    LEFT JOIN clinics c ON c.id = br.clinic_id
+    LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    WHERE br.account_id = ${req.user!.userId}
+    ORDER BY br.preferred_date DESC, br.preferred_time DESC LIMIT 200`;
+  res.json(rows.map(bookingToApi));
+}));
+
+router.post('/bookings/:id/cancel', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [row] = await sql`
+    UPDATE booking_requests SET status = 'cancelled',
+      notes = TRIM(BOTH ' ' FROM CONCAT(COALESCE(notes, ''), ' (cancelled by patient)'))
+    WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}
+      AND status IN ('pending', 'confirmed') AND preferred_date >= ${todayIST()}
+    RETURNING *`;
+  if (!row) { res.status(404).json({ error: 'This booking can no longer be cancelled here — please call the clinic.' }); return; }
+  if (row.appointment_id) await sql`UPDATE appointments SET status = 'cancelled' WHERE id = ${row.appointment_id} AND status = 'scheduled'`;
+  res.json({ ok: true });
+}));
+
+// ─── The patient's records: only clinic records tied to this account ─────────
+router.get('/records', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const visits = await sql`
+    SELECT v.id, v.patient_id, v.date, v.doctor_name, v.data, v.created_at, pl.profile_id,
+           c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, o.name AS org_name,
+           u.degrees, u.reg_number, u.specialty
+    FROM visits v
+    JOIN patient_links pl ON pl.patient_id = v.patient_id AND pl.account_id = ${me}
+    LEFT JOIN clinics c ON c.id = v.clinic_id
+    LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    LEFT JOIN users u ON u.id = v.doctor_id
+    ORDER BY v.date DESC, v.created_at DESC LIMIT 300`;
+  const labs = await sql`
+    SELECT l.id, l.patient_id, l.test_name, l.ordered_at, l.status, l.result, l.unit, l.ref_range, l.params, l.result_time,
+           l.report_date, l.lab_name, (l.report_data_url IS NOT NULL) AS has_report, pl.profile_id
+    FROM lab_orders l
+    JOIN patient_links pl ON pl.patient_id = l.patient_id AND pl.account_id = ${me}
+    ORDER BY l.ordered_at DESC LIMIT 300`;
+  const records = await sql`
+    SELECT pl.patient_id, pl.profile_id, p.mrn, c.name AS clinic_name, o.name AS org_name
+    FROM patient_links pl
+    JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
+    LEFT JOIN clinics c ON c.id = p.clinic_id
+    LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    WHERE pl.account_id = ${me}`;
+  const place = (r: Record<string, any>) => (r.org_name && r.org_name !== r.clinic_name ? `${r.org_name} — ${r.clinic_name}` : (r.clinic_name ?? ''));
+  res.json({
+    // Only what is printed on the prescription — never the doctor's private notes.
+    visits: visits.map(v => {
+      const d = (v.data ?? {}) as Record<string, any>;
+      return {
+        id: v.id, profileId: v.profile_id, date: v.date, doctorName: v.doctor_name, degrees: v.degrees ?? '', regNumber: v.reg_number ?? '',
+        specialty: v.specialty ?? '', clinicName: d.atClinicName || place(v), clinicAddress: v.clinic_address ?? '', clinicPhone: v.clinic_phone ?? '',
+        chiefComplaint: d.chiefComplaint ?? '', diagnosis: d.diagnosis ?? '', secondaryDx: d.secondaryDx ?? '',
+        vitals: d.vitalsSnapshot ?? null, drugs: Array.isArray(d.drugs) ? d.drugs.filter((x: any) => x?.drug) : [],
+        investigation: d.investigation ?? '', advice: d.advice ?? '', followUp: d.followUp ?? '',
+        referral: d.referral ? { specialty: d.referral.specialty ?? '', doctorName: d.referral.doctorName ?? '' } : null,
+        consultationType: d.consultationType ?? 'offline',
+      };
+    }),
+    labs: labs.map(l => ({
+      id: l.id, profileId: l.profile_id, testName: l.test_name, orderedAt: l.ordered_at, status: l.status, result: l.result ?? '',
+      unit: l.unit ?? '', refRange: l.ref_range ?? '', params: l.params ?? null, resultTime: l.result_time ?? l.report_date ?? null,
+      labName: l.lab_name ?? '', hasReport: !!l.has_report,
+    })),
+    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: place(r) })),
+  });
+}));
+
+router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [row] = await sql`
+    SELECT l.report_data_url FROM lab_orders l
+    JOIN patient_links pl ON pl.patient_id = l.patient_id AND pl.account_id = ${req.user!.userId}
+    WHERE l.id = ${req.params.id}`;
+  if (!row?.report_data_url) { res.status(404).json({ error: 'No report uploaded' }); return; }
+  res.json({ reportDataUrl: row.report_data_url });
 }));
 
 export default router;
