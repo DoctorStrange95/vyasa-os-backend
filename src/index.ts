@@ -13,6 +13,7 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 
 import sql, { runMigrations } from './db';
+import { backfillMissingMrns } from './lib/mrn';
 import authRouter from './routes/auth';
 import patientsRouter from './routes/patients';
 import visitsRouter from './routes/visits';
@@ -766,6 +767,10 @@ const PORT = Number(process.env.PORT ?? 3001);
 
 async function start() {
   await runMigrations();
+  try {
+    const n = await backfillMissingMrns();
+    if (n) console.log(`🪪 Gave ${n} patient(s) without an MRN one`);
+  } catch (e) { console.error('MRN backfill failed', e); }
 
   // Ensure superadmin exists — credentials MUST come from env vars, never hardcoded
   const saEmail = process.env.SUPERADMIN_EMAIL;

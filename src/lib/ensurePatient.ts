@@ -1,5 +1,6 @@
 import sql from '../db';
 import { maybeEncrypt } from './crypto';
+import { nextMrn } from './mrn';
 
 export interface PatientSnapshot {
   id?: string; name?: string; age?: number | string; gender?: string; mrn?: string; phone?: string;
@@ -19,7 +20,7 @@ export async function ensurePatient(p: PatientSnapshot | undefined, clinicId: st
   const age = p.age != null && !Number.isNaN(Number(p.age)) ? Number(p.age) : null;
   await sql`
     INSERT INTO patients (id, clinic_id, name, age, gender, mrn, phone, status, priority, attending_doctor, attending_doctor_id)
-    VALUES (${p.id}, ${clinicId}, ${maybeEncrypt(p.name.trim())}, ${age}, ${p.gender ?? 'M'}, ${p.mrn ?? null},
+    VALUES (${p.id}, ${clinicId}, ${maybeEncrypt(p.name.trim())}, ${age}, ${p.gender ?? 'M'}, ${await nextMrn(clinicId)},
             ${maybeEncrypt(p.phone ?? null)}, 'OPD', 'Stable', ${userName}, ${userId})
     ON CONFLICT (id) DO NOTHING
   `;

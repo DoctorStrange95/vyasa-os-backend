@@ -872,6 +872,9 @@ export async function runMigrations() {
   // so they can refuse resurrection and so other devices can learn of them.
   await sql`ALTER TABLE patients ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
+  // Server-issued MRNs: one running number per organisation / solo doctor.
+  await sql`CREATE TABLE IF NOT EXISTS mrn_counters (scope TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.
   // Kept on pad_settings so it follows the doctor across devices.

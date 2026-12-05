@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
 
@@ -119,13 +120,16 @@ router.post('/', async (req: Request, res: Response) => {
   }
 
   const userId = req.user!.userId;
-  const [existing] = await sql`SELECT deleted_at FROM patients WHERE id = ${d.id}`;
+  const [existing] = await sql`SELECT deleted_at, mrn FROM patients WHERE id = ${d.id}`;
   if (existing?.deleted_at) {
     // A device replaying a save for a patient someone deleted. Refuse it with
     // 410 so the client drops the queued write instead of re-creating the row.
     res.status(410).json({ error: 'Patient was deleted', code: 'deleted' });
     return;
   }
+
+  // The server issues the MRN when the patient is first saved (or still has none).
+  const mrn = existing?.mrn && String(existing.mrn).trim() ? null : await nextMrn(clinicId);
 
   const encName = maybeEncrypt(d.name);
   const encPhone = maybeEncrypt(d.phone ?? null);
@@ -142,7 +146,7 @@ router.post('/', async (req: Request, res: Response) => {
       death_date, death_cause, referred_hospital, referred_dept, referred_doctor,
       referral_reason, referral_urgency, locality
     ) VALUES (
-      ${d.id}, ${clinicId}, ${encName}, ${d.age ?? null}, ${d.gender ?? 'M'}, ${d.mrn ?? null},
+      ${d.id}, ${clinicId}, ${encName}, ${d.age ?? null}, ${d.gender ?? 'M'}, ${mrn},
       ${encPhone}, ${d.email ?? null}, ${d.bloodGroup ?? null},
       ${d.status ?? 'OPD'}, ${d.priority ?? 'Stable'}, ${d.ward ?? null}, ${d.bed ?? null},
       ${d.admitDate ?? null}, ${d.dischargeDate ?? null}, ${encDiagnosis},
@@ -154,6 +158,7 @@ router.post('/', async (req: Request, res: Response) => {
       ${d.referralReason ?? null}, ${d.referralUrgency ?? null}, ${d.locality ?? null}
     )
     ON CONFLICT (id) DO UPDATE SET
+      mrn = COALESCE(NULLIF(TRIM(patients.mrn), ''), EXCLUDED.mrn),
       name = EXCLUDED.name, age = EXCLUDED.age, gender = EXCLUDED.gender,
       phone = EXCLUDED.phone, email = EXCLUDED.email, blood_group = EXCLUDED.blood_group,
       status = EXCLUDED.status, priority = EXCLUDED.priority,
@@ -176,7 +181,7 @@ router.post('/', async (req: Request, res: Response) => {
     return;
   }
 
-  auditFromReq(req, 'patient.create', 'patient', d.id, { mrn: d.mrn, status: d.status });
+  auditFromReq(req, 'patient.create', 'patient', d.id, { mrn: patient.mrn, status: d.status });
   res.status(201).json(mapPatient(patient as Record<string, unknown>));
 });
 

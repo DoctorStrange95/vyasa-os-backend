@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { nextBillNo } from '../lib/mrn';
 
 // Patient bills: line items (consultation, bed days, tests, medicines,
 // procedures, other), discount and payments. The server owns the totals.
@@ -54,7 +55,9 @@ function toApi(b: Record<string, any>) {
 
 async function findBill(id: string, userId: number, clinicId: string) {
   const [b] = await sql`
-    SELECT b.*, c.name AS clinic_name FROM bills b LEFT JOIN clinics c ON c.id = b.clinic_id
+    SELECT b.*, COALESCE(NULLIF(p.mrn, ''), b.mrn) AS mrn, c.name AS clinic_name FROM bills b
+    LEFT JOIN clinics c ON c.id = b.clinic_id
+    LEFT JOIN patients p ON p.id = b.patient_id
     WHERE b.id = ${id} AND (b.clinic_id = ${clinicId} OR b.clinic_id IN (SELECT visible_clinics(${userId}::int)))`;
   return b;
 }
@@ -67,10 +70,12 @@ router.get('/bills', async (req: Request, res: Response) => {
   const q = str(req.query.q, 80).toLowerCase();
   const patientId = str(req.query.patientId, 80);
   const rows = await sql`
-    SELECT b.*, c.name AS clinic_name FROM bills b LEFT JOIN clinics c ON c.id = b.clinic_id
+    SELECT b.*, COALESCE(NULLIF(p.mrn, ''), b.mrn) AS mrn, c.name AS clinic_name FROM bills b
+    LEFT JOIN clinics c ON c.id = b.clinic_id
+    LEFT JOIN patients p ON p.id = b.patient_id
     WHERE (b.clinic_id = ${clinicId} OR b.clinic_id IN (SELECT visible_clinics(${userId}::int)))
       AND (${patientId} <> '' AND b.patient_id = ${patientId} OR ${patientId} = '' AND b.created_at >= ${since})
-      AND (${q} = '' OR LOWER(b.patient_name) LIKE ${'%' + q + '%'} OR LOWER(COALESCE(b.mrn, '')) LIKE ${'%' + q + '%'}
+      AND (${q} = '' OR LOWER(b.patient_name) LIKE ${'%' + q + '%'} OR LOWER(COALESCE(p.mrn, b.mrn, '')) LIKE ${'%' + q + '%'}
            OR LOWER(COALESCE(b.bill_no, '')) LIKE ${'%' + q + '%'})
     ORDER BY b.created_at DESC LIMIT 1000`;
   res.json(rows.map(toApi));
@@ -95,19 +100,20 @@ router.post('/bills', async (req: Request, res: Response) => {
   const [existing] = await sql`SELECT id FROM bills WHERE id = ${id}`;
   if (existing) { const e = await findBill(id, userId, tokenClinic); return res.json(e ? toApi(e) : { id }); }
 
+  // The patient's MRN as the server has it (the device copy may be out of date).
+  const [pt] = await sql`SELECT mrn FROM patients WHERE id = ${patientId}`;
+  const mrn = (pt?.mrn as string | undefined)?.trim() || str(b.mrn, 40);
   const items = cleanItems(b.items);
   const payments: Payment[] = Array.isArray(b.payments)
     ? b.payments.slice(0, 50).map((p: any, i: number) => ({ id: str(p?.id, 80) || `pay-${Date.now()}-${i}`, amount: round2(num(p?.amount)), mode: MODES.includes(p?.mode) ? p.mode : 'cash', ref: str(p?.ref, 120) || undefined, at: new Date().toISOString(), by: req.user!.name })).filter((p: Payment) => p.amount > 0)
     : [];
   const discount = round2(num(b.discount));
   const t = totals(items, discount, payments, false);
-  // Bill number per organisation (or clinic), e.g. B-2612-0042
-  const ym = new Date().toISOString().slice(2, 7).replace('-', '');
-  const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM bills WHERE clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${tokenClinic}`;
-  const billNo = `B-${ym}-${String(n + 1).padStart(4, '0')}`;
+  // One running bill number per organisation, e.g. B-2612-0042
+  const billNo = await nextBillNo(clinicId);
   const [row] = await sql`
     INSERT INTO bills (id, clinic_id, patient_id, patient_name, mrn, bill_no, items, payments, subtotal, discount, total, paid, status, notes, created_by, updated_at)
-    VALUES (${id}, ${clinicId}, ${patientId}, ${patientName}, ${str(b.mrn, 40)}, ${billNo}, ${JSON.stringify(items)}, ${JSON.stringify(payments)},
+    VALUES (${id}, ${clinicId}, ${patientId}, ${patientName}, ${mrn}, ${billNo}, ${JSON.stringify(items)}, ${JSON.stringify(payments)},
             ${t.subtotal}, ${discount}, ${t.total}, ${t.paid}, ${t.status}, ${str(b.notes, 1000)}, ${userId}, NOW())
     RETURNING *`;
   res.status(201).json(toApi(row));
@@ -129,7 +135,7 @@ router.patch('/bills/:id', async (req: Request, res: Response) => {
       clinic_id = ${str(b.clinicId, 80) || cur.clinic_id}, updated_at = NOW(),
       paid_at = ${t.status === 'paid' ? (cur.paid_at ?? new Date().toISOString()) : null}
     WHERE id = ${cur.id} RETURNING *`;
-  res.json(toApi({ ...row, clinic_name: cur.clinic_name }));
+  res.json(toApi({ ...row, mrn: cur.mrn, clinic_name: cur.clinic_name }));
 });
 
 // ─── Payments ────────────────────────────────────────────────────────────────
@@ -150,7 +156,7 @@ router.post('/bills/:id/payments', async (req: Request, res: Response) => {
     UPDATE bills SET payments = ${JSON.stringify(payments)}, paid = ${t.paid}, status = ${t.status}, updated_at = NOW(),
       paid_at = ${t.status === 'paid' ? new Date().toISOString() : null}
     WHERE id = ${cur.id} RETURNING *`;
-  res.json(toApi({ ...row, clinic_name: cur.clinic_name }));
+  res.json(toApi({ ...row, mrn: cur.mrn, clinic_name: cur.clinic_name }));
 });
 
 // Remove a payment entered by mistake.
@@ -163,7 +169,7 @@ router.delete('/bills/:id/payments/:pid', async (req: Request, res: Response) =>
   const [row] = await sql`
     UPDATE bills SET payments = ${JSON.stringify(payments)}, paid = ${t.paid}, status = ${t.status}, updated_at = NOW()
     WHERE id = ${cur.id} RETURNING *`;
-  res.json(toApi({ ...row, clinic_name: cur.clinic_name }));
+  res.json(toApi({ ...row, mrn: cur.mrn, clinic_name: cur.clinic_name }));
 });
 
 // ─── Price list per clinic ───────────────────────────────────────────────────

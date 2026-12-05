@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
+import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
 import { sendMail, approvalEmail } from '../lib/mailer';
 
@@ -189,8 +190,8 @@ router.post('/data-health/repair', async (req: Request, res: Response) => {
   if (apply) {
     for (const p of plan) {
       await sql`
-        INSERT INTO patients (id, clinic_id, name, age, gender, status, priority, attending_doctor, attending_doctor_id)
-        VALUES (${p.patientId}, ${p.clinicId}, ${maybeEncrypt(p.name)}, ${p.age}, 'M', 'OPD', 'Stable', ${p.doctorName}, ${p.doctorId})
+        INSERT INTO patients (id, clinic_id, name, age, gender, mrn, status, priority, attending_doctor, attending_doctor_id)
+        VALUES (${p.patientId}, ${p.clinicId}, ${maybeEncrypt(p.name)}, ${p.age}, 'M', ${await nextMrn(p.clinicId)}, 'OPD', 'Stable', ${p.doctorName}, ${p.doctorId})
         ON CONFLICT (id) DO NOTHING
       `;
     }

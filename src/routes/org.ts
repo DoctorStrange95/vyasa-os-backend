@@ -3,6 +3,7 @@ import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { maybeDecrypt } from '../lib/crypto';
 
 const router = Router();
 
@@ -279,9 +280,19 @@ router.get('/bills', requireAuth, async (req: Request, res: Response) => {
     const ownerId = (org?.owner_id as number | undefined) ?? userId;
     const rows = await sql`
       SELECT a.id, a.patient_id, a.patient_name, a.doctor_name, a.date, a.time, a.status, a.clinic_id, c.name AS clinic_name,
-             COALESCE(a.consultation_fee, 0)::float AS fee, COALESCE(a.amount_paid, 0)::float AS paid, a.payment_mode
+             COALESCE(a.consultation_fee, 0)::float AS fee, COALESCE(a.amount_paid, 0)::float AS paid, a.payment_mode,
+             p.mrn, p.name AS p_name, p.age AS p_age, p.gender AS p_gender,
+             bb.id AS bill_id, bb.bill_no, bb.status AS bill_status, COALESCE(bb.paid, 0)::float AS bill_paid
       FROM appointments a
       LEFT JOIN clinics c ON c.id = a.clinic_id
+      LEFT JOIN patients p ON p.id = a.patient_id AND p.deleted_at IS NULL
+      -- The patient bill this consultation was put on, if any
+      LEFT JOIN LATERAL (
+        SELECT b.id, b.bill_no, b.status, b.paid FROM bills b
+        WHERE b.patient_id = a.patient_id AND b.status <> 'cancelled'
+          AND b.items @> jsonb_build_array(jsonb_build_object('ref', 'apt:' || a.id))
+        ORDER BY b.created_at DESC LIMIT 1
+      ) bb ON TRUE
       WHERE a.date >= ${since}
         AND a.status NOT IN ('cancelled')
         AND (a.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${ownerId})
@@ -291,10 +302,15 @@ router.get('/bills', requireAuth, async (req: Request, res: Response) => {
       LIMIT 3000
     `;
     const bills = rows.map(r => {
-      const fee = Number(r.fee) || 0, paid = Number(r.paid) || 0;
+      const fee = Number(r.fee) || 0;
+      // Paid at registration, or later on the patient's bill (fee settled first).
+      const paid = Math.min(fee || Infinity, Math.max(Number(r.paid) || 0, r.bill_status === 'paid' ? fee : Math.min(fee, Number(r.bill_paid) || 0)));
       return {
-        id: r.id, patient: r.patient_name, patientId: r.patient_id, doctor: r.doctor_name, date: r.date, time: r.time,
+        id: r.id, patient: (r.p_name ? maybeDecrypt(r.p_name as string) : null) || r.patient_name, patientId: r.patient_id,
+        mrn: r.mrn ?? '', age: r.p_age ?? null, gender: r.p_gender ?? '',
+        doctor: r.doctor_name, date: r.date, time: r.time,
         clinicId: r.clinic_id ?? '', clinic: r.clinic_name ?? '',
+        billId: r.bill_id ?? null, billNo: r.bill_no ?? null,
         total: fee, paid, mode: r.payment_mode ?? '',
         status: fee > 0 && paid >= fee ? 'paid' : paid > 0 ? 'partial' : fee > 0 ? 'pending' : 'free',
       };
