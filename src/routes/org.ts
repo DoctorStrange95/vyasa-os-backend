@@ -103,6 +103,20 @@ async function resolveOrgId(userId: number): Promise<string | null> {
   return found ?? null;
 }
 
+/**
+ * The organisation's main location: the owner's own clinic (users.clinic_id),
+ * or their oldest clinic. Staff are attached to it, so patients registered
+ * there are shared by every doctor of the organisation.
+ */
+async function mainClinicId(ownerId: number | null | undefined): Promise<string | null> {
+  if (!ownerId) return null;
+  const [own] = await sql`
+    SELECT c.id FROM users u JOIN clinics c ON c.id = u.clinic_id AND c.owner_id = u.id WHERE u.id = ${ownerId}`;
+  if (own) return own.id as string;
+  const [first] = await sql`SELECT id FROM clinics WHERE owner_id = ${ownerId} ORDER BY created_at ASC LIMIT 1`;
+  return (first?.id as string) ?? null;
+}
+
 // ─── GET /org/doctors ────────────────────────────────────────────────────────
 // Doctors a patient can be assigned to: the clinic's doctors (any staff member
 // may ask — reception needs it), or, outside an organisation, doctors who share
@@ -146,8 +160,23 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     const [counts] = await sql`
       SELECT COUNT(*) FILTER (WHERE u.role IN ('doctor','clinic_admin'))::int AS doctors, COUNT(*)::int AS members
       FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ${org.id}`;
-    const [clinic] = org.owner_id ? await sql`SELECT id, fee, timings FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC LIMIT 1` : [];
-    res.json({ org: { ...org, membership: membership ?? null, owner: owner ?? null, counts, clinic: clinic ?? null } });
+    const mainId = await mainClinicId(org.owner_id as number);
+    const locations = org.owner_id
+      ? await sql`SELECT id, name, address, fee, max_patients, timings, schedule FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC` : [];
+    const clinic = locations.find(l => l.id === mainId) ?? null;
+    // Staff with no clinic, or a clinic outside this organisation, are attached
+    // to the main location so they share its patients.
+    if (mainId) {
+      await sql`
+        UPDATE users SET clinic_id = ${mainId}
+        WHERE org_id = ${org.id}
+          AND (clinic_id IS NULL OR clinic_id NOT IN (SELECT id FROM clinics WHERE owner_id = ${org.owner_id}))`;
+    }
+    res.json({ org: {
+      ...org, membership: membership ?? null, owner: owner ?? null, counts,
+      clinic: clinic ? { ...clinic, main: true } : null,
+      locations: locations.map(l => ({ id: l.id, name: l.name, address: l.address, fee: Number(l.fee) || 0, maxPatients: l.max_patients, timings: l.timings, schedule: l.schedule ?? [], main: l.id === mainId })),
+    } });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -189,13 +218,15 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
       WHERE id = ${user.org_id}
       RETURNING *
     `;
-    if (org?.owner_id) {
+    // Keep the main location in step (it used to update the oldest clinic,
+    // which is not always the main one, leaving two differently named clinics).
+    const mainId = await mainClinicId(org?.owner_id as number);
+    if (mainId) {
       await sql`
         UPDATE clinics SET
           name = ${updated.name}, address = ${updated.address},
           phone = ${updated.phone}, city = ${updated.city}, state = ${updated.state}
-        WHERE owner_id = ${org.owner_id}
-          AND id = (SELECT id FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC LIMIT 1)
+        WHERE id = ${mainId}
       `;
     }
     res.json({ org: updated });

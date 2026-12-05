@@ -72,16 +72,26 @@ router.delete('/:id', async (req: Request, res: Response) => {
   const doctorId = req.user!.userId;
   const clinicId = req.params.id;
 
-  const [row] = await sql`
-    DELETE FROM clinics WHERE id = ${clinicId} AND owner_id = ${doctorId}
-    RETURNING id
-  `;
-  if (!row) { res.status(404).json({ error: 'Clinic not found' }); return; }
+  const [own] = await sql`SELECT id FROM clinics WHERE id = ${clinicId} AND owner_id = ${doctorId}`;
+  if (!own) { res.status(404).json({ error: 'Clinic not found' }); return; }
 
-  // Find the doctor's next remaining clinic (after deletion)
+  // Where this location's records go: the owner's main clinic, else their oldest other one.
   const [next] = await sql`
-    SELECT id FROM clinics WHERE owner_id = ${doctorId} LIMIT 1
+    SELECT c.id FROM clinics c
+    WHERE c.owner_id = ${doctorId} AND c.id <> ${clinicId}
+    ORDER BY (c.id = (SELECT clinic_id FROM users WHERE id = ${doctorId})) DESC, c.created_at ASC
+    LIMIT 1
   `;
+  // Patients and records registered at this location must stay visible:
+  // move them to the remaining location instead of leaving them pointing at
+  // a clinic that no longer exists (nobody's queries would match them).
+  if (next) {
+    for (const table of ['patients', 'visits', 'appointments', 'prescriptions', 'lab_orders', 'vitals', 'nursing_notes', 'mar_records', 'booking_requests']) {
+      await sql(`UPDATE ${table} SET clinic_id = $1 WHERE clinic_id = $2`, [next.id, clinicId]).catch(() => {});
+    }
+    await sql`UPDATE users SET clinic_id = ${next.id} WHERE clinic_id = ${clinicId} AND id <> ${doctorId}`;
+  }
+  await sql`DELETE FROM clinics WHERE id = ${clinicId} AND owner_id = ${doctorId}`;
 
   // Update the doctor's own clinic_id pointer so the backfill migration
   // doesn't recreate the deleted clinic on backend restart
