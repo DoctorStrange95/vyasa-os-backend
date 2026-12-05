@@ -117,6 +117,24 @@ async function mainClinicId(ownerId: number | null | undefined): Promise<string 
   return (first?.id as string) ?? null;
 }
 
+/**
+ * Which of the organisation's clinics a staff member works at. Only clinics
+ * of this organisation are accepted. Their primary clinic (users.clinic_id)
+ * becomes the first chosen one if it is not already one of them.
+ */
+async function setStaffClinics(orgId: string, userId: number, clinicIds: unknown): Promise<void> {
+  if (!Array.isArray(clinicIds)) return;
+  const [org] = await sql`SELECT owner_id FROM organizations WHERE id = ${orgId}`;
+  if (!org?.owner_id) return;
+  const valid = (await sql`SELECT id FROM clinics WHERE owner_id = ${org.owner_id}`).map(r => r.id as string);
+  const chosen = clinicIds.filter((c): c is string => typeof c === 'string' && valid.includes(c));
+  await sql`DELETE FROM staff_clinics WHERE user_id = ${userId} AND clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${org.owner_id})`;
+  for (const c of chosen) await sql`INSERT INTO staff_clinics (user_id, clinic_id) VALUES (${userId}, ${c}) ON CONFLICT DO NOTHING`;
+  if (chosen.length) {
+    await sql`UPDATE users SET clinic_id = ${chosen[0]} WHERE id = ${userId} AND (clinic_id IS NULL OR NOT (clinic_id = ANY(${chosen})))`;
+  }
+}
+
 // ─── GET /org/doctors ────────────────────────────────────────────────────────
 // Doctors a patient can be assigned to: the clinic's doctors (any staff member
 // may ask — reception needs it), or, outside an organisation, doctors who share
@@ -128,7 +146,8 @@ router.get('/doctors', requireAuth, async (req: Request, res: Response) => {
     const orgId = await resolveOrgId(userId);
     const rows = orgId
       ? await sql`
-          SELECT u.id, u.name, u.specialty, COALESCE(NULLIF(om.department, ''), u.department) AS department
+          SELECT u.id, u.name, u.specialty, COALESCE(NULLIF(om.department, ''), u.department) AS department,
+                 COALESCE((SELECT array_agg(sc.clinic_id) FROM staff_clinics sc WHERE sc.user_id = u.id), '{}') AS clinic_ids
           FROM org_members om JOIN users u ON u.id = om.user_id
           WHERE om.org_id = ${orgId} AND u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
           ORDER BY u.name`
@@ -162,7 +181,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
       FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ${org.id}`;
     const mainId = await mainClinicId(org.owner_id as number);
     const locations = org.owner_id
-      ? await sql`SELECT id, name, address, fee, max_patients, timings, schedule FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC` : [];
+      ? await sql`SELECT id, name, address, phone, fee, max_patients, timings, schedule FROM clinics WHERE owner_id = ${org.owner_id} ORDER BY created_at ASC` : [];
     const clinic = locations.find(l => l.id === mainId) ?? null;
     // Staff with no clinic, or a clinic outside this organisation, are attached
     // to the main location so they share its patients.
@@ -172,10 +191,11 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
         WHERE org_id = ${org.id}
           AND (clinic_id IS NULL OR clinic_id NOT IN (SELECT id FROM clinics WHERE owner_id = ${org.owner_id}))`;
     }
+    const myClinics = (await sql`SELECT clinic_id FROM staff_clinics WHERE user_id = ${userId}`).map(r => r.clinic_id as string);
     res.json({ org: {
-      ...org, membership: membership ?? null, owner: owner ?? null, counts,
+      ...org, membership: membership ?? null, owner: owner ?? null, counts, myClinicIds: myClinics,
       clinic: clinic ? { ...clinic, main: true } : null,
-      locations: locations.map(l => ({ id: l.id, name: l.name, address: l.address, fee: Number(l.fee) || 0, maxPatients: l.max_patients, timings: l.timings, schedule: l.schedule ?? [], main: l.id === mainId })),
+      locations: locations.map(l => ({ id: l.id, name: l.name, address: l.address, phone: l.phone ?? '', fee: Number(l.fee) || 0, maxPatients: l.max_patients, timings: l.timings, schedule: l.schedule ?? [], main: l.id === mainId })),
     } });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -284,7 +304,8 @@ router.get('/staff', requireAuth, async (req: Request, res: Response) => {
 
     const staff = await sql`
       SELECT u.id, u.name, u.email, u.phone, u.specialty, u.department,
-             om.role, om.department AS om_department, om.joined_at
+             om.role, om.department AS om_department, om.joined_at,
+             COALESCE((SELECT array_agg(sc.clinic_id) FROM staff_clinics sc WHERE sc.user_id = u.id), '{}') AS clinic_ids
       FROM org_members om
       JOIN users u ON u.id = om.user_id
       WHERE om.org_id = ${user.org_id}
@@ -300,7 +321,7 @@ router.get('/staff', requireAuth, async (req: Request, res: Response) => {
 // Add a new staff member (creates user + adds to org)
 router.post('/staff', requireAuth, async (req: Request, res: Response) => {
   const adminId = (req as any).user?.userId;
-  const { name, email, role, department, phone, temp_password } = req.body;
+  const { name, email, role, department, phone, temp_password, clinic_ids } = req.body;
 
   if (!name || !email || !role) return res.status(400).json({ error: 'name, email, role required' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) return res.status(400).json({ error: 'Enter a valid email address' });
@@ -327,13 +348,16 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
         ON CONFLICT (org_id, user_id) DO UPDATE SET role = ${role}, department = ${department ?? ''}
       `;
       await sql`UPDATE users SET org_id = ${admin.org_id as string}, department = ${department ?? ''} WHERE id = ${existing.id}`;
+      await setStaffClinics(admin.org_id as string, existing.id as number, clinic_ids);
       return res.json({ success: true, user_id: existing.id, existed: true });
     }
 
     const password = temp_password || randomBytes(6).toString('base64url');
     const hash = await bcrypt.hash(password, 10);
 
-    const [org] = await sql`SELECT id, name FROM clinics WHERE owner_id = ${adminId} LIMIT 1`;
+    const [orgRow] = await sql`SELECT owner_id FROM organizations WHERE id = ${admin.org_id as string}`;
+    const mainId = await mainClinicId((orgRow?.owner_id as number) ?? adminId);
+    const org = mainId ? { id: mainId } : null;
 
     const [newUser] = await sql`
       INSERT INTO users (name, email, password_hash, role, phone, department, approval_status, org_id, clinic_id)
@@ -349,6 +373,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
       INSERT INTO org_members (org_id, user_id, role, department)
       VALUES (${admin.org_id as string}, ${newUser.id as number}, ${role}, ${department ?? ''})
     `;
+    await setStaffClinics(admin.org_id as string, newUser.id as number, clinic_ids);
 
     res.json({ success: true, user_id: newUser.id, temp_password: password, existed: false });
   } catch (e: any) {
@@ -362,7 +387,7 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
 router.patch('/staff/:id', requireAuth, async (req: Request, res: Response) => {
   const adminId = (req as any).user?.userId;
   const targetId = Number(req.params.id);
-  const { role, department } = req.body;
+  const { role, department, clinic_ids } = req.body;
 
   try {
     const [admin] = await sql`SELECT org_id, role AS admin_role FROM users WHERE id = ${adminId}`;
@@ -376,6 +401,7 @@ router.patch('/staff/:id', requireAuth, async (req: Request, res: Response) => {
     `;
     if (role) await sql`UPDATE users SET role = ${role} WHERE id = ${targetId}`;
     if (department) await sql`UPDATE users SET department = ${department} WHERE id = ${targetId}`;
+    await setStaffClinics(admin.org_id as string, targetId, clinic_ids);
     res.json({ success: true });
   } catch (e: any) {
     res.status(500).json({ error: e.message });

@@ -390,6 +390,7 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
             AND (
               br.doctor_id = ${userId}
               OR (${clinicId} <> '' AND br.clinic_id = ${clinicId})
+              OR br.clinic_id IN (SELECT visible_clinics(${userId}::int))
               OR br.doctor_id IN (SELECT invited_by_user_id FROM users WHERE id = ${userId} AND invited_by_user_id IS NOT NULL)
             )
           ORDER BY br.created_at DESC`
@@ -399,6 +400,7 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
           WHERE (
               br.doctor_id = ${userId}
               OR (${clinicId} <> '' AND br.clinic_id = ${clinicId})
+              OR br.clinic_id IN (SELECT visible_clinics(${userId}::int))
               OR br.doctor_id IN (SELECT invited_by_user_id FROM users WHERE id = ${userId} AND invited_by_user_id IS NOT NULL)
             )
           ORDER BY br.created_at DESC LIMIT 200`;
@@ -425,6 +427,7 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
         AND (
           doctor_id = ${userId}
           OR (${clinicId} <> '' AND clinic_id = ${clinicId})
+          OR clinic_id IN (SELECT visible_clinics(${userId}::int))
           OR doctor_id IN (SELECT invited_by_user_id FROM users WHERE id = ${userId} AND invited_by_user_id IS NOT NULL)
         )
       RETURNING *

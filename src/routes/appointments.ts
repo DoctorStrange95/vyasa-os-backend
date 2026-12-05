@@ -22,13 +22,13 @@ router.get('/', async (req: Request, res: Response) => {
     rows = await sql`
       SELECT a.*, cl.name AS clinic_name FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
-      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR a.clinic_id = ${clinicId})
+      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date = ${date as string} ORDER BY a.time`;
   } else if (from && to) {
     rows = await sql`
       SELECT a.*, cl.name AS clinic_name FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
-      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR a.clinic_id = ${clinicId})
+      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date >= ${from as string} AND a.date <= ${to as string} ORDER BY a.date, a.time`;
   } else {
     const today = istDateStr(0);
@@ -36,7 +36,7 @@ router.get('/', async (req: Request, res: Response) => {
     rows = await sql`
       SELECT a.*, cl.name AS clinic_name FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
-      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR a.clinic_id = ${clinicId})
+      WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date >= ${today} AND a.date <= ${future} ORDER BY a.date, a.time`;
   }
 
@@ -113,7 +113,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
     WHERE id = ${req.params.id}
       AND (
         doctor_id = ${userId}
-        OR clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        OR clinic_id IN (SELECT visible_clinics(${userId}::int))
         OR clinic_id = ${req.user!.clinicId}
       )
     RETURNING *
@@ -123,7 +123,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
 });
 
 router.delete('/:id', async (req: Request, res: Response) => {
-  await sql`DELETE FROM appointments WHERE id = ${req.params.id} AND clinic_id = ${req.user!.clinicId}`;
+  await sql`DELETE FROM appointments WHERE id = ${req.params.id} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
   res.json({ ok: true });
 });
 

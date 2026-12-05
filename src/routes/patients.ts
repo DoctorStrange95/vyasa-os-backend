@@ -52,7 +52,7 @@ router.get('/', async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM patients
     WHERE (
-            clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+            clinic_id IN (SELECT visible_clinics(${userId}::int))
          OR clinic_id = ${jwtClinicId}
          OR attending_doctor_id = ${userId}
           )
@@ -76,7 +76,7 @@ router.get('/deleted', async (req: Request, res: Response) => {
     SELECT id FROM patients
     WHERE deleted_at IS NOT NULL
       AND (
-        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        clinic_id IN (SELECT visible_clinics(${userId}::int))
         OR clinic_id = ${jwtClinicId}
         OR attending_doctor_id = ${userId}
       )
@@ -91,7 +91,7 @@ router.get('/:id', async (req: Request, res: Response) => {
     SELECT * FROM patients
     WHERE id = ${req.params.id}
       AND (
-        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        clinic_id IN (SELECT visible_clinics(${userId}::int))
         OR clinic_id = ${jwtClinicId}
         OR attending_doctor_id = ${userId}
       )
@@ -166,7 +166,7 @@ router.post('/', async (req: Request, res: Response) => {
       referred_hospital = EXCLUDED.referred_hospital, referred_dept = EXCLUDED.referred_dept,
       referred_doctor = EXCLUDED.referred_doctor, referral_reason = EXCLUDED.referral_reason,
       referral_urgency = EXCLUDED.referral_urgency, locality = EXCLUDED.locality, updated_at = NOW()
-    WHERE patients.clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+    WHERE patients.clinic_id IN (SELECT visible_clinics(${userId}::int))
        OR patients.clinic_id = ${clinicId}
        OR patients.attending_doctor_id = ${userId}
     RETURNING *
@@ -219,7 +219,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
     WHERE id = ${req.params.id}
       AND deleted_at IS NULL
       AND (
-        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${req.user!.userId})
+        clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int))
         OR clinic_id = ${req.user!.clinicId}
         OR attending_doctor_id = ${req.user!.userId}
       )
@@ -246,7 +246,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
     WHERE id = ${req.params.id}
       AND deleted_at IS NULL
       AND (
-        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        clinic_id IN (SELECT visible_clinics(${userId}::int))
         OR clinic_id = ${jwtClinicId}
         OR attending_doctor_id = ${userId}
       )

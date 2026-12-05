@@ -37,7 +37,7 @@ router.get('/nursing-notes/patient/:patientId', requireAuth, async (req: Request
   const rows = await sql`
     SELECT id, patient_id, author_name, type, note, created_at FROM nursing_notes
     WHERE patient_id = ${req.params.patientId}
-      AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR author_id = ${userId})
+      AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR author_id = ${userId})
     ORDER BY created_at DESC LIMIT 500
   `;
   res.json(rows.map(r => ({ id: r.id, patientId: r.patient_id, by: r.author_name, type: r.type, note: r.note, time: r.created_at })));
@@ -77,7 +77,7 @@ router.get('/mar/patient/:patientId', requireAuth, async (req: Request, res: Res
     SELECT * FROM mar_records
     WHERE patient_id = ${req.params.patientId}
       AND given_at > NOW() - (${days} || ' days')::interval
-      AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR given_by_id = ${userId})
+      AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR given_by_id = ${userId})
     ORDER BY given_at DESC
   `;
   res.json(rows.map(marToApi));
@@ -89,7 +89,7 @@ router.get('/mar/clinic', requireAuth, async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM mar_records
     WHERE given_at > NOW() - INTERVAL '36 hours'
-      AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR given_by_id = ${userId})
+      AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR given_by_id = ${userId})
     ORDER BY given_at DESC LIMIT 2000
   `;
   res.json(rows.map(marToApi));

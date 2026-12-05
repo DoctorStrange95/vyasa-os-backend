@@ -8,7 +8,7 @@ router.use(requireAuth);
 router.get('/patient/:patientId', async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM vitals
-    WHERE patient_id = ${req.params.patientId} AND clinic_id = ${req.user!.clinicId}
+    WHERE patient_id = ${req.params.patientId} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
     ORDER BY time DESC
     LIMIT 50
   `;
@@ -43,7 +43,7 @@ router.post('/', async (req: Request, res: Response) => {
 });
 
 router.delete('/:id', async (req: Request, res: Response) => {
-  await sql`DELETE FROM vitals WHERE id = ${req.params.id} AND clinic_id = ${req.user!.clinicId}`;
+  await sql`DELETE FROM vitals WHERE id = ${req.params.id} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
   res.json({ ok: true });
 });
 

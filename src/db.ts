@@ -868,6 +868,34 @@ export async function runMigrations() {
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
   // Prescription wording the doctor can change: the "Note:" lines at the bottom
   // and section headings. NULL means "use the app's defaults".
+  // Multi-clinic organisations: which of the organisation's clinics each staff
+  // member works at (a doctor can work at several).
+  await sql`
+    CREATE TABLE IF NOT EXISTS staff_clinics (
+      user_id INTEGER NOT NULL,
+      clinic_id TEXT NOT NULL,
+      PRIMARY KEY (user_id, clinic_id)
+    )
+  `;
+  // Every clinic whose patients a user may see. Patients are shared across all
+  // clinics of an organisation. Used by all data queries, so the rule lives in
+  // one place.
+  await sql`
+    CREATE OR REPLACE FUNCTION visible_clinics(uid integer) RETURNS SETOF text
+    LANGUAGE sql STABLE AS $$
+      SELECT id FROM clinics WHERE owner_id = uid
+      UNION SELECT clinic_id FROM users WHERE id = uid AND clinic_id IS NOT NULL
+      UNION SELECT c.id FROM users u
+              JOIN organizations o ON o.id = u.org_id
+              JOIN clinics c ON c.owner_id = o.owner_id
+            WHERE u.id = uid
+      UNION SELECT c.id FROM org_members m
+              JOIN organizations o ON o.id = m.org_id
+              JOIN clinics c ON c.owner_id = o.owner_id
+            WHERE m.user_id = uid
+      UNION SELECT clinic_id FROM staff_clinics WHERE user_id = uid
+    $$
+  `;
   // Nurse's work, shared across the clinic.
   await sql`
     CREATE TABLE IF NOT EXISTS nursing_notes (

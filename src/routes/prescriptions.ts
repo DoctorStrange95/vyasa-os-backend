@@ -54,7 +54,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
   const clinicId = req.user!.clinicId;
   const rows = await sql`
     SELECT * FROM prescriptions
-    WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+    WHERE clinic_id IN (SELECT visible_clinics(${userId}::int))
        OR clinic_id = ${clinicId}
        OR doctor_id = ${userId}
     ORDER BY prescribed_at DESC

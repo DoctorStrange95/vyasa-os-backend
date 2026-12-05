@@ -61,7 +61,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
       critical, result_time, params, notes, lab_name, report_date,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
-    WHERE (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    WHERE (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
     ORDER BY ordered_at DESC
     LIMIT 1000
   `;
@@ -77,7 +77,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
       critical, result_time, params, notes, lab_name, report_date,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
-    WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
     ORDER BY ordered_at DESC
   `;
   res.json(rows.map(toApi));
@@ -88,7 +88,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
 router.get('/:id/report', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;
   const [row] = await sql`
-    SELECT report_data_url FROM lab_orders WHERE id = ${req.params.id} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    SELECT report_data_url FROM lab_orders WHERE id = ${req.params.id} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
   `;
   if (!row?.report_data_url) return res.status(404).json({ error: 'No report uploaded' });
   res.json({ reportDataUrl: row.report_data_url });
@@ -115,7 +115,7 @@ router.patch('/:id/result', async (req: Request, res: Response) => {
       report_data_url = CASE WHEN ${has('reportDataUrl')} THEN ${b.reportDataUrl ?? null} ELSE report_data_url END,
       result_time     = ${b.resultTime ?? new Date().toISOString()},
       status          = ${b.status ?? 'resulted'}
-    WHERE id = ${req.params.id} AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+    WHERE id = ${req.params.id} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
     RETURNING id
   `;
   if (!row) return res.status(404).json({ error: 'Lab order not found' });

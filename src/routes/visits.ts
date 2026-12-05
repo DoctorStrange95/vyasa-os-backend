@@ -41,7 +41,7 @@ async function findVisit(id: string, userId: number, clinicId: string): Promise<
   const [v] = await sql`
     SELECT * FROM visits
     WHERE id = ${id}
-      AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId}) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
+      AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
   `;
   return v;
 }
@@ -93,7 +93,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
     SELECT * FROM visits
     WHERE patient_id = ${req.params.patientId}
       AND (
-        clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        clinic_id IN (SELECT visible_clinics(${userId}::int))
         OR clinic_id = ${clinicId}
         OR doctor_id = ${userId}
       )
@@ -123,7 +123,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
     ? await sql`
         SELECT * FROM visits
         WHERE (
-          clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+          clinic_id IN (SELECT visible_clinics(${userId}::int))
           OR clinic_id = ${clinicId}
           OR doctor_id = ${userId}
         )
@@ -131,7 +131,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
         ORDER BY created_at DESC`
     : await sql`
         SELECT * FROM visits
-        WHERE clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${userId})
+        WHERE clinic_id IN (SELECT visible_clinics(${userId}::int))
            OR clinic_id = ${clinicId}
            OR doctor_id = ${userId}
         ORDER BY date DESC, created_at DESC LIMIT 1000`;

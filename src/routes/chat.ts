@@ -43,7 +43,7 @@ router.post('/', async (req: Request, res: Response) => {
 router.get('/recent', async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM chat_messages
-    WHERE clinic_id = ${req.user!.clinicId}
+    WHERE (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
     ORDER BY time DESC
     LIMIT 30
   `;
@@ -59,7 +59,7 @@ router.get('/recent', async (req: Request, res: Response) => {
 router.get('/:patientId', async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM chat_messages
-    WHERE patient_id = ${req.params.patientId} AND clinic_id = ${req.user!.clinicId}
+    WHERE patient_id = ${req.params.patientId} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
     ORDER BY time ASC
     LIMIT 100
   `;
