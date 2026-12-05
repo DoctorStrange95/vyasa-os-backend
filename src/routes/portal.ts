@@ -454,12 +454,15 @@ router.get('/records', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
   const me = req.user!.userId;
   const visits = await sql`
-    SELECT v.id, v.patient_id, v.date, v.doctor_name, v.data, v.created_at, pl.profile_id,
+    SELECT v.id, v.patient_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at,
+           jsonb_array_length(COALESCE(v.history, '[]'::jsonb)) AS edits, pl.profile_id,
            c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, o.name AS org_name,
-           u.degrees, u.reg_number, u.specialty
+           u.degrees, u.reg_number, u.specialty,
+           p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.allergies AS p_allergies
     FROM visits v
     JOIN patient_links pl ON pl.patient_id = v.patient_id AND pl.account_id = ${me}
-    LEFT JOIN clinics c ON c.id = v.clinic_id
+    LEFT JOIN patients p ON p.id = v.patient_id
+    LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     LEFT JOIN users u ON u.id = v.doctor_id
     ORDER BY v.date DESC, v.created_at DESC LIMIT 300`;
@@ -477,7 +480,52 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     WHERE pl.account_id = ${me}`;
   const place = (r: Record<string, any>) => (r.org_name && r.org_name !== r.clinic_name ? `${r.org_name} — ${r.clinic_name}` : (r.clinic_name ?? ''));
+
+  // The doctors who wrote these prescriptions: their prescription pad, clinic
+  // letterhead, signature and booking link — so the patient's copy is the
+  // same paper the doctor printed.
+  const doctorIds = [...new Set(visits.map(v => Number(v.doctor_id)).filter(n => Number.isInteger(n) && n > 0))];
+  const issuers: Record<string, unknown> = {};
+  if (doctorIds.length) {
+    const docs = await sql`
+      SELECT u.id AS uid, u.profile_slug, u.org_id AS user_org, ps.*
+      FROM users u LEFT JOIN pad_settings ps ON ps.user_id = u.id
+      WHERE u.id = ANY(${doctorIds}::int[])`;
+    const orgs = await sql`
+      SELECT o.* FROM organizations o
+      WHERE o.id IN (SELECT org_id FROM users WHERE id = ANY(${doctorIds}::int[]) AND org_id IS NOT NULL)
+         OR o.owner_id = ANY(${doctorIds}::int[])`;
+    for (const d of docs) {
+      const org = orgs.find(o => o.id === d.user_org) ?? orgs.find(o => Number(o.owner_id) === Number(d.uid)) ?? null;
+      let customFields: unknown = d.custom_fields ?? [];
+      if (typeof customFields === 'string') { try { customFields = JSON.parse(customFields); } catch { customFields = []; } }
+      issuers[String(d.uid)] = {
+        pad: {
+          doctorName: d.doctor_name ?? '', degrees: d.degrees ?? '', specialty: d.specialty ?? '', regNumber: d.reg_number ?? '',
+          address: d.address ?? '', phone: d.phone ?? '', email: d.email ?? '', timings: d.timings ?? '', clinicName: d.clinic_name ?? '',
+          footerNote: d.footer_note ?? '', quote: d.quote ?? '', showQuote: d.show_quote ?? undefined, showTimings: d.show_timings ?? undefined,
+          showEmail: d.show_email ?? undefined, theme: d.theme ?? undefined, customFields,
+          noteLines: d.note_lines ?? undefined, headings: d.headings ?? undefined,
+        },
+        eSignUrl: d.e_sign_url ?? '',
+        bookingUrl: d.profile_slug ? `https://vyasaa.com/dr/${d.profile_slug}` : '',
+        org: org ? {
+          id: org.id, name: org.name ?? '', type: org.type ?? 'clinic', address: org.address ?? '', city: org.city ?? '', state: org.state ?? '',
+          phone: org.phone ?? '', email: org.email ?? '', gstin: org.gstin ?? '', reg_number: org.reg_number ?? '', logo_url: org.logo_url ?? '',
+          owner_id: org.owner_id ?? null, membership: null, owner: null, counts: { doctors: 0, members: 0 },
+        } : null,
+      };
+    }
+  }
+  // What the prescription pad prints. Private notes, attachments and the edit
+  // trail stay with the clinic.
+  const PRINTED = ['chiefComplaint', 'hopi', 'diagnosis', 'icdCode', 'secondaryDx', 'drugs', 'vitalsSnapshot', 'investigation', 'advice',
+    'followUp', 'referral', 'generalExam', 'systemicExam', 'specialtyExam', 'bodyNotes', 'bodySigns', 'bodyFindings', 'spineTests',
+    'comorbidities', 'pastMedical', 'pastSurgical', 'familyHistory', 'socialHistory', 'allergiesNote', 'currentMeds', 'consultationType',
+    'vaccines', 'procedures'];
+
   res.json({
+    issuers,
     // Only what is printed on the prescription — never the doctor's private notes.
     visits: visits.map(v => {
       const d = (v.data ?? {}) as Record<string, any>;
@@ -489,6 +537,14 @@ router.get('/records', requireAuth, handle(async (req, res) => {
         investigation: d.investigation ?? '', advice: d.advice ?? '', followUp: d.followUp ?? '',
         referral: d.referral ? { specialty: d.referral.specialty ?? '', doctorName: d.referral.doctorName ?? '' } : null,
         consultationType: d.consultationType ?? 'offline',
+        // The same paper the doctor printed
+        doctorId: v.doctor_id ?? null,
+        printed: Object.fromEntries(PRINTED.filter(k => d[k] !== undefined).map(k => [k, d[k]])),
+        patient: {
+          name: maybeDecrypt(v.p_name as string | null) ?? '', age: v.p_age ?? null, gender: v.p_gender ?? '',
+          mrn: v.p_mrn ?? '', allergies: Array.isArray(v.p_allergies) ? v.p_allergies : [],
+        },
+        printClinicName: v.clinic_name ?? '', revisedAt: Number(v.edits) > 0 ? v.updated_at : null,
       };
     }),
     labs: labs.map(l => ({
