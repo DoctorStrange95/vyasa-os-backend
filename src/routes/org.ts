@@ -85,15 +85,60 @@ router.post('/register', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * The organisation a user works in. users.org_id is the link, but older or
+ * oddly-created accounts can miss it while still being a staff member (or the
+ * owner, or a doctor whose clinic belongs to the organisation). Those are found
+ * too, and the link is repaired so every other query sees it.
+ */
+async function resolveOrgId(userId: number): Promise<string | null> {
+  const [u] = await sql`SELECT org_id, clinic_id FROM users WHERE id = ${userId}`;
+  if (u?.org_id) return u.org_id as string;
+  const [m] = await sql`SELECT org_id FROM org_members WHERE user_id = ${userId} ORDER BY joined_at ASC LIMIT 1`;
+  const [o] = m ? [] : await sql`SELECT id AS org_id FROM organizations WHERE owner_id = ${userId} LIMIT 1`;
+  const [c] = m || o || !u?.clinic_id ? [] : await sql`
+    SELECT o.id AS org_id FROM organizations o JOIN clinics c ON c.owner_id = o.owner_id WHERE c.id = ${u.clinic_id} LIMIT 1`;
+  const found = (m?.org_id ?? o?.org_id ?? c?.org_id) as string | undefined;
+  if (found) await sql`UPDATE users SET org_id = ${found} WHERE id = ${userId} AND org_id IS NULL`;
+  return found ?? null;
+}
+
+// ─── GET /org/doctors ────────────────────────────────────────────────────────
+// Doctors a patient can be assigned to: the clinic's doctors (any staff member
+// may ask — reception needs it), or, outside an organisation, doctors who share
+// this user's clinic.
+router.get('/doctors', requireAuth, async (req: Request, res: Response) => {
+  const userId = (req as any).user?.userId as number;
+  const clinicId = (req as any).user?.clinicId as string;
+  try {
+    const orgId = await resolveOrgId(userId);
+    const rows = orgId
+      ? await sql`
+          SELECT u.id, u.name, u.specialty, COALESCE(NULLIF(om.department, ''), u.department) AS department
+          FROM org_members om JOIN users u ON u.id = om.user_id
+          WHERE om.org_id = ${orgId} AND u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
+          ORDER BY u.name`
+      : await sql`
+          SELECT id, name, specialty, department FROM users
+          WHERE role IN ('doctor', 'clinic_admin') AND approval_status = 'approved'
+            AND (id = ${userId} OR clinic_id = ${clinicId}
+                 OR id IN (SELECT owner_id FROM clinics WHERE id = ${clinicId}))
+          ORDER BY name`;
+    res.json({ doctors: rows });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── GET /org/me ─────────────────────────────────────────────────────────────
 // Get the organization the current user belongs to
 router.get('/me', requireAuth, async (req: Request, res: Response) => {
   const userId = (req as any).user?.userId;
   try {
-    const [user] = await sql`SELECT org_id FROM users WHERE id = ${userId}`;
-    if (!user?.org_id) return res.json({ org: null });
+    const orgId = await resolveOrgId(userId);
+    if (!orgId) return res.json({ org: null });
 
-    const [org] = await sql`SELECT * FROM organizations WHERE id = ${user.org_id}`;
+    const [org] = await sql`SELECT * FROM organizations WHERE id = ${orgId}`;
     if (!org) return res.json({ org: null });
     // Who I am in this clinic, who runs it, and how big it is — shown on profiles.
     const [membership] = await sql`SELECT role, department, joined_at FROM org_members WHERE org_id = ${org.id} AND user_id = ${userId}`;
@@ -114,8 +159,9 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
 router.patch('/me', requireAuth, async (req: Request, res: Response) => {
   const userId = (req as any).user?.userId;
   try {
-    const [user] = await sql`SELECT org_id, role FROM users WHERE id = ${userId}`;
-    if (!user?.org_id) return res.status(403).json({ error: 'Not part of an organisation' });
+    const [u] = await sql`SELECT role FROM users WHERE id = ${userId}`;
+    const user = { org_id: await resolveOrgId(userId), role: u?.role };
+    if (!user.org_id) return res.status(403).json({ error: 'Not part of an organisation' });
     const [org] = await sql`SELECT id, owner_id FROM organizations WHERE id = ${user.org_id}`;
     const [member] = await sql`SELECT role FROM org_members WHERE org_id = ${user.org_id} AND user_id = ${userId}`;
     const canEdit = org?.owner_id === userId || ['clinic_admin', 'admin'].includes(String(member?.role)) || user.role === 'clinic_manager';
@@ -201,8 +247,9 @@ router.get('/bills', requireAuth, async (req: Request, res: Response) => {
 router.get('/staff', requireAuth, async (req: Request, res: Response) => {
   const userId = (req as any).user?.userId;
   try {
-    const [user] = await sql`SELECT org_id, role FROM users WHERE id = ${userId}`;
-    if (!user?.org_id) return res.status(403).json({ error: 'Not part of an organization' });
+    const orgIdForList = await resolveOrgId(userId);
+    if (!orgIdForList) return res.status(403).json({ error: 'Not part of an organization' });
+    const user = { org_id: orgIdForList };
 
     const staff = await sql`
       SELECT u.id, u.name, u.email, u.phone, u.specialty, u.department,
