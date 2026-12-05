@@ -868,6 +868,38 @@ export async function runMigrations() {
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS consult_layout TEXT NOT NULL DEFAULT 'full'`;
   // Prescription wording the doctor can change: the "Note:" lines at the bottom
   // and section headings. NULL means "use the app's defaults".
+  // Nurse's work, shared across the clinic.
+  await sql`
+    CREATE TABLE IF NOT EXISTS nursing_notes (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT NOT NULL,
+      author_id INTEGER,
+      author_name TEXT,
+      type TEXT DEFAULT 'note',
+      note TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_nursing_notes_patient ON nursing_notes(patient_id)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS mar_records (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT NOT NULL,
+      rx_id TEXT,
+      drug TEXT NOT NULL,
+      dose TEXT DEFAULT '',
+      route TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'given',
+      note TEXT DEFAULT '',
+      given_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      given_by TEXT,
+      given_by_id INTEGER
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_mar_patient ON mar_records(patient_id, given_at)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_mar_clinic ON mar_records(clinic_id, given_at)`;
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS note_lines JSONB`;
   await sql`ALTER TABLE pad_settings ADD COLUMN IF NOT EXISTS headings JSONB`;
   // Lab results with several values (CBC: Hb, TLC, platelets …), where the

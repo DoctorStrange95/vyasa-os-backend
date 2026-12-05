@@ -55,9 +55,14 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              u.public_profile_enabled, u.profile_photo_url, u.clinic_id,
              u.education, u.services, u.awards,
              u.advance_payment, u.advance_amount, u.payment_qr_url,
-             p.doctor_name, p.clinic_name, p.address, p.phone, p.email, p.timings
+             p.doctor_name, p.email, p.timings,
+             -- A doctor in a clinic is listed with the clinic's own details.
+             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
+             COALESCE(NULLIF(o.phone, ''), p.phone) AS phone
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
+      LEFT JOIN organizations o ON o.id = u.org_id
       WHERE u.profile_slug = ${slug}
         AND u.public_profile_enabled = true
         AND u.approval_status = 'approved'
@@ -389,12 +394,16 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
       SELECT u.id, u.name, u.specialty, u.degrees, u.profile_slug, u.profile_photo_url,
              u.years_experience, u.consultation_fee, u.accepting_patients, u.city, u.state,
              u.bio, u.is_featured,
-             p.doctor_name, p.clinic_name, p.address, p.timings, p.phone,
+             p.doctor_name, p.timings,
+             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
+             COALESCE(NULLIF(o.phone, ''), p.phone) AS phone,
              ${scheduleExists} AS has_schedule,
              ${completeness} AS completeness,
              ${dynamicScore} AS score
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
+      LEFT JOIN organizations o ON o.id = u.org_id
       LEFT JOIN (
         SELECT doctor_id, COUNT(*) AS total_bookings
         FROM booking_requests GROUP BY doctor_id

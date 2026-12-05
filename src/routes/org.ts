@@ -158,6 +158,44 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
   }
 });
 
+// ─── GET /org/bills ──────────────────────────────────────────────────────────
+// Consultation fees and what was collected, from appointments of this clinic
+// (or of the user's own clinic when they are not in an organisation).
+router.get('/bills', requireAuth, async (req: Request, res: Response) => {
+  const userId = (req as any).user?.userId as number;
+  const clinicId = (req as any).user?.clinicId as string;
+  const days = Math.min(365, Math.max(1, Number(req.query.days) || 30));
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  try {
+    const [me] = await sql`SELECT org_id FROM users WHERE id = ${userId}`;
+    const [org] = me?.org_id ? await sql`SELECT owner_id FROM organizations WHERE id = ${me.org_id}` : [];
+    const ownerId = (org?.owner_id as number | undefined) ?? userId;
+    const rows = await sql`
+      SELECT id, patient_id, patient_name, doctor_name, date, time, status,
+             COALESCE(consultation_fee, 0)::float AS fee, COALESCE(amount_paid, 0)::float AS paid, payment_mode
+      FROM appointments
+      WHERE date >= ${since}
+        AND status NOT IN ('cancelled')
+        AND (clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${ownerId})
+             OR clinic_id = ${clinicId}
+             OR clinic_id IN (SELECT clinic_id FROM users WHERE org_id = ${me?.org_id ?? '__none__'} AND clinic_id IS NOT NULL))
+      ORDER BY date DESC, time DESC
+      LIMIT 3000
+    `;
+    const bills = rows.map(r => {
+      const fee = Number(r.fee) || 0, paid = Number(r.paid) || 0;
+      return {
+        id: r.id, patient: r.patient_name, patientId: r.patient_id, doctor: r.doctor_name, date: r.date, time: r.time,
+        total: fee, paid, mode: r.payment_mode ?? '',
+        status: fee > 0 && paid >= fee ? 'paid' : paid > 0 ? 'partial' : fee > 0 ? 'pending' : 'free',
+      };
+    });
+    res.json({ bills, days });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── GET /org/staff ──────────────────────────────────────────────────────────
 // List all staff in the current user's organization
 router.get('/staff', requireAuth, async (req: Request, res: Response) => {
