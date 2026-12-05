@@ -90,6 +90,7 @@ router.post('/', async (req: Request, res: Response) => {
     const [recDoc] = await sql`
       SELECT id, name, specialty FROM users
       WHERE id = ${Number(receivingDoctorId)} AND approval_status = 'approved'
+        AND role IN ('doctor', 'clinic_admin')
     `;
     if (!recDoc) return res.status(404).json({ error: 'Receiving doctor not found' });
 

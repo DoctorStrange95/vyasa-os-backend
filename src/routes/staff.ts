@@ -27,7 +27,7 @@ router.get('/pending', async (req: Request, res: Response) => {
            invited_clinic_ids, invited_clinic_name, invited_by_user_id, created_at
     FROM users
     WHERE approval_status = 'pending'
-      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient')
+      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient', 'pharmacy', 'lab')
     ORDER BY created_at DESC
   `;
   const scoped = pending.filter(p => {
@@ -59,7 +59,7 @@ router.get('/active', async (req: Request, res: Response) => {
     SELECT id, name, email, phone, role, degrees, specialty, department, clinic_id, created_at
     FROM users
     WHERE approval_status = 'approved'
-      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient')
+      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient', 'pharmacy', 'lab')
       AND invited_by_user_id = ${userId}
     ORDER BY name
   `;
@@ -71,7 +71,7 @@ router.get('/active', async (req: Request, res: Response) => {
       SELECT id, name, email, phone, role, degrees, specialty, department, clinic_id, created_at
       FROM users
       WHERE approval_status = 'approved'
-        AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient')
+        AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient', 'pharmacy', 'lab')
         AND invited_by_user_id IS NULL
         AND clinic_id = ANY(${clinicIds})
       ORDER BY name
@@ -102,7 +102,12 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
   }
 
   // Verify the target user was actually invited to one of this doctor's clinics
-  const [target] = await sql`SELECT id, invited_clinic_ids, invited_by_user_id FROM users WHERE id = ${targetId}`;
+  // Only clinic staff are approved here. Doctors' own practices, pharmacies,
+  // labs and patients are verified by the superadmin (or need no approval).
+  const [target] = await sql`
+    SELECT id, invited_clinic_ids, invited_by_user_id FROM users
+    WHERE id = ${targetId}
+      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient', 'pharmacy', 'lab')`;
   if (!target) {
     res.status(404).json({ error: 'User not found' });
     return;

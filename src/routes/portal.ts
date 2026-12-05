@@ -210,9 +210,10 @@ router.post('/signup', handle(async (req, res) => {
   let user: Record<string, any>;
   try {
     [user] = await sql`
-      INSERT INTO users (name, email, password_hash, role, phone, city, state, license_number, approval_status)
+      INSERT INTO users (name, email, password_hash, role, phone, city, state, license_number, approval_status,
+                         public_profile_enabled, accepting_patients, show_in_directory)
       VALUES (${name}, ${email}, ${passwordHash}, ${kind}, ${phone}, ${city}, ${state},
-              ${partner ? (partner.licence_no ?? partner.nabl_no) : null}, ${approval})
+              ${partner ? (partner.licence_no ?? partner.nabl_no) : null}, ${approval}, false, false, false)
       RETURNING id, name, email, role, approval_status`;
   } catch {
     res.status(409).json({ error: 'This email already has a Vyasa account. Sign in instead.' }); return;

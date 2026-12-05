@@ -367,7 +367,10 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'Only admins can add staff' });
     }
 
-    const [existing] = await sql`SELECT id, org_id FROM users WHERE email = ${email.toLowerCase().trim()}`;
+    const [existing] = await sql`SELECT id, org_id, role FROM users WHERE email = ${email.toLowerCase().trim()}`;
+    if (existing && ['patient', 'pharmacy', 'lab', 'superadmin'].includes(existing.role as string)) {
+      return res.status(409).json({ error: 'This email is already used by a patient, pharmacy or lab account on Vyasa. Use a different email for this staff member.' });
+    }
     if (existing) {
       // User exists — just add to org if not already there
       await sql`
