@@ -10,6 +10,14 @@ import { linkBookingPatient } from './portalLink';
  */
 export async function onBookingConfirmed(booking: Record<string, any>, userId: number): Promise<void> {
   let joinLink = (booking.meeting_link as string | null) ?? '';
+  // Confirming the same booking again must not add a second appointment.
+  const [already] = await sql`
+    SELECT id FROM appointments WHERE id = ${(booking.appointment_id as string | null) ?? ''} OR id LIKE ${`BOOK-${booking.id}-%`} LIMIT 1`;
+  if (already) {
+    await sql`UPDATE appointments SET status = 'scheduled' WHERE id = ${already.id} AND status IN ('cancelled')`;
+    await sql`UPDATE booking_requests SET appointment_id = ${already.id} WHERE id = ${booking.id} AND appointment_id IS NULL`;
+    return;
+  }
   const aptId = `BOOK-${booking.id}-${Date.now()}`;
   const [existingClinic] = await sql`SELECT id FROM clinics WHERE owner_id = ${userId} LIMIT 1`;
   const aptClinicId = (booking.clinic_id as string | null) ?? existingClinic?.id ?? null;
