@@ -182,11 +182,36 @@ router.post('/', async (req: Request, res: Response) => {
   // The id exists but is outside this user's clinic: never overwrite it.
   if (!visit) return res.status(403).json({ error: 'This consultation belongs to another clinic.', code: 'visit_locked' });
   const todayIst = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+  // A phone / video consult with a fee: ask the patient to pay, and hold the
+  // prescription from their app until the doctor confirms the payment.
+  let paymentRequested: { amount: number } | null = null;
+  try {
+    const [tele] = await sql`
+      SELECT id, consultation_fee, amount_paid, doctor_id FROM appointments
+      WHERE patient_id = ${patientId} AND date = ${todayIst} AND status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult')
+        AND consultation_type IN ('phone', 'video') AND payment_status IS NULL
+        AND COALESCE(consultation_fee, 0) > COALESCE(amount_paid, 0)
+      ORDER BY time LIMIT 1`;
+    if (tele) {
+      const amount = Number(tele.consultation_fee) - Number(tele.amount_paid || 0);
+      await sql`UPDATE appointments SET payment_status = 'requested' WHERE id = ${tele.id}`;
+      await sql`UPDATE visits SET appointment_id = ${tele.id}, held_for_payment = true WHERE id = ${visit.id}`;
+      visit.appointment_id = tele.id; visit.held_for_payment = true;
+      paymentRequested = { amount };
+      const [acct] = await sql`
+        SELECT u.email, u.name FROM patient_links pl JOIN users u ON u.id = pl.account_id WHERE pl.patient_id = ${patientId} LIMIT 1`;
+      if (acct?.email) {
+        const { consultPaymentRequestEmail, sendMail } = await import('../lib/mailer');
+        const m = consultPaymentRequestEmail({ patientName: acct.name as string, doctorName: name, amount });
+        sendMail(acct.email as string, m.subject, m.html);
+      }
+    }
+  } catch (e) { console.error('[visit→payment request]', e); }
   await sql`
     UPDATE appointments SET status = 'completed', completed_at = NOW()
     WHERE patient_id = ${patientId} AND date = ${todayIst} AND status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult')`
     .catch(e => console.error('[visit→OPD done]', e));
-  res.status(201).json(toApi(visit));
+  res.status(201).json({ ...toApi(visit), paymentRequested });
 });
 
 // ─── Edit part of a visit (same rules as a full save) ────────────────────────

@@ -44,9 +44,15 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
     // person (created with an MRN on first visit), so the queue, the
     // prescription and the patient's own app all point at one record.
     const recordId = await linkBookingPatient(booking, aptClinicId).catch(e => { console.error('[booking→patient link]', e); return null; });
+    // Phone / video: the doctor's tele-consult fee (else their usual fee), asked for after the call.
+    let fee = 0;
+    if (consultType === 'phone' || consultType === 'video') {
+      const [d] = await sql`SELECT COALESCE(tele_fee, consultation_fee, 0)::int AS fee FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
+      fee = Number(d?.fee) || 0;
+    }
     await sql`
       INSERT INTO appointments (id, clinic_id, patient_id, patient_name, patient_age, patient_gender, doctor_id,
-        date, time, reason, status, consultation_type, google_meet_link)
+        date, time, reason, status, consultation_type, google_meet_link, consultation_fee)
       VALUES (
         ${aptId}, ${aptClinicId}, ${recordId}, ${booking.patient_name as string},
         ${booking.patient_age ? Number(booking.patient_age) : null},
@@ -57,7 +63,8 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
         ${(booking.reason as string | null) ?? 'OPD Appointment'},
         'scheduled',
         ${consultType},
-        ${meetLink}
+        ${meetLink},
+        ${fee}
       )
       ON CONFLICT DO NOTHING
     `.catch((e) => console.error('[booking→appointment]', e));

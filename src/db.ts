@@ -1011,6 +1011,17 @@ export async function runMigrations() {
   // Doctors take phone / video requests unless they switch them off.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_phone BOOLEAN DEFAULT true`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_video BOOLEAN DEFAULT true`;
+  // Paying for a phone / video consult: the doctor's UPI ID and fee; the
+  // appointment tracks the request, the patient's "paid", the doctor's
+  // confirmation. The prescription is released to the patient once paid.
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id TEXT`;
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS tele_fee INTEGER`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_status TEXT`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_ref TEXT`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS paid_reported_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_received_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS appointment_id TEXT`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS held_for_payment BOOLEAN NOT NULL DEFAULT false`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.

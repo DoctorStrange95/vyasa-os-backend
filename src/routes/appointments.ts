@@ -2,6 +2,8 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { nextToken } from '../lib/mrn';
+import { maybeDecrypt } from '../lib/crypto';
+import { notifyUser } from '../lib/realtime';
 
 const router = Router();
 router.use(requireAuth);
@@ -41,6 +43,10 @@ function toApi(r: Record<string, any>) {
     googleMeetLink: r.google_meet_link ?? '',
     durationMins: r.duration_mins ?? 30,
     mrn: r.patient_mrn ?? '',
+    // The patient's phone from their record, so Call / WhatsApp work from the schedule and OPD.
+    patientPhone: maybeDecrypt(r.patient_phone_enc as string | null) ?? undefined,
+    paymentStatus: r.payment_status ?? null,
+    paymentRef: r.payment_ref ?? '',
     checkedInAt: r.checked_in_at ?? null,
     startedAt: r.started_at ?? null,
     completedAt: r.completed_at ?? null,
@@ -56,14 +62,14 @@ router.get('/', async (req: Request, res: Response) => {
   let rows;
   if (date) {
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date = ${date as string} ORDER BY a.time`;
   } else if (from && to) {
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
@@ -72,7 +78,7 @@ router.get('/', async (req: Request, res: Response) => {
     const today = istDateStr(0);
     const future = istDateStr(30);
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
@@ -125,7 +131,7 @@ router.post('/', async (req: Request, res: Response) => {
     RETURNING *
   `;
   if (here) await sql`UPDATE appointments SET checked_in_at = COALESCE(checked_in_at, NOW()) WHERE id = ${row.id}`;
-  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn FROM appointments a
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
     LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${row.id}`;
   res.status(201).json(toApi(full ?? row));
 });
@@ -159,9 +165,36 @@ router.patch('/:id', async (req: Request, res: Response) => {
   if (d.status === 'in-consult') await sql`UPDATE appointments SET started_at = NOW() WHERE id = ${row.id}`;
   if (d.status === 'completed') await sql`UPDATE appointments SET completed_at = NOW() WHERE id = ${row.id}`;
   if (d.status === 'scheduled') await sql`UPDATE appointments SET started_at = NULL, completed_at = NULL, checked_in_at = NULL WHERE id = ${row.id}`;
-  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn FROM appointments a
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
     LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${row.id}`;
   res.json(toApi(full ?? row));
+});
+
+// The doctor confirms the patient's payment (or waives it): the prescription
+// is released to the patient's app and they're told.
+router.post('/:id/payment', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
+  const action = req.body?.action === 'waive' ? 'waived' : 'received';
+  const [a] = await sql`
+    UPDATE appointments SET payment_status = ${action}, payment_received_at = NOW(),
+      amount_paid = CASE WHEN ${action} = 'received' THEN GREATEST(COALESCE(amount_paid, 0), COALESCE(consultation_fee, 0)) ELSE amount_paid END
+    WHERE id = ${req.params.id}
+      AND (doctor_id = ${userId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId})
+    RETURNING *`;
+  if (!a) { res.status(404).json({ error: 'Appointment not found' }); return; }
+  await sql`UPDATE visits SET held_for_payment = false WHERE appointment_id = ${a.id}`;
+  try {
+    const [acct] = await sql`
+      SELECT u.id, u.email, u.name FROM patient_links pl JOIN users u ON u.id = pl.account_id WHERE pl.patient_id = ${a.patient_id} LIMIT 1`;
+    if (acct?.email) {
+      const { prescriptionReleasedEmail, sendMail } = await import('../lib/mailer');
+      const m = prescriptionReleasedEmail({ patientName: acct.name as string, doctorName: (a.doctor_name as string) || req.user!.name });
+      sendMail(acct.email as string, m.subject, m.html);
+    }
+  } catch (e) { console.error('[payment received notify]', e); }
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
+    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${a.id}`;
+  res.json(toApi(full ?? a));
 });
 
 router.delete('/:id', async (req: Request, res: Response) => {

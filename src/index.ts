@@ -312,7 +312,7 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
     gbp_url, years_experience, consultation_fee, profile_photo_url,
     education, services, awards, state, city,
     advance_payment, advance_amount, payment_qr_url, show_reg_number,
-    video_meet_link, remote_phone, remote_video,
+    video_meet_link, remote_phone, remote_video, upi_id, tele_fee,
   } = req.body as Record<string, unknown>;
   try {
     const ap  = accepting_patients   != null ? Boolean(accepting_patients)   : null;
@@ -343,13 +343,15 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
         show_reg_number        = COALESCE(${srn}::boolean,  show_reg_number),
         video_meet_link        = COALESCE(${(video_meet_link ?? null) as string | null}::text,   video_meet_link),
         remote_phone           = COALESCE(${remote_phone != null ? Boolean(remote_phone) : null}::boolean, remote_phone),
-        remote_video           = COALESCE(${remote_video != null ? Boolean(remote_video) : null}::boolean, remote_video)
+        remote_video           = COALESCE(${remote_video != null ? Boolean(remote_video) : null}::boolean, remote_video),
+        upi_id                 = COALESCE(${typeof upi_id === 'string' ? upi_id.trim().slice(0, 80) : null}::text, upi_id),
+        tele_fee               = COALESCE(${tele_fee != null && tele_fee !== '' ? Math.max(0, Math.round(Number(tele_fee) || 0)) : null}::integer, tele_fee)
       WHERE id = ${userId}
       RETURNING profile_slug, accepting_patients, public_profile_enabled, bio,
                 gbp_url, languages, years_experience, consultation_fee, profile_photo_url,
                 education, services, awards, state, city,
                 advance_payment, advance_amount, payment_qr_url, show_reg_number,
-                video_meet_link, remote_phone, remote_video
+                video_meet_link, remote_phone, remote_video, upi_id, tele_fee
     `;
     res.json(rows[0] ?? {});
   } catch (e: any) {
@@ -366,7 +368,7 @@ app.get('/auth/me/public-profile', requireAuth, async (req, res) => {
              gbp_url, languages, years_experience, consultation_fee, profile_photo_url,
              education, services, awards, state, city,
              advance_payment, advance_amount, payment_qr_url, show_reg_number,
-             video_meet_link, remote_phone, remote_video
+             video_meet_link, remote_phone, remote_video, upi_id, tele_fee
       FROM users WHERE id = ${userId}
     `;
     res.json(rows[0] ?? null);

@@ -469,6 +469,7 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     LEFT JOIN users u ON u.id = v.doctor_id
+    WHERE NOT v.held_for_payment
     ORDER BY v.date DESC, v.created_at DESC LIMIT 300`;
   const labs = await sql`
     SELECT l.id, l.patient_id, l.test_name, l.ordered_at, l.status, l.result, l.unit, l.ref_range, l.params, l.result_time,
@@ -722,6 +723,39 @@ router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) =>
   if (!rows.length) { res.status(404).json({ error: 'This request is no longer open — a doctor may have accepted it. Check My appointments.' }); return; }
   const targets = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${rows[0].id}`;
   for (const t of targets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(rows[0].id) });
+  res.json({ ok: true });
+}));
+
+// ─── Paying for a phone / video consult ──────────────────────────────────────
+router.get('/payments', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const rows = await sql`
+    SELECT a.id, a.date, a.consultation_fee, a.amount_paid, a.payment_status, a.payment_ref, a.consultation_type, a.patient_name,
+           u.name AS doctor_name, u.upi_id, u.payment_qr_url, pl.profile_id
+    FROM appointments a
+    JOIN patient_links pl ON pl.patient_id = a.patient_id AND pl.account_id = ${req.user!.userId}
+    LEFT JOIN users u ON u.id = a.doctor_id
+    WHERE a.payment_status IN ('requested', 'reported')
+    ORDER BY a.date DESC LIMIT 20`;
+  res.json(rows.map(r => ({
+    appointmentId: r.id, date: r.date, amount: Math.max(0, Number(r.consultation_fee || 0) - Number(r.amount_paid || 0)),
+    status: r.payment_status, ref: r.payment_ref ?? '', mode: r.consultation_type, patientName: r.patient_name, profileId: r.profile_id ?? null,
+    doctorName: r.doctor_name ?? '', upiId: r.upi_id ?? '', qrUrl: r.payment_qr_url ?? '',
+  })));
+}));
+
+router.post('/payments/:id/paid', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const ref = str(req.body?.ref, 60);
+  const [a] = await sql`
+    UPDATE appointments a SET payment_status = 'reported', payment_ref = ${ref || null}, paid_reported_at = NOW()
+    FROM patient_links pl
+    WHERE a.id = ${req.params.id} AND pl.patient_id = a.patient_id AND pl.account_id = ${req.user!.userId}
+      AND a.payment_status IN ('requested', 'reported')
+    RETURNING a.id, a.doctor_id, a.patient_name, a.consultation_fee`;
+  if (!a) { res.status(404).json({ error: 'No payment is due for this consultation' }); return; }
+  // The doctor sees it at once: "<patient> says they paid".
+  notifyUser(Number(a.doctor_id), 'payment_reported', { appointmentId: a.id, patientName: a.patient_name, amount: Number(a.consultation_fee) || 0, ref });
   res.json({ ok: true });
 }));
 

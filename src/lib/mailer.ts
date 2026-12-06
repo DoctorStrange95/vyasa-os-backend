@@ -339,3 +339,26 @@ export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: st
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/app/bookings" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See the request →</a></p>`),
   };
 }
+
+/** After a phone / video consult: pay to receive the prescription. */
+export function consultPaymentRequestEmail(d: { patientName: string; doctorName: string; amount: number }): { subject: string; html: string } {
+  const doctor = `Dr. ${d.doctorName.replace(/^dr\.?\s*/i, '')}`;
+  return {
+    subject: `Your prescription from ${doctor} is ready — pay ₹${d.amount} to receive it`,
+    html: layout('Your prescription is ready', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.patientName)}, ${escapeHtml(doctor)} has finished your consultation.
+        Pay the consultation fee of <b>₹${d.amount}</b> and the prescription appears in your Vyasa account.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Pay and get the prescription →</a></p>`),
+  };
+}
+
+/** The doctor confirmed the payment: the prescription is in the patient's account. */
+export function prescriptionReleasedEmail(d: { patientName: string; doctorName: string }): { subject: string; html: string } {
+  const doctor = `Dr. ${d.doctorName.replace(/^dr\.?\s*/i, '')}`;
+  return {
+    subject: `Payment received — your prescription from ${doctor}`,
+    html: layout('Your prescription is in your account', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.patientName)}, ${escapeHtml(doctor)} has received your payment. Your prescription is now in My records.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open my records →</a></p>`),
+  };
+}
