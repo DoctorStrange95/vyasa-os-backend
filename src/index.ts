@@ -14,7 +14,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import sql, { runMigrations } from './db';
 import { backfillMissingMrns } from './lib/mrn';
-import { linkBookingPatient } from './lib/portalLink';
+import { onBookingConfirmed } from './lib/bookingConfirm';
 import authRouter from './routes/auth';
 import patientsRouter from './routes/patients';
 import visitsRouter from './routes/visits';
@@ -34,6 +34,7 @@ import notificationsRouter from './routes/notifications';
 import nursingRouter from './routes/nursing';
 import billingRouter from './routes/billing';
 import portalRouter from './routes/portal';
+import careRequestsRouter from './routes/careRequests';
 import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES } from './middleware/auth';
 
 const app = express();
@@ -290,6 +291,7 @@ app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
 app.use('/portal', portalRouter);
+app.use('/care-requests', careRequestsRouter);
 app.use('/', nursingRouter);   // /nursing-notes, /mar
 
 app.get('/health', (_req, res) => {
@@ -447,51 +449,8 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
     if (!rows.length) { res.status(404).json({ error: 'Not found' }); return; }
     const booking = rows[0];
 
-    // When confirmed, create an appointment so it shows in Today's OPD
-    if (status === 'confirmed') {
-      const aptId = `BOOK-${booking.id}-${Date.now()}`;
-      const [existingClinic] = await sql`SELECT id FROM clinics WHERE owner_id = ${userId} LIMIT 1`;
-      const aptClinicId = (booking.clinic_id as string | null) ?? existingClinic?.id ?? null;
-
-      if (aptClinicId) {
-        // Use today's date if preferred_date is in the past or missing
-        const today = new Date().toISOString().slice(0, 10);
-        const rawDate = (booking.preferred_date as string | null) ?? today;
-        const aptDate = rawDate < today ? today : rawDate;
-
-        // Await the INSERT so refreshAppointments() on the frontend sees it immediately
-        // If the booking is video type, pull the doctor's personal meet link
-        const consultType = (booking.consultation_type as string | null) ?? 'offline';
-        let meetLink = '';
-        if (consultType === 'video') {
-          const [docRow] = await sql`SELECT video_meet_link FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
-          meetLink = (docRow?.video_meet_link as string) ?? '';
-        }
-
-        // Booked from a patient account: tie it to the clinic's record for that
-        // person (created with an MRN on first visit), so the queue, the
-        // prescription and the patient's own app all point at one record.
-        const recordId = await linkBookingPatient(booking, aptClinicId).catch(e => { console.error('[booking→patient link]', e); return null; });
-        await sql`
-          INSERT INTO appointments (id, clinic_id, patient_id, patient_name, patient_age, patient_gender, doctor_id,
-            date, time, reason, status, consultation_type, google_meet_link)
-          VALUES (
-            ${aptId}, ${aptClinicId}, ${recordId}, ${booking.patient_name as string},
-            ${booking.patient_age ? Number(booking.patient_age) : null},
-            ${(booking.patient_gender as string | null) ?? 'M'},
-            ${(booking.doctor_id as number | null) ?? userId},
-            ${aptDate},
-            ${(booking.preferred_time as string | null) ?? '09:00'},
-            ${(booking.reason as string | null) ?? 'OPD Appointment'},
-            'scheduled',
-            ${consultType},
-            ${meetLink}
-          )
-          ON CONFLICT DO NOTHING
-        `.catch((e) => console.error('[booking→appointment]', e));
-        await sql`UPDATE booking_requests SET appointment_id = ${aptId} WHERE id = ${booking.id}`.catch(() => {});
-      }
-    }
+    // Confirmed: OPD appointment, patient record (app bookings) and the patient's confirmation.
+    if (status === 'confirmed') await onBookingConfirmed(booking, userId);
 
     // A booking from a patient account that the clinic declines: tell the patient.
     if (status === 'cancelled' && booking.account_id && booking.patient_email) {
@@ -503,40 +462,6 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
         sendMail(booking.patient_email as string, mail.subject, mail.html);
       } catch (e) { console.error('[decline notify]', e); }
       if (booking.appointment_id) await sql`UPDATE appointments SET status = 'cancelled' WHERE id = ${booking.appointment_id}`.catch(() => {});
-    }
-
-    // Notify the patient when their booking is confirmed: email + WhatsApp (fire-and-forget)
-    if (status === 'confirmed') {
-      try {
-        const [doc] = await sql`
-          SELECT u.name, u.consultation_fee, c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone
-          FROM users u LEFT JOIN clinics c ON c.id = ${(booking.clinic_id as string | null) ?? '__none__'}
-          WHERE u.id = ${userId}
-        `;
-        if (booking.patient_email) {
-          const { bookingConfirmedPatientEmail, sendMail } = await import('./lib/mailer');
-          const mail = bookingConfirmedPatientEmail({
-            patientName: booking.patient_name as string,
-            doctorName: (doc?.name as string) ?? 'your doctor',
-            date: booking.preferred_date as string,
-            time: booking.preferred_time as string,
-            clinicName: (doc?.clinic_name as string) || undefined,
-            clinicAddress: (doc?.clinic_address as string) || undefined,
-            clinicPhone: (doc?.clinic_phone as string) || undefined,
-            fee: doc?.consultation_fee ? Number(doc.consultation_fee) : null,
-          });
-          sendMail(booking.patient_email as string, mail.subject, mail.html);
-        }
-        if (booking.patient_phone) {
-          const { waBookingConfirmedPatient } = await import('./lib/whatsapp');
-          waBookingConfirmedPatient(booking.patient_phone as string, {
-            doctorName: (doc?.name as string) ?? 'your doctor',
-            date: booking.preferred_date as string,
-            time: booking.preferred_time as string,
-            clinicName: (doc?.clinic_name as string) || '',
-          });
-        }
-      } catch (e) { console.error('[confirmation notify]', e); }
     }
 
     res.json(booking);

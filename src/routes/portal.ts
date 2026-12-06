@@ -7,6 +7,8 @@ import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
+import { findNearbyDoctors, requestExpiry } from '../lib/careMatch';
+import { newCareRequestDoctorEmail } from '../lib/mailer';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -564,6 +566,100 @@ router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {
     WHERE l.id = ${req.params.id}`;
   if (!row?.report_data_url) { res.status(404).json({ error: 'No report uploaded' }); return; }
   res.json({ reportDataUrl: row.report_data_url });
+}));
+
+// ─── Ask nearby doctors (in person) ─────────────────────────────────────────
+const WINDOWS: Record<string, string> = { morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
+
+function careToApi(r: Record<string, any>) {
+  return {
+    id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
+    patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
+    sentTo: Number(r.sent_to ?? 0), area: r.city || r.pincode || '',
+    accepted: r.status === 'accepted' ? {
+      doctorName: r.doctor_name ?? '', specialty: r.doctor_specialty ?? '', clinicName: r.clinic_name ?? '', clinicAddress: r.clinic_address ?? '',
+      clinicPhone: r.clinic_phone ?? '', time: r.accepted_time ?? '', lat: r.clinic_lat ?? null, lng: r.clinic_lng ?? null,
+    } : null,
+  };
+}
+
+router.post('/care-requests', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const accountId = req.user!.userId;
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const [profile] = await sql`SELECT * FROM patient_profiles WHERE id = ${str(b.profileId, 80)} AND account_id = ${accountId}`;
+  if (!profile) fail('Choose who needs to see the doctor');
+  const complaint = str(b.complaint, 300);
+  if (complaint.length < 3) fail('Write the problem in a few words');
+  const specialty = str(b.specialty, 120);
+  const date = str(b.date, 10);
+  const today = todayIST();
+  const week = new Date(Date.now() + 5.5 * 3_600_000 + 7 * 86_400_000).toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > week) fail('Choose a day within the next week');
+  const window = WINDOWS[str(b.window, 12)] ? str(b.window, 12) : 'any';
+  const expires = requestExpiry(date, window);
+  if (expires.getTime() < Date.now() + 30 * 60_000) fail('That part of the day is nearly over — choose a later time or tomorrow');
+  const lat = typeof b.lat === 'number' && Math.abs(b.lat) <= 90 ? b.lat : null;
+  const lng = typeof b.lng === 'number' && Math.abs(b.lng) <= 180 ? b.lng : null;
+  const city = str(b.city, 80);
+  const pincode = digits(b.pincode).slice(0, 6);
+  if ((lat === null || lng === null) && !city && pincode.length !== 6) fail('Share your location, or enter your city or pincode');
+  const radiusKm = Math.max(1, Math.min(50, Number(b.radiusKm) || 10));
+  const maxFee = b.maxFee === undefined || b.maxFee === null || b.maxFee === '' ? null : Math.max(0, Math.round(Number(b.maxFee) || 0));
+  const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM care_requests WHERE account_id = ${accountId} AND status = 'open' AND expires_at > NOW()`;
+  if (n >= 2) fail('You already have 2 requests waiting. Cancel one, or wait for a doctor to accept.');
+
+  const doctors = await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
+  if (!doctors.length) {
+    res.status(404).json({ error: `No ${specialty || ''} doctors near you are on Vyasa yet. Try a larger distance, another speciality, or book a doctor from the list.`.replace('No  doctors', 'No doctors') });
+    return;
+  }
+  const name = maybeDecrypt(profile.name as string) ?? '';
+  const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
+  const [row] = await sql`
+    INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
+                               lat, lng, city, pincode, radius_km, max_fee, expires_at)
+    VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty}, ${complaint}, ${date}, ${window},
+            ${lat}, ${lng}, ${city || null}, ${pincode || null}, ${radiusKm}, ${maxFee}, ${expires.toISOString()})
+    RETURNING *`;
+  for (const d of doctors) {
+    await sql`INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
+              VALUES (${row.id}, ${d.doctor_id}, ${d.clinic_id}, ${d.km}) ON CONFLICT DO NOTHING`;
+  }
+  const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window]}`;
+  const who = `${age ?? '—'} yrs, ${profile.sex === 'F' ? 'female' : profile.sex === 'M' ? 'male' : 'other'}`;
+  for (const d of doctors) {
+    if (!d.email) continue;
+    const area = d.km != null ? `about ${d.km < 1 ? '<1' : Math.round(d.km)} km from ${d.clinic_name}` : (city || pincode);
+    const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who });
+    sendMail(d.email, m.subject, m.html);
+  }
+  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+}));
+
+router.get('/care-requests', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  await sql`UPDATE care_requests SET status = 'expired' WHERE account_id = ${me} AND status = 'open' AND expires_at <= NOW()`;
+  const rows = await sql`
+    SELECT cr.*, (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id)::int AS sent_to,
+           u.name AS doctor_name, u.specialty AS doctor_specialty, c.name AS clinic_name, c.address AS clinic_address,
+           c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng
+    FROM care_requests cr
+    LEFT JOIN users u ON u.id = cr.accepted_by
+    LEFT JOIN clinics c ON c.id = cr.accepted_clinic_id
+    WHERE cr.account_id = ${me}
+    ORDER BY cr.created_at DESC LIMIT 50`;
+  res.json(rows.map(careToApi));
+}));
+
+router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const rows = await sql`
+    UPDATE care_requests SET status = 'cancelled'
+    WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId} AND status = 'open' RETURNING id`;
+  if (!rows.length) { res.status(404).json({ error: 'This request is no longer open — a doctor may have accepted it. Check My appointments.' }); return; }
+  res.json({ ok: true });
 }));
 
 export default router;

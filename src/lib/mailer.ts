@@ -319,3 +319,15 @@ export function bookingDeclinedPatientEmail(d: { patientName: string; doctorName
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient/book" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Book another time →</a></p>`),
   };
 }
+
+/** A patient nearby is looking for a doctor of this speciality. */
+export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: string; complaint: string; when: string; area: string; age: string }): { subject: string; html: string } {
+  return {
+    subject: `A patient near you is looking for ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`,
+    html: layout('New request from a patient nearby', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Dear ${escapeHtml(d.doctorName)}, a patient ${d.area ? `(${escapeHtml(d.area)})` : ''} wants to see a doctor in person.</p>
+      <p style="color:#0f172a;font-size:14px;line-height:1.7"><b>Problem:</b> ${escapeHtml(d.complaint)}<br/><b>Patient:</b> ${escapeHtml(d.age)}<br/><b>When:</b> ${escapeHtml(d.when)}</p>
+      <p style="color:#475569;font-size:13px;line-height:1.6">The first doctor to accept gets the appointment.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/app/bookings" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See the request →</a></p>`),
+  };
+}

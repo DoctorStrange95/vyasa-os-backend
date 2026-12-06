@@ -1,0 +1,93 @@
+import { Router, Request, Response } from 'express';
+import { requireAuth } from '../middleware/auth';
+import sql from '../db';
+import { maybeDecrypt } from '../lib/crypto';
+import { onBookingConfirmed } from '../lib/bookingConfirm';
+
+// Doctors' side of "ask nearby doctors": the open requests sent to me, and
+// accepting one (the first doctor to accept gets the visit) or declining it.
+// Until a doctor accepts, they see age, sex, the problem and the area only —
+// never the patient's name or phone.
+const router = Router();
+router.use(requireAuth);
+
+const DOCTOR_ROLES = ['doctor', 'clinic_admin'];
+const WINDOWS: Record<string, string> = { morning: 'Morning', afternoon: 'Afternoon', evening: 'Evening', any: 'Any time' };
+
+function doctorsOnly(req: Request, res: Response): boolean {
+  if (DOCTOR_ROLES.includes(req.user!.role)) return true;
+  res.status(403).json({ error: 'Only doctors can take these requests' });
+  return false;
+}
+
+router.get('/', async (req: Request, res: Response) => {
+  if (!doctorsOnly(req, res)) return;
+  const me = req.user!.userId;
+  try {
+    const rows = await sql`
+      SELECT cr.id, cr.patient_age, cr.patient_sex, cr.specialty, cr.complaint, cr.pref_date, cr.time_window, cr.city, cr.pincode,
+             cr.expires_at, cr.created_at, t.clinic_id, t.distance_km, c.name AS clinic_name
+      FROM care_request_targets t
+      JOIN care_requests cr ON cr.id = t.request_id
+      LEFT JOIN clinics c ON c.id = t.clinic_id
+      WHERE t.doctor_id = ${me} AND NOT t.declined AND cr.status = 'open' AND cr.expires_at > NOW()
+      ORDER BY cr.created_at DESC LIMIT 50`;
+    const clinics = await sql`SELECT id, name FROM clinics WHERE id IN (SELECT doctor_clinics(${me}::int)) ORDER BY name`;
+    res.json({
+      requests: rows.map(r => ({
+        id: Number(r.id), age: r.patient_age ?? null, sex: r.patient_sex ?? '', specialty: r.specialty ?? '', complaint: r.complaint ?? '',
+        date: r.pref_date, window: r.time_window, windowLabel: WINDOWS[r.time_window as string] ?? 'Any time',
+        distanceKm: r.distance_km == null ? null : Number(r.distance_km), area: r.city || r.pincode || '',
+        clinicId: r.clinic_id ?? null, clinicName: r.clinic_name ?? '', expiresAt: r.expires_at, createdAt: r.created_at,
+      })),
+      clinics: clinics.map(c => ({ id: c.id, name: c.name })),
+    });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/:id/accept', async (req: Request, res: Response) => {
+  if (!doctorsOnly(req, res)) return;
+  const me = req.user!.userId;
+  const id = Number(req.params.id);
+  const clinicId = typeof req.body?.clinicId === 'string' ? req.body.clinicId.trim() : '';
+  const time = typeof req.body?.time === 'string' ? req.body.time.trim() : '';
+  if (!/^\d{2}:\d{2}$/.test(time)) { res.status(400).json({ error: 'Choose the time you will see the patient' }); return; }
+  try {
+    const [target] = await sql`SELECT 1 AS ok FROM care_request_targets WHERE request_id = ${id} AND doctor_id = ${me} AND NOT declined`;
+    if (!target) { res.status(404).json({ error: 'This request was not sent to you' }); return; }
+    const [okClinic] = await sql`SELECT id FROM clinics WHERE id = ${clinicId} AND id IN (SELECT doctor_clinics(${me}::int))`;
+    if (!okClinic) { res.status(400).json({ error: 'Choose one of your clinics' }); return; }
+
+    // Only one doctor can win: the request flips from open exactly once.
+    const [cr] = await sql`
+      UPDATE care_requests SET status = 'accepted', accepted_by = ${me}, accepted_clinic_id = ${clinicId}, accepted_time = ${time}
+      WHERE id = ${id} AND status = 'open' AND expires_at > NOW()
+      RETURNING *`;
+    if (!cr) { res.status(409).json({ error: 'Another doctor has already accepted this patient, or the request was withdrawn.' }); return; }
+
+    const [acct] = await sql`SELECT email, phone FROM users WHERE id = ${cr.account_id}`;
+    const [profile] = cr.profile_id ? await sql`SELECT phone FROM patient_profiles WHERE id = ${cr.profile_id}` : [];
+    const phone = (profile ? maybeDecrypt(profile.phone as string | null) : null) || (acct?.phone as string | null) || '';
+    const [booking] = await sql`
+      INSERT INTO booking_requests (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender,
+                                    reason, preferred_date, preferred_time, status, notes, confirmed_at, confirmed_by, account_id, profile_id)
+      VALUES (${me}, ${clinicId}, ${cr.patient_name}, ${phone.replace(/\D/g, '').slice(-10)}, ${acct?.email ?? ''}, ${cr.patient_age},
+              ${cr.patient_sex ?? 'M'}, ${cr.complaint}, ${cr.pref_date}, ${time}, 'confirmed', 'From a request to nearby doctors',
+              NOW(), ${me}, ${cr.account_id}, ${cr.profile_id})
+      RETURNING *`;
+    await sql`UPDATE care_requests SET booking_id = ${booking.id} WHERE id = ${id}`;
+    // Same as confirming any booking: OPD appointment, patient record with MRN, email to the patient.
+    await onBookingConfirmed(booking, me);
+    res.json({ ok: true, bookingId: Number(booking.id), patientName: cr.patient_name, patientPhone: phone, date: cr.pref_date, time });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/:id/decline', async (req: Request, res: Response) => {
+  if (!doctorsOnly(req, res)) return;
+  try {
+    await sql`UPDATE care_request_targets SET declined = true WHERE request_id = ${Number(req.params.id)} AND doctor_id = ${req.user!.userId}`;
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+export default router;

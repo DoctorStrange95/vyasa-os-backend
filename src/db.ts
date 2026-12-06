@@ -949,6 +949,47 @@ export async function runMigrations() {
       PRIMARY KEY (account_id, patient_id)
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patient_links_profile ON patient_links(profile_id)`;
+  // A patient asking nearby doctors of a speciality to see them in person.
+  // The first doctor to accept gets the visit (a confirmed booking).
+  await sql`
+    CREATE TABLE IF NOT EXISTS care_requests (
+      id BIGSERIAL PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      profile_id TEXT,
+      patient_name TEXT NOT NULL,
+      patient_age INTEGER,
+      patient_sex TEXT,
+      specialty TEXT NOT NULL DEFAULT '',
+      complaint TEXT NOT NULL DEFAULT '',
+      pref_date TEXT NOT NULL,
+      time_window TEXT NOT NULL DEFAULT 'any',
+      lat DOUBLE PRECISION,
+      lng DOUBLE PRECISION,
+      city TEXT,
+      pincode TEXT,
+      radius_km NUMERIC,
+      max_fee INTEGER,
+      status TEXT NOT NULL DEFAULT 'open',
+      accepted_by INTEGER,
+      accepted_clinic_id TEXT,
+      accepted_time TEXT,
+      booking_id BIGINT,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_care_requests_account ON care_requests(account_id, created_at)`;
+  // The doctors a request was sent to (and the nearest of their clinics).
+  await sql`
+    CREATE TABLE IF NOT EXISTS care_request_targets (
+      request_id BIGINT NOT NULL REFERENCES care_requests(id) ON DELETE CASCADE,
+      doctor_id INTEGER NOT NULL,
+      clinic_id TEXT,
+      distance_km NUMERIC,
+      declined BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (request_id, doctor_id)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_care_targets_doctor ON care_request_targets(doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.
