@@ -819,6 +819,11 @@ export async function runMigrations() {
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS google_meet_link TEXT DEFAULT ''`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS google_calendar_event_id TEXT DEFAULT ''`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS duration_mins INTEGER DEFAULT 30`;
+  // OPD queue, shared by every device: when the patient arrived, went in, finished.
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS checked_in_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_appointments_clinic_date ON appointments(clinic_id, date)`;
 
   // Doctor's personal Google Meet / video link — stored once, reused for every video booking
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS video_meet_link TEXT DEFAULT ''`;

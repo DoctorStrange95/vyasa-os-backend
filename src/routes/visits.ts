@@ -181,6 +181,11 @@ router.post('/', async (req: Request, res: Response) => {
   `;
   // The id exists but is outside this user's clinic: never overwrite it.
   if (!visit) return res.status(403).json({ error: 'This consultation belongs to another clinic.', code: 'visit_locked' });
+  const todayIst = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+  await sql`
+    UPDATE appointments SET status = 'completed', completed_at = NOW()
+    WHERE patient_id = ${patientId} AND date = ${todayIst} AND status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult')`
+    .catch(e => console.error('[visit→OPD done]', e));
   res.status(201).json(toApi(visit));
 });
 

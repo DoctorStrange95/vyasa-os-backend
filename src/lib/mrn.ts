@@ -59,3 +59,12 @@ export async function nextBillNo(clinicId: string): Promise<string> {
   }
   return `B-${ym}-${Date.now().toString().slice(-6)}`;
 }
+
+/** Next OPD token for a clinic on a day: 1, 2, 3 … — the same on every device. */
+export async function nextToken(clinicId: string, date: string): Promise<number> {
+  const key = `token:${clinicId}:${date}`;
+  const [{ m }] = await sql`SELECT COALESCE(MAX(token), 0)::int AS m FROM appointments WHERE clinic_id = ${clinicId} AND date = ${date}`;
+  await sql`INSERT INTO mrn_counters (scope, n) VALUES (${key}, ${Number(m) || 0}) ON CONFLICT (scope) DO NOTHING`;
+  const [{ n }] = await sql`UPDATE mrn_counters SET n = n + 1 WHERE scope = ${key} RETURNING n`;
+  return Number(n);
+}
