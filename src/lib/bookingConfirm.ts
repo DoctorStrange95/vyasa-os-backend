@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import sql from '../db';
 import { linkBookingPatient } from './portalLink';
 
@@ -8,6 +9,7 @@ import { linkBookingPatient } from './portalLink';
  * with an MRN the first time) and the confirmation to the patient.
  */
 export async function onBookingConfirmed(booking: Record<string, any>, userId: number): Promise<void> {
+  let joinLink = (booking.meeting_link as string | null) ?? '';
   const aptId = `BOOK-${booking.id}-${Date.now()}`;
   const [existingClinic] = await sql`SELECT id FROM clinics WHERE owner_id = ${userId} LIMIT 1`;
   const aptClinicId = (booking.clinic_id as string | null) ?? existingClinic?.id ?? null;
@@ -21,11 +23,14 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
     // Await the INSERT so refreshAppointments() on the frontend sees it immediately
     // If the booking is video type, pull the doctor's personal meet link
     const consultType = (booking.consultation_type as string | null) ?? 'offline';
-    let meetLink = '';
-    if (consultType === 'video') {
+    let meetLink = (booking.meeting_link as string | null) ?? '';
+    if (consultType === 'video' && !meetLink) {
+      // The doctor's own meeting link, else a fresh Jitsi room (free, no account needed).
       const [docRow] = await sql`SELECT video_meet_link FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
-      meetLink = (docRow?.video_meet_link as string) ?? '';
+      meetLink = ((docRow?.video_meet_link as string) || '').trim() || `https://meet.jit.si/Vyasa-${randomBytes(6).toString('hex')}`;
+      await sql`UPDATE booking_requests SET meeting_link = ${meetLink} WHERE id = ${booking.id}`;
     }
+    joinLink = meetLink;
 
     // Booked from a patient account: tie it to the clinic's record for that
     // person (created with an MRN on first visit), so the queue, the
@@ -68,6 +73,7 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
         clinicAddress: (doc?.clinic_address as string) || undefined,
         clinicPhone: (doc?.clinic_phone as string) || undefined,
         fee: doc?.consultation_fee ? Number(doc.consultation_fee) : null,
+        mode: (booking.consultation_type as string | null) ?? 'offline', meetLink: joinLink,
       });
       sendMail(booking.patient_email as string, mail.subject, mail.html);
     }

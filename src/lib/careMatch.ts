@@ -58,8 +58,52 @@ export async function findNearbyDoctors(q: {
   }));
 }
 
-/** When a request stops being open: the end of the chosen part of the day, in India time. */
+/**
+ * Doctors for a phone or video consult: distance doesn't matter, so it goes
+ * to doctors of the speciality who take that kind of consult — in the
+ * patient's state, or anywhere when \`state\` is ''. Nearest first if known.
+ */
+export async function findRemoteDoctors(q: {
+  specialty: string; mode: 'phone' | 'video'; state: string; lat: number | null; lng: number | null;
+}): Promise<NearbyDoctor[]> {
+  const spec = q.specialty.trim().toLowerCase();
+  const state = q.state.trim().toLowerCase();
+  const rows = await sql`
+    SELECT * FROM (
+      SELECT DISTINCT ON (u.id) u.id AS doctor_id, u.name, u.email, c.id AS clinic_id, c.name AS clinic_name, m.km
+      FROM users u
+      CROSS JOIN LATERAL doctor_clinics(u.id) AS dc(clinic_id)
+      JOIN clinics c ON c.id = dc.clinic_id
+      LEFT JOIN organizations o ON o.owner_id = c.owner_id
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN ${q.lat}::float8 IS NOT NULL AND ${q.lng}::float8 IS NOT NULL AND c.lat IS NOT NULL AND c.lng IS NOT NULL
+          THEN 6371 * acos(LEAST(1, GREATEST(-1,
+                 cos(radians(${q.lat}::float8)) * cos(radians(c.lat)) * cos(radians(c.lng) - radians(${q.lng}::float8))
+               + sin(radians(${q.lat}::float8)) * sin(radians(c.lat)))))
+        END AS km
+      ) m
+      WHERE u.role IN ('doctor', 'clinic_admin')
+        AND u.approval_status = 'approved'
+        AND u.public_profile_enabled = true
+        AND u.accepting_patients IS NOT FALSE
+        AND u.show_in_directory IS NOT FALSE
+        AND (${q.mode} <> 'phone' OR u.remote_phone IS NOT FALSE)
+        AND (${q.mode} <> 'video' OR u.remote_video IS NOT FALSE)
+        AND (${spec} = '' OR LOWER(COALESCE(u.specialty, '')) LIKE ${'%' + spec + '%'})
+        AND (${state} = '' OR LOWER(TRIM(COALESCE(NULLIF(u.state, ''), NULLIF(c.state, ''), o.state, ''))) = ${state})
+      ORDER BY u.id, m.km ASC NULLS LAST
+    ) d
+    ORDER BY d.km ASC NULLS LAST, d.doctor_id
+    LIMIT 30`;
+  return rows.map(r => ({
+    doctor_id: Number(r.doctor_id), name: r.name as string, email: (r.email as string | null) ?? null,
+    clinic_id: r.clinic_id as string, clinic_name: r.clinic_name as string, km: r.km == null ? null : Number(r.km),
+  }));
+}
+
+/** When a request stops being open: 30 minutes for "now", else the end of the chosen part of the day (India time). */
 export function requestExpiry(date: string, window: string): Date {
+  if (window === 'now') return new Date(Date.now() + 30 * 60_000);
   const end = window === 'morning' ? '12:00' : window === 'afternoon' ? '17:00' : '21:00';
   return new Date(`${date}T${end}:00+05:30`);
 }

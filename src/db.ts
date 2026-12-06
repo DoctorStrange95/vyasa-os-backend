@@ -1003,6 +1003,14 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_care_targets_doctor ON care_request_targets(doctor_id)`;
   // When the doctor's app first showed it — the patient sees "seen by N doctors".
   await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ`;
+  // How the patient wants to be seen: at the clinic, by phone call or by video.
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'clinic'`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS consultation_type TEXT DEFAULT 'offline'`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
+  // Doctors take phone / video requests unless they switch them off.
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_phone BOOLEAN DEFAULT true`;
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_video BOOLEAN DEFAULT true`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.

@@ -7,7 +7,7 @@ import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
-import { findNearbyDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
+import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
 import { newCareRequestDoctorEmail } from '../lib/mailer';
 
@@ -367,6 +367,7 @@ function bookingToApi(b: Record<string, any>) {
     doctorName: b.doctor_name ?? '', specialty: b.specialty ?? '', doctorSlug: b.profile_slug ?? '',
     clinicName: b.org_name && b.org_name !== b.clinic_name ? `${b.org_name} — ${b.clinic_name}` : (b.clinic_name ?? ''),
     clinicAddress: b.clinic_address ?? '', clinicPhone: b.clinic_phone ?? '', fee: b.clinic_fee != null ? Number(b.clinic_fee) : null,
+    consultationType: b.consultation_type ?? 'offline', meetingLink: b.status === 'confirmed' ? (b.meeting_link ?? '') : '',
   };
 }
 
@@ -570,12 +571,14 @@ router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {
 }));
 
 // ─── Ask nearby doctors (in person) ─────────────────────────────────────────
-const WINDOWS: Record<string, string> = { morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
+const WINDOWS: Record<string, string> = { now: 'Now (within 30 min)', morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
+const MODES: Record<string, string> = { clinic: 'At the clinic', phone: 'Phone call', video: 'Video call' };
 
 function careToApi(r: Record<string, any>) {
   return {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
+    mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' ? (r.meeting_link ?? '') : '',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), byDistance: r.lat != null, area: r.city || r.pincode || '',
     accepted: r.status === 'accepted' ? {
@@ -594,35 +597,49 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   const complaint = str(b.complaint, 300);
   if (complaint.length < 3) fail('Write the problem in a few words');
   const specialty = str(b.specialty, 120);
+  const mode = MODES[str(b.mode, 10)] ? str(b.mode, 10) : 'clinic';
+  const remote = mode !== 'clinic';
+  // Telemedicine Practice Guidelines (2020): the patient agrees to a remote consult.
+  if (remote && b.teleConsent !== true) fail('Please agree to a phone / video consultation');
   const date = str(b.date, 10);
   const today = todayIST();
   const week = new Date(Date.now() + 5.5 * 3_600_000 + 7 * 86_400_000).toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > week) fail('Choose a day within the next week');
   const window = WINDOWS[str(b.window, 12)] ? str(b.window, 12) : 'any';
   const expires = requestExpiry(date, window);
-  if (expires.getTime() < Date.now() + 30 * 60_000) fail('That part of the day is nearly over — choose a later time or tomorrow');
+  if (window !== 'now' && expires.getTime() < Date.now() + 30 * 60_000) fail('That part of the day is nearly over — choose Now, a later time or tomorrow');
+  if (window === 'now' && date !== today) fail('"Now" is for today');
   const lat = typeof b.lat === 'number' && Math.abs(b.lat) <= 90 ? b.lat : null;
   const lng = typeof b.lng === 'number' && Math.abs(b.lng) <= 180 ? b.lng : null;
   const city = str(b.city, 80);
   const pincode = digits(b.pincode).slice(0, 6);
-  if ((lat === null || lng === null) && !city && pincode.length !== 6) fail('Share your location, or enter your city or pincode');
+  if (!remote && (lat === null || lng === null) && !city && pincode.length !== 6) fail('Share your location, or enter your city or pincode');
+  const [acct] = await sql`SELECT state FROM users WHERE id = ${accountId}`;
+  const state = str(b.state, 60) || ((acct?.state as string | null) ?? '');
   const radiusKm = Math.max(1, Math.min(50, Number(b.radiusKm) || 10));
   const maxFee = b.maxFee === undefined || b.maxFee === null || b.maxFee === '' ? null : Math.max(0, Math.round(Number(b.maxFee) || 0));
   const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM care_requests WHERE account_id = ${accountId} AND status = 'open' AND expires_at > NOW()`;
   if (n >= 2) fail('You already have 2 requests waiting. Cancel one, or wait for a doctor to accept.');
 
-  const doctors = await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
+  // At the clinic: doctors nearby. Phone / video: doctors who take them, in the
+  // patient's state first, anywhere in India if none there.
+  let doctors = remote
+    ? await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state, lat, lng })
+    : await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
+  if (remote && !doctors.length && state) doctors = await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state: '', lat, lng });
   if (!doctors.length) {
-    res.status(404).json({ error: `No ${specialty || ''} doctors near you are on Vyasa yet. Try a larger distance, another speciality, or book a doctor from the list.`.replace('No  doctors', 'No doctors') });
+    res.status(404).json({ error: remote
+      ? `No ${specialty ? `${specialty} ` : ''}doctors are taking ${mode === 'phone' ? 'phone' : 'video'} consults on Vyasa yet. Try another speciality, or a clinic visit.`
+      : `No ${specialty ? `${specialty} ` : ''}doctors near you are on Vyasa yet. Try a larger distance, another speciality, or book a doctor from the list.` });
     return;
   }
   const name = maybeDecrypt(profile.name as string) ?? '';
   const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
   const [row] = await sql`
     INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
-                               lat, lng, city, pincode, radius_km, max_fee, expires_at)
+                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode)
     VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty}, ${complaint}, ${date}, ${window},
-            ${lat}, ${lng}, ${city || null}, ${pincode || null}, ${radiusKm}, ${maxFee}, ${expires.toISOString()})
+            ${lat}, ${lng}, ${city || state || null}, ${pincode || null}, ${remote ? null : radiusKm}, ${maxFee}, ${expires.toISOString()}, ${mode})
     RETURNING *`;
   await sendToDoctors(row, doctors);
   res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
@@ -632,7 +649,8 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
 async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) {
   const date = row.pref_date as string, window = row.time_window as string, specialty = (row.specialty as string) ?? '';
   const complaint = row.complaint as string, city = (row.city as string) ?? '', pincode = (row.pincode as string) ?? '';
-  const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window] ?? 'Any time'}`;
+  const how = MODES[row.mode as string] ?? 'At the clinic';
+  const when = `${how} · ${window === 'now' ? 'Now' : `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window] ?? 'Any time'}`}`;
   const who = `${row.patient_age ?? '—'} yrs, ${row.patient_sex === 'F' ? 'female' : row.patient_sex === 'M' ? 'male' : 'other'}`;
   // One insert for all of them (it used to be one database trip per doctor).
   if (doctors.length) {
@@ -661,17 +679,21 @@ router.post('/care-requests/:id/widen', requireAuth, handle(async (req, res) => 
     SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}
       AND status = 'open' AND expires_at > NOW()`;
   if (!row) { res.status(404).json({ error: 'This request is no longer open' }); return; }
+  const remote = row.mode === 'phone' || row.mode === 'video';
   const current = Number(row.radius_km) || 10;
   const radiusKm = Math.min(50, Math.max(current * 2, current + 5));
-  const found = await findNearbyDoctors({
-    specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
-    city: row.city ?? '', pincode: row.pincode ?? '', maxFee: row.max_fee ?? null,
-  });
+  // Phone / video: widen from the state to all of India (and pick up newly available doctors).
+  const found = remote
+    ? await findRemoteDoctors({ specialty: row.specialty ?? '', mode: row.mode, state: '', lat: row.lat ?? null, lng: row.lng ?? null })
+    : await findNearbyDoctors({
+      specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
+      city: row.city ?? '', pincode: row.pincode ?? '', maxFee: row.max_fee ?? null,
+    });
   const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${row.id}`).map(t => Number(t.doctor_id)));
   const fresh = found.filter(d => !asked.has(d.doctor_id));
   if (fresh.length) await sendToDoctors(row, fresh);
-  await sql`UPDATE care_requests SET radius_km = ${radiusKm} WHERE id = ${row.id}`;
-  res.json({ added: fresh.length, radiusKm, maxed: radiusKm >= 50 || row.lat == null });
+  if (!remote) await sql`UPDATE care_requests SET radius_km = ${radiusKm} WHERE id = ${row.id}`;
+  res.json({ added: fresh.length, radiusKm: remote ? null : radiusKm, maxed: remote || radiusKm >= 50 || row.lat == null, wide: remote });
 }));
 
 router.get('/care-requests', requireAuth, handle(async (req, res) => {

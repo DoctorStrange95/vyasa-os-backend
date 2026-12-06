@@ -312,7 +312,7 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
     gbp_url, years_experience, consultation_fee, profile_photo_url,
     education, services, awards, state, city,
     advance_payment, advance_amount, payment_qr_url, show_reg_number,
-    video_meet_link,
+    video_meet_link, remote_phone, remote_video,
   } = req.body as Record<string, unknown>;
   try {
     const ap  = accepting_patients   != null ? Boolean(accepting_patients)   : null;
@@ -341,13 +341,15 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
         advance_amount         = COALESCE(${adva}::integer, advance_amount),
         payment_qr_url         = COALESCE(${(payment_qr_url ?? null) as string | null}::text,    payment_qr_url),
         show_reg_number        = COALESCE(${srn}::boolean,  show_reg_number),
-        video_meet_link        = COALESCE(${(video_meet_link ?? null) as string | null}::text,   video_meet_link)
+        video_meet_link        = COALESCE(${(video_meet_link ?? null) as string | null}::text,   video_meet_link),
+        remote_phone           = COALESCE(${remote_phone != null ? Boolean(remote_phone) : null}::boolean, remote_phone),
+        remote_video           = COALESCE(${remote_video != null ? Boolean(remote_video) : null}::boolean, remote_video)
       WHERE id = ${userId}
       RETURNING profile_slug, accepting_patients, public_profile_enabled, bio,
                 gbp_url, languages, years_experience, consultation_fee, profile_photo_url,
                 education, services, awards, state, city,
                 advance_payment, advance_amount, payment_qr_url, show_reg_number,
-                video_meet_link
+                video_meet_link, remote_phone, remote_video
     `;
     res.json(rows[0] ?? {});
   } catch (e: any) {
@@ -364,7 +366,7 @@ app.get('/auth/me/public-profile', requireAuth, async (req, res) => {
              gbp_url, languages, years_experience, consultation_fee, profile_photo_url,
              education, services, awards, state, city,
              advance_payment, advance_amount, payment_qr_url, show_reg_number,
-             video_meet_link
+             video_meet_link, remote_phone, remote_video
       FROM users WHERE id = ${userId}
     `;
     res.json(rows[0] ?? null);
