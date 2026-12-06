@@ -990,6 +990,8 @@ export async function runMigrations() {
       PRIMARY KEY (request_id, doctor_id)
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_care_targets_doctor ON care_request_targets(doctor_id)`;
+  // When the doctor's app first showed it — the patient sees "seen by N doctors".
+  await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_mrn ON patients(mrn)`;
 
   // Per-doctor consultation layout: 'quick' (essentials only) or 'full'.

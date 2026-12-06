@@ -34,6 +34,9 @@ router.get('/', async (req: Request, res: Response) => {
       WHERE t.doctor_id = ${me} AND NOT t.declined AND cr.status = 'open' AND cr.expires_at > NOW()
       ORDER BY cr.created_at DESC LIMIT 50`;
     const clinics = await sql`SELECT id, name FROM clinics WHERE id IN (SELECT doctor_clinics(${me}::int)) ORDER BY name`;
+    // Shown on the doctor's screen now — the patient sees "seen by N doctors".
+    const ids = rows.map(r => Number(r.id));
+    if (ids.length) await sql`UPDATE care_request_targets SET seen_at = NOW() WHERE doctor_id = ${me} AND request_id = ANY(${ids}::bigint[]) AND seen_at IS NULL`;
     res.json({
       requests: rows.map(r => ({
         id: Number(r.id), age: r.patient_age ?? null, sex: r.patient_sex ?? '', specialty: r.specialty ?? '', complaint: r.complaint ?? '',

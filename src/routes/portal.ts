@@ -7,7 +7,7 @@ import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
-import { findNearbyDoctors, requestExpiry } from '../lib/careMatch';
+import { findNearbyDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
 import { newCareRequestDoctorEmail } from '../lib/mailer';
 
@@ -576,7 +576,8 @@ function careToApi(r: Record<string, any>) {
   return {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
-    sentTo: Number(r.sent_to ?? 0), area: r.city || r.pincode || '',
+    sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
+    radiusKm: r.radius_km == null ? null : Number(r.radius_km), byDistance: r.lat != null, area: r.city || r.pincode || '',
     accepted: r.status === 'accepted' ? {
       doctorName: r.doctor_name ?? '', specialty: r.doctor_specialty ?? '', degrees: r.doctor_degrees ?? '', photoUrl: r.doctor_photo ?? '', clinicName: r.clinic_name ?? '', clinicAddress: r.clinic_address ?? '',
       clinicPhone: r.clinic_phone ?? '', time: r.accepted_time ?? '', lat: r.clinic_lat ?? null, lng: r.clinic_lng ?? null,
@@ -623,21 +624,47 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
     VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty}, ${complaint}, ${date}, ${window},
             ${lat}, ${lng}, ${city || null}, ${pincode || null}, ${radiusKm}, ${maxFee}, ${expires.toISOString()})
     RETURNING *`;
+  await sendToDoctors(row, doctors);
+  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+}));
+
+/** Add these doctors to a request: they see it pop up at once and get an email. */
+async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) {
+  const date = row.pref_date as string, window = row.time_window as string, specialty = (row.specialty as string) ?? '';
+  const complaint = row.complaint as string, city = (row.city as string) ?? '', pincode = (row.pincode as string) ?? '';
+  const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window] ?? 'Any time'}`;
+  const who = `${row.patient_age ?? '—'} yrs, ${row.patient_sex === 'F' ? 'female' : row.patient_sex === 'M' ? 'male' : 'other'}`;
   for (const d of doctors) {
     await sql`INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
               VALUES (${row.id}, ${d.doctor_id}, ${d.clinic_id}, ${d.km}) ON CONFLICT DO NOTHING`;
     // Pops up on the doctor's screen at once, wherever they are in the app.
     notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
-  }
-  const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window]}`;
-  const who = `${age ?? '—'} yrs, ${profile.sex === 'F' ? 'female' : profile.sex === 'M' ? 'male' : 'other'}`;
-  for (const d of doctors) {
     if (!d.email) continue;
     const area = d.km != null ? `about ${d.km < 1 ? '<1' : Math.round(d.km)} km from ${d.clinic_name}` : (city || pincode);
     const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who });
     sendMail(d.email, m.subject, m.html);
   }
-  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+}
+
+// Search wider: a larger distance (up to 50 km), plus doctors who became
+// available since. Doctors already asked are not asked again.
+router.post('/care-requests/:id/widen', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [row] = await sql`
+    SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}
+      AND status = 'open' AND expires_at > NOW()`;
+  if (!row) { res.status(404).json({ error: 'This request is no longer open' }); return; }
+  const current = Number(row.radius_km) || 10;
+  const radiusKm = Math.min(50, Math.max(current * 2, current + 5));
+  const found = await findNearbyDoctors({
+    specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
+    city: row.city ?? '', pincode: row.pincode ?? '', maxFee: row.max_fee ?? null,
+  });
+  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${row.id}`).map(t => Number(t.doctor_id)));
+  const fresh = found.filter(d => !asked.has(d.doctor_id));
+  if (fresh.length) await sendToDoctors(row, fresh);
+  await sql`UPDATE care_requests SET radius_km = ${radiusKm} WHERE id = ${row.id}`;
+  res.json({ added: fresh.length, radiusKm, maxed: radiusKm >= 50 || row.lat == null });
 }));
 
 router.get('/care-requests', requireAuth, handle(async (req, res) => {
@@ -646,6 +673,8 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
   await sql`UPDATE care_requests SET status = 'expired' WHERE account_id = ${me} AND status = 'open' AND expires_at <= NOW()`;
   const rows = await sql`
     SELECT cr.*, (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id)::int AS sent_to,
+           (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id AND t.seen_at IS NOT NULL)::int AS seen_by,
+           (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id AND t.declined)::int AS declined_by,
            u.name AS doctor_name, u.specialty AS doctor_specialty, u.degrees AS doctor_degrees, u.profile_photo_url AS doctor_photo, c.name AS clinic_name, c.address AS clinic_address,
            c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng
     FROM care_requests cr
