@@ -21,7 +21,10 @@ export async function findNearbyDoctors(q: {
     SELECT * FROM (
       SELECT DISTINCT ON (u.id) u.id AS doctor_id, u.name, u.email, c.id AS clinic_id, c.name AS clinic_name, m.km
       FROM users u
-      JOIN clinics c ON c.id IN (SELECT doctor_clinics(u.id))
+      -- The doctor's clinics, looked up once per (already filtered) doctor —
+      -- not once per doctor × clinic, which made a request take many seconds.
+      CROSS JOIN LATERAL doctor_clinics(u.id) AS dc(clinic_id)
+      JOIN clinics c ON c.id = dc.clinic_id
       LEFT JOIN organizations o ON o.owner_id = c.owner_id
       CROSS JOIN LATERAL (
         SELECT CASE WHEN ${q.lat}::float8 IS NOT NULL AND ${q.lng}::float8 IS NOT NULL AND c.lat IS NOT NULL AND c.lng IS NOT NULL

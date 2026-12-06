@@ -634,9 +634,16 @@ async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) 
   const complaint = row.complaint as string, city = (row.city as string) ?? '', pincode = (row.pincode as string) ?? '';
   const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window] ?? 'Any time'}`;
   const who = `${row.patient_age ?? '—'} yrs, ${row.patient_sex === 'F' ? 'female' : row.patient_sex === 'M' ? 'male' : 'other'}`;
+  // One insert for all of them (it used to be one database trip per doctor).
+  if (doctors.length) {
+    await sql`
+      INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
+      SELECT ${row.id}, t.doctor_id, t.clinic_id, t.km
+      FROM unnest(${doctors.map(d => d.doctor_id)}::int[], ${doctors.map(d => d.clinic_id)}::text[], ${doctors.map(d => d.km)}::float8[])
+           AS t(doctor_id, clinic_id, km)
+      ON CONFLICT DO NOTHING`;
+  }
   for (const d of doctors) {
-    await sql`INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
-              VALUES (${row.id}, ${d.doctor_id}, ${d.clinic_id}, ${d.km}) ON CONFLICT DO NOTHING`;
     // Pops up on the doctor's screen at once, wherever they are in the app.
     notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
     if (!d.email) continue;
