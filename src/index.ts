@@ -15,6 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import sql, { runMigrations } from './db';
 import { backfillMissingMrns } from './lib/mrn';
 import { onBookingConfirmed } from './lib/bookingConfirm';
+import { setRealtime } from './lib/realtime';
 import authRouter from './routes/auth';
 import patientsRouter from './routes/patients';
 import visitsRouter from './routes/visits';
@@ -100,6 +101,7 @@ app.use('/portal/reset-password', authLimiter);
 const io = new SocketIO(server, {
   cors: { origin: ALLOWED_ORIGINS, methods: ['GET', 'POST'], credentials: true },
 });
+setRealtime(io);
 
 io.use((socket, next) => {
   const token = socket.handshake.auth.token as string;
@@ -117,6 +119,9 @@ io.use((socket, next) => {
 io.on('connection', socket => {
   const user = (socket as unknown as { user: AuthPayload }).user;
   const clinicId = user.clinicId;
+
+  // Personal channel: live alerts meant for this user only (e.g. a nearby patient's request)
+  socket.join(`user:${user.userId}`);
 
   // Join clinic room
   socket.join(`clinic:${clinicId}`);

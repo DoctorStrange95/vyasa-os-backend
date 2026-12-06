@@ -3,6 +3,7 @@ import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { maybeDecrypt } from '../lib/crypto';
 import { onBookingConfirmed } from '../lib/bookingConfirm';
+import { notifyUser } from '../lib/realtime';
 
 // Doctors' side of "ask nearby doctors": the open requests sent to me, and
 // accepting one (the first doctor to accept gets the visit) or declining it.
@@ -76,6 +77,8 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
               NOW(), ${me}, ${cr.account_id}, ${cr.profile_id})
       RETURNING *`;
     await sql`UPDATE care_requests SET booking_id = ${booking.id} WHERE id = ${id}`;
+    const others = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${id} AND doctor_id <> ${me}`;
+    for (const t of others) notifyUser(Number(t.doctor_id), 'care_request_closed', { id });
     // Same as confirming any booking: OPD appointment, patient record with MRN, email to the patient.
     await onBookingConfirmed(booking, me);
     res.json({ ok: true, bookingId: Number(booking.id), patientName: cr.patient_name, patientPhone: phone, date: cr.pref_date, time });

@@ -8,6 +8,7 @@ import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, requestExpiry } from '../lib/careMatch';
+import { notifyUser } from '../lib/realtime';
 import { newCareRequestDoctorEmail } from '../lib/mailer';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
@@ -577,7 +578,7 @@ function careToApi(r: Record<string, any>) {
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
     sentTo: Number(r.sent_to ?? 0), area: r.city || r.pincode || '',
     accepted: r.status === 'accepted' ? {
-      doctorName: r.doctor_name ?? '', specialty: r.doctor_specialty ?? '', clinicName: r.clinic_name ?? '', clinicAddress: r.clinic_address ?? '',
+      doctorName: r.doctor_name ?? '', specialty: r.doctor_specialty ?? '', degrees: r.doctor_degrees ?? '', photoUrl: r.doctor_photo ?? '', clinicName: r.clinic_name ?? '', clinicAddress: r.clinic_address ?? '',
       clinicPhone: r.clinic_phone ?? '', time: r.accepted_time ?? '', lat: r.clinic_lat ?? null, lng: r.clinic_lng ?? null,
     } : null,
   };
@@ -625,6 +626,8 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   for (const d of doctors) {
     await sql`INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
               VALUES (${row.id}, ${d.doctor_id}, ${d.clinic_id}, ${d.km}) ON CONFLICT DO NOTHING`;
+    // Pops up on the doctor's screen at once, wherever they are in the app.
+    notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
   }
   const when = `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window]}`;
   const who = `${age ?? '—'} yrs, ${profile.sex === 'F' ? 'female' : profile.sex === 'M' ? 'male' : 'other'}`;
@@ -643,7 +646,7 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
   await sql`UPDATE care_requests SET status = 'expired' WHERE account_id = ${me} AND status = 'open' AND expires_at <= NOW()`;
   const rows = await sql`
     SELECT cr.*, (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id)::int AS sent_to,
-           u.name AS doctor_name, u.specialty AS doctor_specialty, c.name AS clinic_name, c.address AS clinic_address,
+           u.name AS doctor_name, u.specialty AS doctor_specialty, u.degrees AS doctor_degrees, u.profile_photo_url AS doctor_photo, c.name AS clinic_name, c.address AS clinic_address,
            c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng
     FROM care_requests cr
     LEFT JOIN users u ON u.id = cr.accepted_by
@@ -659,6 +662,8 @@ router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) =>
     UPDATE care_requests SET status = 'cancelled'
     WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId} AND status = 'open' RETURNING id`;
   if (!rows.length) { res.status(404).json({ error: 'This request is no longer open — a doctor may have accepted it. Check My appointments.' }); return; }
+  const targets = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${rows[0].id}`;
+  for (const t of targets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(rows[0].id) });
   res.json({ ok: true });
 }));
 
