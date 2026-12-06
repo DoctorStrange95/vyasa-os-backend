@@ -401,9 +401,18 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
     // Still isolated per clinic: a doctor never sees another clinic's bookings.
     const rows = status
       ? await sql`
-          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group FROM booking_requests br
+          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group,
+                 ap.status AS visit_status, ap.patient_id AS visit_patient_id
+          FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
           LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
+          -- What happened to the visit itself (in the OPD), so a booking that was
+          -- consulted isn't shown as merely 'confirmed' with a Cancel button.
+          LEFT JOIN LATERAL (
+            SELECT a.status, a.patient_id FROM appointments a
+            WHERE a.id = br.appointment_id OR a.id LIKE ('BOOK-' || br.id || '-%') OR a.id = ('BOOK-' || br.id)
+            ORDER BY a.created_at DESC LIMIT 1
+          ) ap ON TRUE
           WHERE br.status = ${status as string}
             AND (
               br.doctor_id = ${userId}
@@ -413,9 +422,18 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
             )
           ORDER BY br.created_at DESC`
       : await sql`
-          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group FROM booking_requests br
+          SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group,
+                 ap.status AS visit_status, ap.patient_id AS visit_patient_id
+          FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
           LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
+          -- What happened to the visit itself (in the OPD), so a booking that was
+          -- consulted isn't shown as merely 'confirmed' with a Cancel button.
+          LEFT JOIN LATERAL (
+            SELECT a.status, a.patient_id FROM appointments a
+            WHERE a.id = br.appointment_id OR a.id LIKE ('BOOK-' || br.id || '-%') OR a.id = ('BOOK-' || br.id)
+            ORDER BY a.created_at DESC LIMIT 1
+          ) ap ON TRUE
           WHERE (
               br.doctor_id = ${userId}
               OR (${clinicId} <> '' AND br.clinic_id = ${clinicId})
@@ -435,6 +453,14 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
     res.status(400).json({ error: 'Invalid status' }); return;
   }
   try {
+    if (status === 'cancelled') {
+      const [done] = await sql`
+        SELECT a.status FROM booking_requests br
+        JOIN appointments a ON a.id = br.appointment_id OR a.id LIKE ('BOOK-' || br.id || '-%')
+        WHERE br.id = ${Number(req.params.id)} AND a.status IN ('in-consult', 'completed')
+        LIMIT 1`;
+      if (done) { res.status(409).json({ error: 'This patient has already been seen — the visit cannot be cancelled.' }); return; }
+    }
     // Same tenant scope as GET: the doctor OR their same-clinic staff can action a booking.
     const rows = await sql`
       UPDATE booking_requests

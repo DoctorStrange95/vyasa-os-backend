@@ -187,6 +187,12 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_vitals_patient ON vitals(patient_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_appointments_clinic_date ON appointments(clinic_id, date)`;
+  // Visits seen before the queue was kept on the server: a consultation saved
+  // for that patient on that day means the appointment was done.
+  await sql`
+    UPDATE appointments a SET status = 'completed', completed_at = COALESCE(a.completed_at, NOW())
+    WHERE a.status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult') AND a.patient_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = a.patient_id AND LEFT(v.date, 10) = a.date)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_chat_clinic ON chat_messages(clinic_id)`;
 
   // Column additions for existing tables
