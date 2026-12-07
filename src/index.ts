@@ -35,6 +35,7 @@ import notificationsRouter from './routes/notifications';
 import nursingRouter from './routes/nursing';
 import billingRouter from './routes/billing';
 import portalRouter from './routes/portal';
+import partnerStockRouter from './routes/partnerStock';
 import careRequestsRouter from './routes/careRequests';
 import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES } from './middleware/auth';
 
@@ -298,6 +299,8 @@ app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
 app.use('/portal', portalRouter);
+// A pharmacy's stock and picking an order from it (after the portal routes).
+app.use('/portal', partnerStockRouter);
 
 // Pharmacy and lab orders a patient placed from a prescription, for the clinic
 // treating that patient (shown on the patient's record).

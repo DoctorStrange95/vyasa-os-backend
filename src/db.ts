@@ -980,6 +980,46 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_account ON partner_orders(account_id, created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_partner ON partner_orders(partner_id, created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_patient ON partner_orders(patient_record_id)`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS picked JSONB`;
+  // A pharmacy's stock: medicines, their batches (expiry, quantity, prices)
+  // and a log of every change, so the count on the shelf can be explained.
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_items (
+      id TEXT PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      brand TEXT, salt TEXT, form TEXT, strength TEXT, unit TEXT,
+      barcode TEXT, hsn TEXT, gst_pct NUMERIC, mrp NUMERIC,
+      rack TEXT, reorder_level INTEGER NOT NULL DEFAULT 0,
+      archived BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_items_partner ON partner_items(partner_id)`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_partner_items_barcode ON partner_items(partner_id, barcode) WHERE barcode IS NOT NULL AND barcode <> '' AND NOT archived`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_batches (
+      id TEXT PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id TEXT NOT NULL REFERENCES partner_items(id) ON DELETE CASCADE,
+      batch_no TEXT NOT NULL,
+      expiry DATE,
+      qty INTEGER NOT NULL DEFAULT 0 CHECK (qty >= 0),
+      purchase_price NUMERIC, mrp NUMERIC, supplier TEXT,
+      received_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_batches_item ON partner_batches(item_id)`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_partner_batches_no ON partner_batches(item_id, batch_no)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_stock_moves (
+      id BIGSERIAL PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id TEXT NOT NULL, batch_id TEXT,
+      change INTEGER NOT NULL,
+      reason TEXT NOT NULL,          -- receive | adjust | order | expired | damaged | return
+      ref TEXT, note TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_moves_item ON partner_stock_moves(item_id, created_at DESC)`;
   // Bookings made from a patient account, and the clinic record they were tied to.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS account_id INTEGER`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS profile_id TEXT`;

@@ -797,7 +797,7 @@ async function orderById(id: string) {
   const [o] = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
-           o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report,
+           o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
            o.created_at, o.updated_at, o.completed_at,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
@@ -816,7 +816,7 @@ function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') {
     patient: { name: maybeDecrypt(o.patient_name as string | null) ?? '', age: o.patient_age ?? null, sex: o.patient_sex ?? '' },
     partner: { id: Number(o.partner_id), name: o.partner_name ?? '', phone: o.partner_phone ?? '', address: o.partner_address ?? '', city: o.partner_city ?? '', hours: o.partner_hours ?? '' },
     // The pharmacy works from the prescription itself, exactly as the doctor printed it.
-    ...(view === 'partner' ? { rx: o.rx ?? null } : {}),
+    ...(view === 'partner' ? { rx: o.rx ?? null, picked: o.picked ?? null } : {}),
   };
 }
 
@@ -974,7 +974,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   if (!partnerOnly(req, res)) return;
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
-           o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
+           o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
            (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
