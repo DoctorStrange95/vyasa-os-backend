@@ -9,6 +9,7 @@ import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail 
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
+import { photoUrl } from '../lib/doctorPhoto';
 import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 
@@ -478,7 +479,7 @@ async function accountVisits(accountId: number, visitId: string | null = null) {
     LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     LEFT JOIN users u ON u.id = v.doctor_id
-    WHERE NOT v.held_for_payment AND (${visitId}::text IS NULL OR v.id = ${visitId}::text)
+    WHERE NOT v.held_for_payment AND v.voided_at IS NULL AND (${visitId}::text IS NULL OR v.id = ${visitId}::text)
     ORDER BY v.date DESC, v.created_at DESC LIMIT 300`;
 }
 
@@ -595,6 +596,8 @@ function careToApi(r: Record<string, any>) {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
     mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' ? (r.meeting_link ?? '') : '',
+    // The doctor has finished this consultation (the visit was saved).
+    done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), byDistance: r.lat != null, area: r.city || r.pincode || '',
     accepted: r.status === 'accepted' ? {
@@ -720,14 +723,18 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
     SELECT cr.*, (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id)::int AS sent_to,
            (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id AND t.seen_at IS NOT NULL)::int AS seen_by,
            (SELECT COUNT(*) FROM care_request_targets t WHERE t.request_id = cr.id AND t.declined)::int AS declined_by,
-           u.name AS doctor_name, u.specialty AS doctor_specialty, u.degrees AS doctor_degrees, u.profile_photo_url AS doctor_photo, c.name AS clinic_name, c.address AS clinic_address,
-           c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng
+           u.name AS doctor_name, u.specialty AS doctor_specialty, u.degrees AS doctor_degrees,
+           CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS doctor_photo,
+           CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS doctor_photo_v,
+           c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng,
+           -- The consultation it led to: once the visit is done, the request is history.
+           (SELECT a.status FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS appt_status
     FROM care_requests cr
     LEFT JOIN users u ON u.id = cr.accepted_by
     LEFT JOIN clinics c ON c.id = cr.accepted_clinic_id
     WHERE cr.account_id = ${me}
     ORDER BY cr.created_at DESC LIMIT 50`;
-  res.json(rows.map(careToApi));
+  res.json(rows.map(r => careToApi({ ...r, doctor_photo: photoUrl(req, r, 'accepted_by', 'doctor_photo_v', 'doctor_photo') })));
 }));
 
 router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) => {

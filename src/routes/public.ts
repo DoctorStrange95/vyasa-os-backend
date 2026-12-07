@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
+import { photoUrl } from '../lib/doctorPhoto';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 
@@ -48,11 +49,6 @@ function istTimeStr(): string {
 // Sending them inside every directory response made the list several MB and
 // slow. Lists now carry a short, versioned link; the image comes from
 // /public/doctor-photo/:id and can be cached by the browser for good.
-function photoUrl(req: Request, r: Record<string, unknown>): string {
-  const raw = (r.profile_photo_url as string | null) || '';
-  if (raw !== 'data:') return raw;
-  return `${req.protocol}://${req.get('host')}/public/doctor-photo/${r.id}?v=${r.photo_v ?? ''}`;
-}
 
 const photoCache = new Map<string, { type: string; body: Buffer }>();
 

@@ -1160,6 +1160,12 @@ export async function runMigrations() {
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ`;
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS history JSONB NOT NULL DEFAULT '[]'`;
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS addenda JSONB NOT NULL DEFAULT '[]'`;
+  // A visit saved twice by mistake is marked as a duplicate, never deleted:
+  // it leaves the timeline and the patient's app but stays on record.
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS voided_by INTEGER`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS voided_by_name TEXT`;
+  await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS voided_reason TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS params JSONB`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS notes TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_name TEXT`;

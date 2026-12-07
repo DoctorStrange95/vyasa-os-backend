@@ -23,6 +23,9 @@ function editMeta(v: VisitRow) {
     updatedAt: v.updated_at ?? undefined,
     editCount: Array.isArray(v.history) ? v.history.length : 0,
     addenda: Array.isArray(v.addenda) ? v.addenda : [],
+    voidedAt: v.voided_at ?? null,
+    voidedReason: v.voided_reason ?? undefined,
+    voidedByName: v.voided_by_name ?? undefined,
   };
 }
 
@@ -253,6 +256,34 @@ router.post('/:id/addenda', async (req: Request, res: Response) => {
     UPDATE visits SET addenda = ${JSON.stringify([...list, entry])}::jsonb WHERE id = ${v.id} RETURNING addenda
   `;
   res.status(201).json(row.addenda);
+});
+
+// ─── Duplicates: marked, never deleted ───────────────────────────────────────
+// Only the doctor who wrote the visit; no 24-hour limit — it doesn't change
+// what was written, it says the record was entered twice.
+
+const isAuthor = (v: VisitRow, userId: number, name: string) => (v.doctor_id != null ? v.doctor_id === userId : v.doctor_name === name);
+
+router.post('/:id/void', async (req: Request, res: Response) => {
+  const { userId, clinicId, name } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  if (!isAuthor(v, userId, name)) return res.status(403).json({ error: 'Only the doctor who wrote this consultation can mark it as a duplicate.' });
+  const reason = String(req.body?.reason ?? 'duplicate').trim().slice(0, 200) || 'duplicate';
+  const [row] = await sql`
+    UPDATE visits SET voided_at = COALESCE(voided_at, NOW()), voided_by = ${userId}, voided_by_name = ${name}, voided_reason = ${reason}
+    WHERE id = ${v.id} RETURNING *`;
+  res.json(toApi(row));
+});
+
+router.post('/:id/unvoid', async (req: Request, res: Response) => {
+  const { userId, clinicId, name } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  if (!isAuthor(v, userId, name) && v.voided_by !== userId) return res.status(403).json({ error: 'Only the doctor who wrote this consultation can restore it.' });
+  const [row] = await sql`
+    UPDATE visits SET voided_at = NULL, voided_by = NULL, voided_by_name = NULL, voided_reason = NULL WHERE id = ${v.id} RETURNING *`;
+  res.json(toApi(row));
 });
 
 // ─── Delete visit ─────────────────────────────────────────────────────────────
