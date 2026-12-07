@@ -16,7 +16,10 @@ async function notify(userId: number, type: string, title: string, message: stri
 // ─── GET /referrals — list referrals (sent + received) ───────────────────────
 router.get('/', async (req: Request, res: Response) => {
   const userId = req.user!.userId;
-  const { direction, status } = req.query;
+  // The Neon driver can't nest sql`` fragments (they arrive as "$2" and break
+  // the query), so the filters are fixed conditions with plain values.
+  const dir = typeof req.query.direction === 'string' ? req.query.direction : '';
+  const st = typeof req.query.status === 'string' && req.query.status ? req.query.status : null;
 
   try {
     const rows = await sql`
@@ -31,11 +34,11 @@ router.get('/', async (req: Request, res: Response) => {
       JOIN users u_ref ON u_ref.id = r.referring_doctor_id
       JOIN users u_rec ON u_rec.id = r.receiving_doctor_id
       WHERE (
-        ${direction === 'sent' ? sql`r.referring_doctor_id = ${userId}` :
-          direction === 'received' ? sql`r.receiving_doctor_id = ${userId}` :
-          sql`(r.referring_doctor_id = ${userId} OR r.receiving_doctor_id = ${userId})`}
+        (${dir} = 'sent' AND r.referring_doctor_id = ${userId})
+        OR (${dir} = 'received' AND r.receiving_doctor_id = ${userId})
+        OR (${dir} NOT IN ('sent', 'received') AND (r.referring_doctor_id = ${userId} OR r.receiving_doctor_id = ${userId}))
       )
-      ${status ? sql`AND r.status = ${status as string}` : sql``}
+      AND (${st}::text IS NULL OR r.status = ${st}::text)
       ORDER BY r.created_at DESC
       LIMIT 100
     `;
