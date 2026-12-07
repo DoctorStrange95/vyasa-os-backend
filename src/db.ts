@@ -1020,6 +1020,39 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_moves_item ON partner_stock_moves(item_id, created_at DESC)`;
+  // Purchasing: suppliers, and indents (purchase orders) sent to them and
+  // received against — each received line becomes a stock batch.
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_suppliers (
+      id TEXT PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, phone TEXT, email TEXT, gstin TEXT, address TEXT, note TEXT,
+      archived BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_suppliers_partner ON partner_suppliers(partner_id)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_indents (
+      id TEXT PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      number TEXT NOT NULL,
+      supplier_id TEXT REFERENCES partner_suppliers(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'partial', 'received', 'cancelled')),
+      note TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(), sent_at TIMESTAMPTZ, received_at TIMESTAMPTZ, updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_indents_partner ON partner_indents(partner_id, created_at DESC)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_indent_lines (
+      id TEXT PRIMARY KEY,
+      indent_id TEXT NOT NULL REFERENCES partner_indents(id) ON DELETE CASCADE,
+      item_id TEXT NOT NULL REFERENCES partner_items(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, unit TEXT,
+      qty_ordered INTEGER NOT NULL CHECK (qty_ordered > 0),
+      qty_received INTEGER NOT NULL DEFAULT 0 CHECK (qty_received >= 0),
+      position INTEGER NOT NULL DEFAULT 0
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_indent_lines_indent ON partner_indent_lines(indent_id)`;
   // Bookings made from a patient account, and the clinic record they were tied to.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS account_id INTEGER`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS profile_id TEXT`;
