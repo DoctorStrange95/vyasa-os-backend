@@ -9,7 +9,8 @@ import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail 
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
-import { newCareRequestDoctorEmail } from '../lib/mailer';
+import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
+import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -454,23 +455,100 @@ router.post('/bookings/:id/cancel', requireAuth, handle(async (req, res) => {
 }));
 
 // ─── The patient's records: only clinic records tied to this account ─────────
-router.get('/records', requireAuth, handle(async (req, res) => {
-  if (!patientOnly(req, res)) return;
-  const me = req.user!.userId;
-  const visits = await sql`
-    SELECT v.id, v.patient_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at,
+// ─── Prescriptions as the patient (and their pharmacy) receive them ─────────
+// What the prescription pad prints. Private notes, attachments and the edit
+// trail stay with the clinic.
+const PRINTED = ['chiefComplaint', 'hopi', 'diagnosis', 'icdCode', 'secondaryDx', 'drugs', 'vitalsSnapshot', 'investigation', 'advice',
+  'followUp', 'referral', 'generalExam', 'systemicExam', 'specialtyExam', 'bodyNotes', 'bodySigns', 'bodyFindings', 'spineTests',
+  'comorbidities', 'pastMedical', 'pastSurgical', 'familyHistory', 'socialHistory', 'allergiesNote', 'currentMeds', 'consultationType',
+  'vaccines', 'procedures'];
+const placeName = (r: Record<string, any>) => (r.org_name && r.org_name !== r.clinic_name ? `${r.org_name} — ${r.clinic_name}` : (r.clinic_name ?? ''));
+
+/** The patient's own released visits (all, or one), with what's needed to print them. */
+async function accountVisits(accountId: number, visitId: string | null = null) {
+  return sql`
+    SELECT v.id, v.patient_id, v.clinic_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at,
            jsonb_array_length(COALESCE(v.history, '[]'::jsonb)) AS edits, pl.profile_id,
            c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, o.name AS org_name,
            u.degrees, u.reg_number, u.specialty,
            p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.allergies AS p_allergies
     FROM visits v
-    JOIN patient_links pl ON pl.patient_id = v.patient_id AND pl.account_id = ${me}
+    JOIN patient_links pl ON pl.patient_id = v.patient_id AND pl.account_id = ${accountId}
     LEFT JOIN patients p ON p.id = v.patient_id
     LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     LEFT JOIN users u ON u.id = v.doctor_id
-    WHERE NOT v.held_for_payment
+    WHERE NOT v.held_for_payment AND (${visitId}::text IS NULL OR v.id = ${visitId}::text)
     ORDER BY v.date DESC, v.created_at DESC LIMIT 300`;
+}
+
+/**
+ * The doctors who wrote these prescriptions: their prescription pad, clinic
+ * letterhead, signature and booking link — so the copy is the same paper the
+ * doctor printed.
+ */
+async function issuersFor(doctorIds: number[]): Promise<Record<string, unknown>> {
+  const ids = [...new Set(doctorIds.filter(n => Number.isInteger(n) && n > 0))];
+  const issuers: Record<string, unknown> = {};
+  if (!ids.length) return issuers;
+  const docs = await sql`
+    SELECT u.id AS uid, u.profile_slug, u.org_id AS user_org, ps.*
+    FROM users u LEFT JOIN pad_settings ps ON ps.user_id = u.id
+    WHERE u.id = ANY(${ids}::int[])`;
+  const orgs = await sql`
+    SELECT o.* FROM organizations o
+    WHERE o.id IN (SELECT org_id FROM users WHERE id = ANY(${ids}::int[]) AND org_id IS NOT NULL)
+       OR o.owner_id = ANY(${ids}::int[])`;
+  for (const d of docs) {
+    const org = orgs.find(o => o.id === d.user_org) ?? orgs.find(o => Number(o.owner_id) === Number(d.uid)) ?? null;
+    let customFields: unknown = d.custom_fields ?? [];
+    if (typeof customFields === 'string') { try { customFields = JSON.parse(customFields); } catch { customFields = []; } }
+    issuers[String(d.uid)] = {
+      pad: {
+        doctorName: d.doctor_name ?? '', degrees: d.degrees ?? '', specialty: d.specialty ?? '', regNumber: d.reg_number ?? '',
+        address: d.address ?? '', phone: d.phone ?? '', email: d.email ?? '', timings: d.timings ?? '', clinicName: d.clinic_name ?? '',
+        footerNote: d.footer_note ?? '', quote: d.quote ?? '', showQuote: d.show_quote ?? undefined, showTimings: d.show_timings ?? undefined,
+        showEmail: d.show_email ?? undefined, theme: d.theme ?? undefined, customFields,
+        noteLines: d.note_lines ?? undefined, headings: d.headings ?? undefined,
+      },
+      eSignUrl: d.e_sign_url ?? '',
+      bookingUrl: d.profile_slug ? `https://vyasaa.com/dr/${d.profile_slug}` : '',
+      org: org ? {
+        id: org.id, name: org.name ?? '', type: org.type ?? 'clinic', address: org.address ?? '', city: org.city ?? '', state: org.state ?? '',
+        phone: org.phone ?? '', email: org.email ?? '', gstin: org.gstin ?? '', reg_number: org.reg_number ?? '', logo_url: org.logo_url ?? '',
+        owner_id: org.owner_id ?? null, membership: null, owner: null, counts: { doctors: 0, members: 0 },
+      } : null,
+    };
+  }
+  return issuers;
+}
+
+/** One visit as the patient sees it: only what is printed — never the doctor's private notes. */
+function recordVisit(v: Record<string, any>) {
+  const d = (v.data ?? {}) as Record<string, any>;
+  return {
+    id: v.id, profileId: v.profile_id, date: v.date, doctorName: v.doctor_name, degrees: v.degrees ?? '', regNumber: v.reg_number ?? '',
+    specialty: v.specialty ?? '', clinicName: d.atClinicName || placeName(v), clinicAddress: v.clinic_address ?? '', clinicPhone: v.clinic_phone ?? '',
+    chiefComplaint: d.chiefComplaint ?? '', diagnosis: d.diagnosis ?? '', secondaryDx: d.secondaryDx ?? '',
+    vitals: d.vitalsSnapshot ?? null, drugs: Array.isArray(d.drugs) ? d.drugs.filter((x: any) => x?.drug) : [],
+    investigation: d.investigation ?? '', advice: d.advice ?? '', followUp: d.followUp ?? '',
+    referral: d.referral ? { specialty: d.referral.specialty ?? '', doctorName: d.referral.doctorName ?? '' } : null,
+    consultationType: d.consultationType ?? 'offline',
+    // The same paper the doctor printed
+    doctorId: v.doctor_id ?? null,
+    printed: Object.fromEntries(PRINTED.filter(k => d[k] !== undefined).map(k => [k, d[k]])),
+    patient: {
+      name: maybeDecrypt(v.p_name as string | null) ?? '', age: v.p_age ?? null, gender: v.p_gender ?? '',
+      mrn: v.p_mrn ?? '', allergies: Array.isArray(v.p_allergies) ? v.p_allergies : [],
+    },
+    printClinicName: v.clinic_name ?? '', revisedAt: Number(v.edits) > 0 ? v.updated_at : null,
+  };
+}
+
+router.get('/records', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const visits = await accountVisits(me);
   const labs = await sql`
     SELECT l.id, l.patient_id, l.test_name, l.ordered_at, l.status, l.result, l.unit, l.ref_range, l.params, l.result_time,
            l.report_date, l.lab_name, (l.report_data_url IS NOT NULL) AS has_report, pl.profile_id
@@ -484,80 +562,17 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     LEFT JOIN clinics c ON c.id = p.clinic_id
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     WHERE pl.account_id = ${me}`;
-  const place = (r: Record<string, any>) => (r.org_name && r.org_name !== r.clinic_name ? `${r.org_name} — ${r.clinic_name}` : (r.clinic_name ?? ''));
-
-  // The doctors who wrote these prescriptions: their prescription pad, clinic
-  // letterhead, signature and booking link — so the patient's copy is the
-  // same paper the doctor printed.
-  const doctorIds = [...new Set(visits.map(v => Number(v.doctor_id)).filter(n => Number.isInteger(n) && n > 0))];
-  const issuers: Record<string, unknown> = {};
-  if (doctorIds.length) {
-    const docs = await sql`
-      SELECT u.id AS uid, u.profile_slug, u.org_id AS user_org, ps.*
-      FROM users u LEFT JOIN pad_settings ps ON ps.user_id = u.id
-      WHERE u.id = ANY(${doctorIds}::int[])`;
-    const orgs = await sql`
-      SELECT o.* FROM organizations o
-      WHERE o.id IN (SELECT org_id FROM users WHERE id = ANY(${doctorIds}::int[]) AND org_id IS NOT NULL)
-         OR o.owner_id = ANY(${doctorIds}::int[])`;
-    for (const d of docs) {
-      const org = orgs.find(o => o.id === d.user_org) ?? orgs.find(o => Number(o.owner_id) === Number(d.uid)) ?? null;
-      let customFields: unknown = d.custom_fields ?? [];
-      if (typeof customFields === 'string') { try { customFields = JSON.parse(customFields); } catch { customFields = []; } }
-      issuers[String(d.uid)] = {
-        pad: {
-          doctorName: d.doctor_name ?? '', degrees: d.degrees ?? '', specialty: d.specialty ?? '', regNumber: d.reg_number ?? '',
-          address: d.address ?? '', phone: d.phone ?? '', email: d.email ?? '', timings: d.timings ?? '', clinicName: d.clinic_name ?? '',
-          footerNote: d.footer_note ?? '', quote: d.quote ?? '', showQuote: d.show_quote ?? undefined, showTimings: d.show_timings ?? undefined,
-          showEmail: d.show_email ?? undefined, theme: d.theme ?? undefined, customFields,
-          noteLines: d.note_lines ?? undefined, headings: d.headings ?? undefined,
-        },
-        eSignUrl: d.e_sign_url ?? '',
-        bookingUrl: d.profile_slug ? `https://vyasaa.com/dr/${d.profile_slug}` : '',
-        org: org ? {
-          id: org.id, name: org.name ?? '', type: org.type ?? 'clinic', address: org.address ?? '', city: org.city ?? '', state: org.state ?? '',
-          phone: org.phone ?? '', email: org.email ?? '', gstin: org.gstin ?? '', reg_number: org.reg_number ?? '', logo_url: org.logo_url ?? '',
-          owner_id: org.owner_id ?? null, membership: null, owner: null, counts: { doctors: 0, members: 0 },
-        } : null,
-      };
-    }
-  }
-  // What the prescription pad prints. Private notes, attachments and the edit
-  // trail stay with the clinic.
-  const PRINTED = ['chiefComplaint', 'hopi', 'diagnosis', 'icdCode', 'secondaryDx', 'drugs', 'vitalsSnapshot', 'investigation', 'advice',
-    'followUp', 'referral', 'generalExam', 'systemicExam', 'specialtyExam', 'bodyNotes', 'bodySigns', 'bodyFindings', 'spineTests',
-    'comorbidities', 'pastMedical', 'pastSurgical', 'familyHistory', 'socialHistory', 'allergiesNote', 'currentMeds', 'consultationType',
-    'vaccines', 'procedures'];
+  const issuers = await issuersFor(visits.map(v => Number(v.doctor_id)));
 
   res.json({
     issuers,
-    // Only what is printed on the prescription — never the doctor's private notes.
-    visits: visits.map(v => {
-      const d = (v.data ?? {}) as Record<string, any>;
-      return {
-        id: v.id, profileId: v.profile_id, date: v.date, doctorName: v.doctor_name, degrees: v.degrees ?? '', regNumber: v.reg_number ?? '',
-        specialty: v.specialty ?? '', clinicName: d.atClinicName || place(v), clinicAddress: v.clinic_address ?? '', clinicPhone: v.clinic_phone ?? '',
-        chiefComplaint: d.chiefComplaint ?? '', diagnosis: d.diagnosis ?? '', secondaryDx: d.secondaryDx ?? '',
-        vitals: d.vitalsSnapshot ?? null, drugs: Array.isArray(d.drugs) ? d.drugs.filter((x: any) => x?.drug) : [],
-        investigation: d.investigation ?? '', advice: d.advice ?? '', followUp: d.followUp ?? '',
-        referral: d.referral ? { specialty: d.referral.specialty ?? '', doctorName: d.referral.doctorName ?? '' } : null,
-        consultationType: d.consultationType ?? 'offline',
-        // The same paper the doctor printed
-        doctorId: v.doctor_id ?? null,
-        printed: Object.fromEntries(PRINTED.filter(k => d[k] !== undefined).map(k => [k, d[k]])),
-        patient: {
-          name: maybeDecrypt(v.p_name as string | null) ?? '', age: v.p_age ?? null, gender: v.p_gender ?? '',
-          mrn: v.p_mrn ?? '', allergies: Array.isArray(v.p_allergies) ? v.p_allergies : [],
-        },
-        printClinicName: v.clinic_name ?? '', revisedAt: Number(v.edits) > 0 ? v.updated_at : null,
-      };
-    }),
+    visits: visits.map(recordVisit),
     labs: labs.map(l => ({
       id: l.id, profileId: l.profile_id, testName: l.test_name, orderedAt: l.ordered_at, status: l.status, result: l.result ?? '',
       unit: l.unit ?? '', refRange: l.ref_range ?? '', params: l.params ?? null, resultTime: l.result_time ?? l.report_date ?? null,
       labName: l.lab_name ?? '', hasReport: !!l.has_report,
     })),
-    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: place(r) })),
+    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r) })),
   });
 }));
 
@@ -757,6 +772,302 @@ router.post('/payments/:id/paid', requireAuth, handle(async (req, res) => {
   // The doctor sees it at once: "<patient> says they paid".
   notifyUser(Number(a.doctor_id), 'payment_reported', { appointmentId: a.id, patientName: a.patient_name, amount: Number(a.consultation_fee) || 0, ref });
   res.json({ ok: true });
+}));
+
+// ─── Orders to pharmacies and labs ───────────────────────────────────────────
+// The patient sends a prescription's medicines to a pharmacy, or its tests to
+// a lab. The business replies with a price (and, for labs, a time), the
+// patient confirms, and the order moves on to pickup/delivery or sample
+// collection and a report. A lab's report also lands in the patient's clinic
+// record, so the doctor sees it in the Labs tab.
+const ORDER_OPEN = ['sent', 'quoted', 'confirmed', 'ready', 'out_for_delivery', 'sample_collected'];
+const FULFIL: Record<string, string[]> = { pharmacy: ['pickup', 'delivery'], lab: ['visit', 'home_collection'] };
+const FULFIL_LABEL: Record<string, string> = {
+  pickup: 'pickup from the pharmacy', delivery: 'home delivery', visit: 'visit to the lab', home_collection: 'sample collection at home',
+};
+
+async function orderById(id: string) {
+  const [o] = await sql`
+    SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
+           o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
+           o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report,
+           o.created_at, o.updated_at, o.completed_at,
+           p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
+    FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+    WHERE o.id = ${id}`;
+  return o ?? null;
+}
+
+function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') {
+  return {
+    id: o.id, kind: o.kind, status: o.status, createdAt: o.created_at, updatedAt: o.updated_at, completedAt: o.completed_at ?? null,
+    visitId: o.visit_id, profileId: o.profile_id ?? null, visitDate: o.visit_date ?? '', doctorName: o.doctor_name ?? '',
+    items: Array.isArray(o.items) ? o.items : [], fulfilment: o.fulfilment, note: o.note ?? '',
+    address: maybeDecrypt(o.address as string | null) ?? '', phone: maybeDecrypt(o.phone as string | null) ?? '',
+    quoteTotal: o.quote_total == null ? null : Number(o.quote_total), partnerNote: o.partner_note ?? '', slot: o.slot ?? '',
+    hasReport: !!o.has_report, reportName: o.report_name ?? '',
+    patient: { name: maybeDecrypt(o.patient_name as string | null) ?? '', age: o.patient_age ?? null, sex: o.patient_sex ?? '' },
+    partner: { id: Number(o.partner_id), name: o.partner_name ?? '', phone: o.partner_phone ?? '', address: o.partner_address ?? '', city: o.partner_city ?? '', hours: o.partner_hours ?? '' },
+    // The pharmacy works from the prescription itself, exactly as the doctor printed it.
+    ...(view === 'partner' ? { rx: o.rx ?? null } : {}),
+  };
+}
+
+/** Tell the patient (live and by email) that their order moved on. */
+async function tellPatient(o: Record<string, any>, headline: string, detail: string) {
+  notifyUser(Number(o.account_id), 'order_update', { id: o.id, status: o.status });
+  try {
+    const [u] = await sql`SELECT email, name FROM users WHERE id = ${o.account_id}`;
+    if (u?.email) {
+      const m = partnerOrderUpdateEmail({ patientName: (u.name as string) || 'there', partnerName: o.partner_name ?? 'Your pharmacy', headline, detail });
+      sendMail(u.email as string, m.subject, m.html);
+    }
+  } catch (e) { console.error('[order email]', e); }
+}
+
+function partnerOnly(req: Request, res: Response): boolean {
+  const r = req.user?.role;
+  if (r === 'pharmacy' || r === 'lab') return true;
+  res.status(403).json({ error: 'Only for pharmacy and lab accounts' });
+  return false;
+}
+
+/** Verified pharmacies / labs near the patient. For labs, the price of each test on the prescription. */
+router.get('/partners/nearby', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const kind = req.query.kind === 'lab' ? 'lab' : req.query.kind === 'pharmacy' ? 'pharmacy' : fail('Choose a pharmacy or a lab');
+  const num = (v: unknown) => { const n = Number(v); return v !== undefined && v !== '' && Number.isFinite(n) ? n : null; };
+  let lat = num(req.query.lat), lng = num(req.query.lng);
+  if (lat == null || lng == null || Math.abs(lat) > 90 || Math.abs(lng) > 180) { lat = null; lng = null; }
+  const [u] = await sql`SELECT city FROM users WHERE id = ${me}`;
+  const city = str(req.query.city, 80) || (u?.city as string | null) || '';
+  const pincode = digits(req.query.pincode).slice(0, 6);
+  let tests: string[] = [];
+  const visitId = str(req.query.visitId, 100);
+  if (kind === 'lab' && visitId) {
+    const [v] = await accountVisits(me, visitId);
+    if (v) tests = splitTests(recordVisit(v).investigation);
+  }
+  const found = await findNearbyPartners({ kind, lat, lng, city, pincode });
+  res.json({
+    requestedTests: tests,
+    partners: found.map(p => {
+      const matches = kind === 'lab' ? matchTests(tests, p.tests) : [];
+      return {
+        id: p.userId, name: p.name, phone: p.phone, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService,
+        km: p.km == null ? null : Math.round(p.km * 10) / 10,
+        matches, knownTotal: matches.reduce((t, m) => t + (m.price ?? 0), 0), missing: matches.filter(m => m.price == null).length,
+      };
+    }),
+  });
+}));
+
+router.post('/orders', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  const kind = b.kind === 'lab' ? 'lab' : b.kind === 'pharmacy' ? 'pharmacy' : fail('Choose a pharmacy or a lab');
+  const [v] = await accountVisits(me, str(b.visitId, 100) || '-');
+  if (!v) { res.status(404).json({ error: 'Prescription not found' }); return; }
+  const rec = recordVisit(v);
+  const tests = splitTests(rec.investigation);
+  if (kind === 'pharmacy' && !rec.drugs.length) fail('This prescription has no medicines');
+  if (kind === 'lab' && !tests.length) fail('The doctor did not write any tests on this prescription');
+  const [p] = await sql`
+    SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
+    WHERE p.user_id = ${Number(b.partnerId) || 0} AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status = 'approved'`;
+  if (!p) { res.status(404).json({ error: `That ${kind} is not available on Vyasa` }); return; }
+  const fulfilment = str(b.fulfilment, 20);
+  if (!FULFIL[kind].includes(fulfilment)) fail('Choose how you want it');
+  const atHome = fulfilment === 'delivery' || fulfilment === 'home_collection';
+  if (atHome && !p.home_service) fail(`${p.name} does not offer ${FULFIL_LABEL[fulfilment]}`);
+  const address = str(b.address, 300);
+  if (atHome && address.length < 8) fail('Enter the full address');
+  const phone = digits(b.phone).slice(-10);
+  if (phone.length !== 10) fail('Enter a 10-digit mobile number');
+  const [dup] = await sql`
+    SELECT id FROM partner_orders
+    WHERE account_id = ${me} AND visit_id = ${v.id} AND kind = ${kind} AND status = ANY(${ORDER_OPEN}::text[])`;
+  if (dup) fail(kind === 'pharmacy'
+    ? 'These medicines are already ordered. Cancel that order first to send them elsewhere.'
+    : 'These tests are already booked. Cancel that booking first to send them elsewhere.');
+
+  const labTests = Array.isArray(p.tests) ? p.tests : [];
+  const items = kind === 'pharmacy'
+    ? rec.drugs.map((d: Record<string, any>) => ({
+        drug: d.drug ?? '', form: d.form ?? '', strength: d.strength ?? '', dose: d.dose ?? '', route: d.route ?? '',
+        frequency: d.frequency ?? '', duration: d.duration ?? '', instructions: d.instructions ?? '',
+      }))
+    : matchTests(tests, labTests).map(m => ({ name: m.requested, labTest: m.name, price: m.price }));
+  const rx = kind === 'pharmacy'
+    ? { visit: rec, issuer: (await issuersFor([Number(v.doctor_id)]))[String(v.doctor_id)] ?? null }
+    : null;
+  const id = `po-${randomUUID()}`;
+  await sql`
+    INSERT INTO partner_orders (id, kind, account_id, profile_id, partner_id, visit_id, patient_record_id, clinic_id, doctor_id, doctor_name,
+      visit_date, patient_name, patient_age, patient_sex, phone, address, fulfilment, note, items, rx)
+    VALUES (${id}, ${kind}, ${me}, ${v.profile_id ?? null}, ${Number(p.user_id)}, ${v.id}, ${v.patient_id}, ${v.clinic_id ?? null},
+      ${v.doctor_id ?? null}, ${v.doctor_name ?? null}, ${v.date ?? null}, ${maybeEncrypt(rec.patient.name || null)},
+      ${rec.patient.age == null ? null : Number(rec.patient.age) || null}, ${rec.patient.gender || null},
+      ${maybeEncrypt(phone)}, ${maybeEncrypt(address || null)}, ${fulfilment}, ${str(b.note, 300) || null},
+      ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb)`;
+  notifyUser(Number(p.user_id), 'partner_order', { id, kind });
+  try {
+    if (p.email) {
+      const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: rec.patient.name || 'A patient', count: items.length, fulfilment: FULFIL_LABEL[fulfilment] });
+      sendMail(p.email as string, m.subject, m.html);
+    }
+  } catch (e) { console.error('[order email]', e); }
+  res.status(201).json(orderToApi((await orderById(id))!, 'patient'));
+}));
+
+router.get('/orders', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const rows = await sql`
+    SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
+           o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
+           (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at,
+           p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
+    FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+    WHERE o.account_id = ${req.user!.userId}
+    ORDER BY o.created_at DESC LIMIT 100`;
+  res.json(rows.map(o => orderToApi(o, 'patient')));
+}));
+
+router.post('/orders/:id/confirm', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [o] = await sql`
+    UPDATE partner_orders SET status = 'confirmed', updated_at = NOW()
+    WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND status = 'quoted' RETURNING partner_id`;
+  if (!o) { res.status(409).json({ error: 'This order can no longer be confirmed' }); return; }
+  notifyUser(Number(o.partner_id), 'partner_order', { id: req.params.id });
+  res.json(orderToApi((await orderById(req.params.id))!, 'patient'));
+}));
+
+router.post('/orders/:id/cancel', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [o] = await sql`
+    UPDATE partner_orders SET status = 'cancelled', updated_at = NOW()
+    WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND status IN ('sent', 'quoted', 'confirmed') RETURNING partner_id`;
+  if (!o) { res.status(409).json({ error: 'This order is already on its way and can no longer be cancelled here — please call them' }); return; }
+  notifyUser(Number(o.partner_id), 'partner_order', { id: req.params.id });
+  res.json(orderToApi((await orderById(req.params.id))!, 'patient'));
+}));
+
+router.get('/orders/:id/report', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [o] = await sql`SELECT report_data_url, report_name FROM partner_orders WHERE id = ${req.params.id} AND account_id = ${req.user!.userId}`;
+  if (!o?.report_data_url) { res.status(404).json({ error: 'No report yet' }); return; }
+  res.json({ reportDataUrl: o.report_data_url, reportName: o.report_name ?? '' });
+}));
+
+// The pharmacy's / lab's side
+router.get('/partner/orders', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const rows = await sql`
+    SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
+           o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
+           (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at,
+           p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
+    FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+    WHERE o.partner_id = ${req.user!.userId}
+    ORDER BY (o.status = ANY(${ORDER_OPEN}::text[])) DESC, o.created_at DESC LIMIT 200`;
+  res.json(rows.map(o => orderToApi(o, 'partner')));
+}));
+
+async function myOrder(req: Request, res: Response) {
+  const o = await orderById(String(req.params.id));
+  if (!o || Number(o.partner_id) !== req.user!.userId) { res.status(404).json({ error: 'Order not found' }); return null; }
+  return o;
+}
+
+router.post('/partner/orders/:id/respond', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  if (!['sent', 'quoted'].includes(o.status)) fail('This order has already moved on');
+  const note = str(req.body?.note, 300);
+  if (req.body?.action === 'decline') {
+    await sql`UPDATE partner_orders SET status = 'declined', partner_note = ${note || null}, updated_at = NOW() WHERE id = ${o.id} AND status = ${o.status}`;
+    const n = (await orderById(o.id))!;
+    await tellPatient(n, o.kind === 'pharmacy' ? 'could not take your order' : 'could not take your test booking',
+      `${o.partner_name} can't take this order${note ? `: “${note}”` : ''}. You can send it to another ${o.kind} from My orders.`);
+    res.json(orderToApi(n, 'partner')); return;
+  }
+  const total = Math.round(Number(req.body?.total));
+  if (!Number.isFinite(total) || total < 0 || total > 1_000_000) fail('Enter the total price in rupees');
+  const slot = o.kind === 'lab' ? str(req.body?.slot, 80) : '';
+  await sql`
+    UPDATE partner_orders SET status = 'quoted', quote_total = ${total}, partner_note = ${note || null}, slot = ${slot || null}, updated_at = NOW()
+    WHERE id = ${o.id} AND status = ${o.status}`;
+  const n = (await orderById(o.id))!;
+  await tellPatient(n, 'replied with a price — please confirm',
+    `${o.partner_name} can ${o.kind === 'pharmacy' ? 'supply your medicines' : 'do your tests'} for ₹${total}${slot ? `, ${slot}` : ''}${note ? ` (“${note}”)` : ''}. Open Vyasa to confirm.`);
+  res.json(orderToApi(n, 'partner'));
+}));
+
+/** Pharmacy: confirmed → ready (pickup) / out_for_delivery (delivery) → completed. Lab: confirmed → sample_collected (the report completes it). */
+function nextStatuses(o: Record<string, any>): string[] {
+  if (o.kind === 'pharmacy') {
+    if (o.status === 'confirmed') return [o.fulfilment === 'delivery' ? 'out_for_delivery' : 'ready'];
+    if (o.status === 'ready' || o.status === 'out_for_delivery') return ['completed'];
+    return [];
+  }
+  return o.status === 'confirmed' ? ['sample_collected'] : [];
+}
+const STATUS_NEWS: Record<string, [string, string]> = {
+  ready: ['your medicines are ready', 'Your medicines are packed and ready for pickup.'],
+  out_for_delivery: ['your medicines are on the way', 'Your medicines are out for delivery.'],
+  completed: ['order completed', 'Your order is complete. Thank you!'],
+  sample_collected: ['sample collected', 'Your sample has been collected. The report will appear in your records when it is ready.'],
+};
+
+router.post('/partner/orders/:id/status', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  const next = str(req.body?.status, 30);
+  if (!nextStatuses(o).includes(next)) fail('That step is not possible for this order now');
+  const [u] = await sql`
+    UPDATE partner_orders SET status = ${next}, updated_at = NOW(), completed_at = CASE WHEN ${next} = 'completed' THEN NOW() ELSE completed_at END
+    WHERE id = ${o.id} AND status = ${o.status} RETURNING id`;
+  if (!u) fail('The order changed meanwhile — refresh and try again');
+  const n = (await orderById(o.id))!;
+  const [headline, detail] = STATUS_NEWS[next];
+  await tellPatient(n, headline, detail);
+  res.json(orderToApi(n, 'partner'));
+}));
+
+const REPORT_RE = /^data:(application\/pdf|image\/(?:png|jpe?g|webp));base64,[A-Za-z0-9+/=\s]+$/;
+router.post('/partner/orders/:id/report', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  if (o.kind !== 'lab') fail('Only labs upload reports');
+  if (!['confirmed', 'sample_collected'].includes(o.status)) fail('Upload the report after the patient has confirmed the booking');
+  const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+  if (!REPORT_RE.test(dataUrl)) fail('Upload the report as a PDF or a photo (JPG/PNG)');
+  if (dataUrl.length > 8_000_000) fail('The report is too large — keep it under 6 MB');
+  const name = str(req.body?.fileName, 120) || 'Lab report';
+  const [u] = await sql`
+    UPDATE partner_orders SET report_data_url = ${dataUrl}, report_name = ${name}, status = 'completed', completed_at = NOW(), updated_at = NOW()
+    WHERE id = ${o.id} AND status = ${o.status} RETURNING id`;
+  if (!u) fail('The order changed meanwhile — refresh and try again');
+  // Into the patient's clinic record too: the doctor sees it in the Labs tab
+  // and the patient in My records, through the same screens as any lab result.
+  if (o.patient_record_id && o.clinic_id) {
+    const tests = (Array.isArray(o.items) ? o.items : []).map((i: Record<string, any>) => i.name).filter(Boolean).join(', ').slice(0, 300) || 'Lab tests';
+    const now = new Date();
+    await sql`
+      INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, report_data_url, lab_name, report_date, notes)
+      VALUES (${`lab-${o.id}`}, ${o.patient_record_id}, ${o.clinic_id}, ${o.doctor_id ?? null}, ${tests}, ${o.doctor_name ?? null},
+              ${new Date(o.created_at).toISOString()}, 'resulted', ${now.toISOString()}, ${dataUrl}, ${o.partner_name ?? null},
+              ${now.toISOString().slice(0, 10)}, ${`Report uploaded by ${o.partner_name ?? 'the lab'} through Vyasa`})
+      ON CONFLICT (id) DO UPDATE SET report_data_url = EXCLUDED.report_data_url, result_time = EXCLUDED.result_time,
+        report_date = EXCLUDED.report_date, status = 'resulted'`;
+    if (o.doctor_id) notifyUser(Number(o.doctor_id), 'lab_report', { patientId: o.patient_record_id, labName: o.partner_name ?? '' });
+  }
+  const n = (await orderById(o.id))!;
+  await tellPatient(n, 'your test report is ready', 'Your report has been uploaded. It is in My orders and My records, and your doctor can see it too.');
+  res.json(orderToApi(n, 'partner'));
 }));
 
 export default router;

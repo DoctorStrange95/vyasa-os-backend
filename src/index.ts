@@ -108,7 +108,6 @@ io.use((socket, next) => {
   if (!token) { next(new Error('Missing token')); return; }
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
-    if (PORTAL_ROLES.includes(payload.role)) { next(new Error('Not available for this account')); return; }
     (socket as unknown as { user: AuthPayload }).user = payload;
     next();
   } catch {
@@ -122,6 +121,9 @@ io.on('connection', socket => {
 
   // Personal channel: live alerts meant for this user only (e.g. a nearby patient's request)
   socket.join(`user:${user.userId}`);
+  // Patients, pharmacies and labs get only their own alerts (order updates):
+  // no clinic room, no patient rooms, no chat.
+  if (PORTAL_ROLES.includes(user.role)) return;
 
   // Join clinic room
   socket.join(`clinic:${clinicId}`);
@@ -296,6 +298,33 @@ app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
 app.use('/portal', portalRouter);
+
+// Pharmacy and lab orders a patient placed from a prescription, for the clinic
+// treating that patient (shown on the patient's record).
+app.get('/partner-orders', requireAuth, async (req, res) => {
+  const { userId } = req.user!;
+  const patientId = typeof req.query.patientId === 'string' ? req.query.patientId : '';
+  if (!patientId) { res.json([]); return; }
+  try {
+    const rows = await sql`
+      SELECT o.id, o.kind, o.status, o.fulfilment, o.items, o.quote_total, o.created_at, o.updated_at, o.completed_at,
+             (o.report_data_url IS NOT NULL) AS has_report, p.name AS partner_name, p.phone AS partner_phone
+      FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+      WHERE o.patient_record_id = ${patientId}
+        AND (o.doctor_id = ${userId} OR o.clinic_id IN (SELECT visible_clinics(${userId}::int)))
+      ORDER BY o.created_at DESC LIMIT 50`;
+    res.json(rows.map(o => ({
+      id: o.id, kind: o.kind, status: o.status, fulfilment: o.fulfilment, itemCount: Array.isArray(o.items) ? o.items.length : 0,
+      items: (Array.isArray(o.items) ? o.items : []).map((i: Record<string, unknown>) => String(i.drug ?? i.name ?? '')).filter(Boolean),
+      total: o.quote_total == null ? null : Number(o.quote_total), hasReport: !!o.has_report,
+      partnerName: o.partner_name ?? '', partnerPhone: o.partner_phone ?? '',
+      createdAt: o.created_at, updatedAt: o.updated_at, completedAt: o.completed_at ?? null,
+    })));
+  } catch (e) {
+    console.error('[partner-orders]', e);
+    res.status(500).json({ error: 'Could not load orders' });
+  }
+});
 app.use('/care-requests', careRequestsRouter);
 app.use('/', nursingRouter);   // /nursing-notes, /mar
 

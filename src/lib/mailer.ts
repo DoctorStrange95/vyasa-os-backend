@@ -362,3 +362,25 @@ export function prescriptionReleasedEmail(d: { patientName: string; doctorName: 
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open my records →</a></p>`),
   };
 }
+
+/** A patient sent a prescription (pharmacy) or tests (lab) to this business. */
+export function newPartnerOrderEmail(d: { partnerName: string; kind: 'pharmacy' | 'lab'; patientName: string; count: number; fulfilment: string }): { subject: string; html: string } {
+  const what = d.kind === 'pharmacy' ? `${d.count} medicine${d.count === 1 ? '' : 's'}` : `${d.count} test${d.count === 1 ? '' : 's'}`;
+  return {
+    subject: `New ${d.kind === 'pharmacy' ? 'prescription' : 'test booking'} from ${d.patientName} — ${what}`,
+    html: layout(d.kind === 'pharmacy' ? 'New prescription order' : 'New test booking', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.partnerName)}, <b>${escapeHtml(d.patientName)}</b> has sent you ${what}
+        (${escapeHtml(d.fulfilment)}). Reply with the total price so they can confirm.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/partner" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open the order →</a></p>`),
+  };
+}
+
+/** The pharmacy or lab moved the patient's order on. */
+export function partnerOrderUpdateEmail(d: { patientName: string; partnerName: string; headline: string; detail: string }): { subject: string; html: string } {
+  return {
+    subject: `${d.partnerName}: ${d.headline}`,
+    html: layout(d.headline, `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.patientName)}, ${escapeHtml(d.detail)}</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See my orders →</a></p>`),
+  };
+}

@@ -942,6 +942,44 @@ export async function runMigrations() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partners_kind_city ON partners(kind, city)`;
+  // Orders a patient sends from a prescription: medicines to a pharmacy, tests
+  // to a lab. The pharmacy/lab replies with a price, the patient confirms, and
+  // the order moves on to pickup/delivery or sample collection and a report.
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_orders (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK (kind IN ('pharmacy', 'lab')),
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      profile_id TEXT,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      visit_id TEXT NOT NULL,
+      patient_record_id TEXT,
+      clinic_id TEXT,
+      doctor_id INTEGER,
+      doctor_name TEXT,
+      visit_date TEXT,
+      patient_name TEXT,
+      patient_age INTEGER,
+      patient_sex TEXT,
+      phone TEXT,
+      address TEXT,
+      fulfilment TEXT NOT NULL,
+      note TEXT,
+      items JSONB NOT NULL DEFAULT '[]',
+      rx JSONB,
+      status TEXT NOT NULL DEFAULT 'sent',
+      quote_total INTEGER,
+      partner_note TEXT,
+      slot TEXT,
+      report_data_url TEXT,
+      report_name TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW(),
+      completed_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_account ON partner_orders(account_id, created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_partner ON partner_orders(partner_id, created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_patient ON partner_orders(patient_record_id)`;
   // Bookings made from a patient account, and the clinic record they were tied to.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS account_id INTEGER`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS profile_id TEXT`;
