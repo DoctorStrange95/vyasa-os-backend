@@ -43,6 +43,43 @@ function istTimeStr(): string {
 }
 
 // ─── GET /public/doctor/:slug ─────────────────────────────────────────────────
+// ─── Doctor photos ───────────────────────────────────────────────────────────
+// Many photos are stored in the database as data: URLs (up to a few MB each).
+// Sending them inside every directory response made the list several MB and
+// slow. Lists now carry a short, versioned link; the image comes from
+// /public/doctor-photo/:id and can be cached by the browser for good.
+function photoUrl(req: Request, r: Record<string, unknown>): string {
+  const raw = (r.profile_photo_url as string | null) || '';
+  if (raw !== 'data:') return raw;
+  return `${req.protocol}://${req.get('host')}/public/doctor-photo/${r.id}?v=${r.photo_v ?? ''}`;
+}
+
+const photoCache = new Map<string, { type: string; body: Buffer }>();
+
+router.get('/doctor-photo/:id', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) { res.status(404).end(); return; }
+  // Photos are shown on www.vyasaa.com and app.vyasaa.com, so allow other sites to display them.
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  const v = String(req.query.v ?? '');
+  const key = `${id}:${v}`;
+  let hit = photoCache.get(key);
+  if (!hit) {
+    const [row] = await sql`
+      SELECT profile_photo_url FROM users
+      WHERE id = ${id} AND approval_status = 'approved' AND public_profile_enabled = true`;
+    const m = /^data:(image\/(?:png|jpe?g|webp|gif));base64,(.+)$/s.exec((row?.profile_photo_url as string | undefined) ?? '');
+    if (!m) { res.status(404).end(); return; }
+    hit = { type: m[1], body: Buffer.from(m[2], 'base64') };
+    if (photoCache.size >= 100) photoCache.delete(photoCache.keys().next().value as string);
+    photoCache.set(key, hit);
+  }
+  res.setHeader('Content-Type', hit.type);
+  // The link changes whenever the photo changes, so it can be cached for a long time.
+  res.setHeader('Cache-Control', v ? 'public, max-age=31536000, immutable' : 'public, max-age=3600');
+  res.send(hit.body);
+});
+
 router.get('/doctor/:slug', async (req: Request, res: Response) => {
   const { slug } = req.params;
   try {
@@ -52,7 +89,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              (COALESCE(u.reg_number, u.license_number, p.reg_number) IS NOT NULL AND COALESCE(u.reg_number, u.license_number, p.reg_number) != '') AS nmc_verified,
              u.bio, u.languages, u.accepting_patients, u.gbp_url,
              u.years_experience, u.consultation_fee, u.profile_slug,
-             u.public_profile_enabled, u.profile_photo_url, u.clinic_id,
+             u.public_profile_enabled, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v, u.clinic_id,
              u.education, u.services, u.awards,
              u.advance_payment, u.advance_amount, u.payment_qr_url,
              p.doctor_name, p.email, p.timings,
@@ -96,7 +133,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       yearsExperience: r.years_experience || 0,
       consultationFee: r.consultation_fee || null,
       profileSlug: r.profile_slug,
-      profilePhotoUrl: r.profile_photo_url || '',
+      profilePhotoUrl: photoUrl(req, r),
       education: r.education || '',
       services: r.services || '',
       awards: r.awards || '',
@@ -387,7 +424,7 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
 
     // Pinned (is_featured=true) doctors always first, rest ranked by dynamic score
     const rows = await sql`
-      SELECT u.id, u.name, u.specialty, u.degrees, u.profile_slug, u.profile_photo_url,
+      SELECT u.id, u.name, u.specialty, u.degrees, u.profile_slug, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v,
              u.years_experience, u.consultation_fee, u.accepting_patients, u.city, u.state,
              u.bio, u.is_featured,
              p.doctor_name, p.timings,
@@ -426,7 +463,7 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
         specialty: r.specialty || '',
         qualification: r.degrees || '',
         profileSlug: r.profile_slug,
-        profilePhotoUrl: r.profile_photo_url || '',
+        profilePhotoUrl: photoUrl(req, r),
         yearsExperience: r.years_experience || 0,
         consultationFee: r.consultation_fee || null,
         bookingOpen: r.accepting_patients !== false && r.has_schedule === true,
@@ -454,7 +491,7 @@ router.get('/doctors', async (req: Request, res: Response) => {
     // Build all filters without dynamic SQL — use nullable params pattern
     const rows = await sql`
       SELECT u.id, u.name, u.specialty, u.degrees,
-             u.profile_slug, u.profile_photo_url,
+             u.profile_slug, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v,
              u.years_experience, u.consultation_fee,
              u.accepting_patients,
              COALESCE(NULLIF(u.city, ''), o.city) AS city, COALESCE(NULLIF(u.state, ''), o.state) AS state,
@@ -536,7 +573,7 @@ router.get('/doctors', async (req: Request, res: Response) => {
         specialty: r.specialty || '',
         qualification: r.degrees || '',
         profileSlug: r.profile_slug,
-        profilePhotoUrl: r.profile_photo_url || '',
+        profilePhotoUrl: photoUrl(req, r),
         yearsExperience: r.years_experience || 0,
         consultationFee: r.consultation_fee || null,
         acceptingPatients: r.accepting_patients !== false,
@@ -644,7 +681,7 @@ router.get('/doctors/search', async (req: Request, res: Response) => {
   const pattern = `%${q}%`;
   try {
     const rows = await sql`
-      SELECT id, name, specialty, degrees, profile_photo_url, city, state, profile_slug
+      SELECT id, name, specialty, degrees, CASE WHEN profile_photo_url LIKE 'data:%' THEN 'data:' ELSE profile_photo_url END AS profile_photo_url, CASE WHEN profile_photo_url LIKE 'data:%' THEN left(md5(profile_photo_url), 10) END AS photo_v, city, state, profile_slug
       FROM users
       WHERE approval_status = 'approved'
         AND public_profile_enabled = true
@@ -658,7 +695,7 @@ router.get('/doctors/search', async (req: Request, res: Response) => {
       name: r.name,
       specialty: r.specialty || '',
       qualification: r.degrees || '',
-      profilePhotoUrl: r.profile_photo_url || '',
+      profilePhotoUrl: photoUrl(req, r),
       city: r.city || '',
       state: r.state || '',
       profileSlug: r.profile_slug,
