@@ -10,6 +10,7 @@ import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
+import { addNotification } from '../lib/notify';
 import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 
@@ -425,6 +426,10 @@ router.post('/bookings', requireAuth, handle(async (req, res) => {
     }
     if (doctor.phone) waNewBookingDoctor(doctor.phone as string, { patientName: name, patientPhone: phone, date, time });
   } catch (e) { console.error('[portal booking notify]', e); }
+  await addNotification(Number(doctor.id), {
+    type: 'booking_request', title: `New booking — ${name}`, message: `${date} at ${time}${reason ? ` · ${reason}` : ''}`,
+    entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
+  });
   res.status(201).json(bookingToApi({ ...row, doctor_name: doctor.name }));
 }));
 
@@ -852,6 +857,11 @@ router.post('/payments/:id/paid', requireAuth, handle(async (req, res) => {
   if (!a) { res.status(404).json({ error: 'No payment is due for this consultation' }); return; }
   // The doctor sees it at once: "<patient> says they paid".
   notifyUser(Number(a.doctor_id), 'payment_reported', { appointmentId: a.id, patientName: a.patient_name, amount: Number(a.consultation_fee) || 0, ref });
+  await addNotification(Number(a.doctor_id), {
+    type: 'payment_reported', title: `${a.patient_name} says they paid ₹${Number(a.consultation_fee) || 0}`,
+    message: ref ? `Reference: ${ref} — check and confirm to release the prescription` : 'Check and confirm to release the prescription',
+    entityType: 'appointment', entityId: String(a.id), link: '/app/bookings?view=schedule',
+  });
   res.json({ ok: true });
 }));
 

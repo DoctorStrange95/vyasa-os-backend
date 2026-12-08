@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
+import { addNotification } from '../lib/notify';
 import { photoUrl } from '../lib/doctorPhoto';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
@@ -353,6 +354,11 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
          ${preferred_date}, ${preferred_time}, ${consultType})
       RETURNING id, status, created_at
     `;
+    await addNotification(Number(doctorId), {
+      type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
+      message: `${preferred_date} at ${preferred_time}${reason?.trim() ? ` · ${reason.trim()}` : ''} (from your public page)`,
+      entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
+    });
 
     // Notify the doctor by email + WhatsApp (fire-and-forget)
     try {

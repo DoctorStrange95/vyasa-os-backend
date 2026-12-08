@@ -4,6 +4,7 @@ import sql from '../db';
 import { requireAuth } from '../middleware/auth';
 import { notifyUser } from '../lib/realtime';
 import { storageReady, putFile, fileLink, deleteFile, sniffType } from '../lib/storage';
+import { addNotification } from '../lib/notify';
 
 // Files a patient sends to their doctor before a visit — lab reports, old
 // prescriptions, scans, discharge summaries. Stored in R2 (lib/storage), shared
@@ -112,10 +113,10 @@ portalFiles.post('/files/share', requireAuth, handle(async (req, res) => {
   const ids = Array.isArray(req.body?.fileIds) ? (req.body.fileIds as unknown[]).map(x => str(x, 80)).filter(Boolean).slice(0, 30) : [];
   if (!ids.length) fail('Choose the files to send');
   const [b] = await sql`
-    SELECT id, doctor_id, clinic_id, patient_record_id, profile_id FROM booking_requests
+    SELECT id, doctor_id, clinic_id, patient_record_id, profile_id, patient_name, preferred_date FROM booking_requests
     WHERE id = ${Number(req.body?.bookingId) || 0} AND account_id = ${me} AND status = 'confirmed' AND patient_record_id IS NOT NULL`;
   if (!b) fail('That appointment is not confirmed yet');
-  const files = await sql`SELECT id, profile_id FROM patient_files WHERE id = ANY(${ids}::text[]) AND account_id = ${me} AND deleted_at IS NULL`;
+  const files = await sql`SELECT id, profile_id, kind FROM patient_files WHERE id = ANY(${ids}::text[]) AND account_id = ${me} AND deleted_at IS NULL`;
   if (files.length !== ids.length) fail('Some of those files were removed — refresh and try again');
   // A file belongs to one person: it can't go to someone else's appointment.
   if (b.profile_id && files.some(f => f.profile_id && f.profile_id !== b.profile_id)) fail('These files are for a different family member than this appointment');
@@ -125,6 +126,13 @@ portalFiles.post('/files/share', requireAuth, handle(async (req, res) => {
     ON CONFLICT (file_id, doctor_id) DO UPDATE
       SET revoked_at = NULL, booking_id = EXCLUDED.booking_id, clinic_id = EXCLUDED.clinic_id, patient_id = EXCLUDED.patient_id, shared_at = NOW()`));
   notifyUser(Number(b.doctor_id), 'patient_files', { patientId: b.patient_record_id, bookingId: Number(b.id), count: files.length });
+  const KIND_WORD: Record<string, string> = { lab: 'lab report', prescription: 'old prescription', scan: 'scan', discharge: 'discharge summary', other: 'file' };
+  const kinds = [...new Set(files.map(f => KIND_WORD[f.kind as string] ?? 'file'))].join(', ');
+  await addNotification(Number(b.doctor_id), {
+    type: 'patient_files', title: `${b.patient_name || 'A patient'} sent ${files.length} report${files.length === 1 ? '' : 's'}`,
+    message: `${kinds} — for the visit on ${b.preferred_date ?? ''}`.trim(),
+    entityType: 'patient', entityId: String(b.patient_record_id), link: `/app/patients/${encodeURIComponent(String(b.patient_record_id))}`,
+  });
   res.json({ ok: true, shared: files.length });
 }));
 
@@ -176,6 +184,21 @@ doctorFiles.get('/', requireAuth, handle(async (req, res) => {
     ...fileToApi(r), sharedAt: r.shared_at, sharedWith: r.doctor_name ?? '', bookingId: r.booking_id == null ? null : Number(r.booking_id),
     isNew: Number(r.doctor_id) === me ? !r.my_seen : false,
   })));
+}));
+
+/** For lists (schedule, dashboard): how many files per patient, and how many I haven't opened. */
+doctorFiles.get('/counts', requireAuth, handle(async (req, res) => {
+  const me = req.user!.userId;
+  const ids = str(req.query.patientIds, 4000).split(',').map(x => x.trim()).filter(Boolean).slice(0, 200);
+  if (!ids.length) { res.json({}); return; }
+  const rows = await sql`
+    SELECT s.patient_id, COUNT(DISTINCT f.id)::int AS n,
+           COUNT(DISTINCT f.id) FILTER (WHERE s.doctor_id = ${me} AND s.seen_at IS NULL)::int AS fresh
+    FROM patient_file_shares s JOIN patient_files f ON f.id = s.file_id
+    WHERE s.patient_id = ANY(${ids}::text[]) AND s.revoked_at IS NULL AND f.deleted_at IS NULL
+      AND (s.doctor_id = ${me} OR s.clinic_id IN (SELECT visible_clinics(${me}::int)))
+    GROUP BY s.patient_id`;
+  res.json(Object.fromEntries(rows.map(r => [r.patient_id, { count: Number(r.n), fresh: Number(r.fresh) }])));
 }));
 
 /** Open one (marks it seen by me). */

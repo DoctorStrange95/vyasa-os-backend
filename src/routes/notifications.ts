@@ -9,11 +9,12 @@ router.use(requireAuth);
 router.get('/', async (req: Request, res: Response) => {
   const userId = req.user!.userId;
   try {
+    // Everything not cleared (read or not) — notifications stay until the user clears them.
     const rows = await sql`
       SELECT * FROM notifications
-      WHERE user_id = ${userId}
+      WHERE user_id = ${userId} AND cleared_at IS NULL
       ORDER BY created_at DESC
-      LIMIT 50
+      LIMIT 60
     `;
     res.json(rows.map(r => ({
       id: r.id,
@@ -23,6 +24,7 @@ router.get('/', async (req: Request, res: Response) => {
       entityType: r.entity_type,
       entityId: r.entity_id,
       read: r.read,
+      link: r.link ?? '',
       createdAt: r.created_at,
     })));
   } catch (e: any) {
@@ -39,6 +41,22 @@ router.patch('/read-all', async (req: Request, res: Response) => {
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
+});
+
+// PATCH /notifications/clear-all — remove them all from the bell
+router.patch('/clear-all', async (req: Request, res: Response) => {
+  try {
+    await sql`UPDATE notifications SET cleared_at = NOW(), read = true WHERE user_id = ${req.user!.userId} AND cleared_at IS NULL`;
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// PATCH /notifications/:id/clear — remove one from the bell
+router.patch('/:id/clear', async (req: Request, res: Response) => {
+  try {
+    await sql`UPDATE notifications SET cleared_at = NOW(), read = true WHERE id = ${Number(req.params.id)} AND user_id = ${req.user!.userId}`;
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 // PATCH /notifications/:id/read — mark one as read

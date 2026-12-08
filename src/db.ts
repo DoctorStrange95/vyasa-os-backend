@@ -876,6 +876,9 @@ export async function runMigrations() {
     )
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read, created_at DESC)`;
+  // Notifications stay in the bell until cleared; link = where tapping one goes.
+  await sql`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS link TEXT`;
 
   // Soft delete for patients. A hard DELETE kept no memory of the deletion, so
   // a device still holding a queued save simply re-created the patient (seen in
