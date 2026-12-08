@@ -981,6 +981,13 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_partner ON partner_orders(partner_id, created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_patient ON partner_orders(patient_record_id)`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS picked JSONB`;
+  // Compare quotes: one prescription sent to up to 3 pharmacies / labs at once
+  // shares a group_id; confirming one closes the others ('not_chosen').
+  // quote_items: what the business has, one true/false per line of the order.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_id TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_size INTEGER`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quote_items JSONB`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_group ON partner_orders(group_id) WHERE group_id IS NOT NULL`;
   // A pharmacy's stock: medicines, their batches (expiry, quantity, prices)
   // and a log of every change, so the count on the shelf can be explained.
   await sql`

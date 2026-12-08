@@ -364,13 +364,14 @@ export function prescriptionReleasedEmail(d: { patientName: string; doctorName: 
 }
 
 /** A patient sent a prescription (pharmacy) or tests (lab) to this business. */
-export function newPartnerOrderEmail(d: { partnerName: string; kind: 'pharmacy' | 'lab'; patientName: string; count: number; fulfilment: string }): { subject: string; html: string } {
+export function newPartnerOrderEmail(d: { partnerName: string; kind: 'pharmacy' | 'lab'; patientName: string; count: number; fulfilment: string; comparing?: number }): { subject: string; html: string } {
   const what = d.kind === 'pharmacy' ? `${d.count} medicine${d.count === 1 ? '' : 's'}` : `${d.count} test${d.count === 1 ? '' : 's'}`;
   return {
     subject: `New ${d.kind === 'pharmacy' ? 'prescription' : 'test booking'} from ${d.patientName} — ${what}`,
     html: layout(d.kind === 'pharmacy' ? 'New prescription order' : 'New test booking', `
       <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.partnerName)}, <b>${escapeHtml(d.patientName)}</b> has sent you ${what}
         (${escapeHtml(d.fulfilment)}). Reply with the total price so they can confirm.</p>
+      ${d.comparing && d.comparing > 1 ? `<p style="color:#92400e;background:#fffbeb;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.6">The patient is comparing quotes from <b>${d.comparing} ${d.kind === 'pharmacy' ? 'pharmacies' : 'labs'}</b> — a quick, complete quote has the best chance.</p>` : ''}
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/partner" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open the order →</a></p>`),
   };
 }

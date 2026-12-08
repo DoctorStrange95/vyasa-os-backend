@@ -822,7 +822,7 @@ async function orderById(id: string) {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
            o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
-           o.created_at, o.updated_at, o.completed_at,
+           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.id = ${id}`;
@@ -837,6 +837,9 @@ function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') {
     address: maybeDecrypt(o.address as string | null) ?? '', phone: maybeDecrypt(o.phone as string | null) ?? '',
     quoteTotal: o.quote_total == null ? null : Number(o.quote_total), partnerNote: o.partner_note ?? '', slot: o.slot ?? '',
     hasReport: !!o.has_report, reportName: o.report_name ?? '',
+    // Compare quotes: orders sent together share a group. quoteItems: has / hasn't, per line.
+    groupId: o.group_id ?? null, groupSize: o.group_size == null ? 1 : Number(o.group_size),
+    quoteItems: Array.isArray(o.quote_items) ? o.quote_items.map((x: unknown) => x === true) : null,
     patient: { name: maybeDecrypt(o.patient_name as string | null) ?? '', age: o.patient_age ?? null, sex: o.patient_sex ?? '' },
     partner: { id: Number(o.partner_id), name: o.partner_name ?? '', phone: o.partner_phone ?? '', address: o.partner_address ?? '', city: o.partner_city ?? '', hours: o.partner_hours ?? '' },
     // The pharmacy works from the prescription itself, exactly as the doctor printed it.
@@ -905,14 +908,23 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   const tests = splitTests(rec.investigation);
   if (kind === 'pharmacy' && !rec.drugs.length) fail('This prescription has no medicines');
   if (kind === 'lab' && !tests.length) fail('The doctor did not write any tests on this prescription');
-  const [p] = await sql`
+  // One business, or up to 3 to compare quotes (partnerIds).
+  const many = Array.isArray(b.partnerIds);
+  const ids = [...new Set((many ? b.partnerIds : [b.partnerId]).map((x: unknown) => Number(x)).filter((n: number) => Number.isInteger(n) && n > 0))] as number[];
+  if (!ids.length) fail(`Choose a ${kind}`);
+  if (ids.length > 3) fail(`Choose up to 3 ${kind === 'pharmacy' ? 'pharmacies' : 'labs'}`);
+  const partners = await sql`
     SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ${Number(b.partnerId) || 0} AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status = 'approved'`;
-  if (!p) { res.status(404).json({ error: `That ${kind} is not available on Vyasa` }); return; }
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status = 'approved'`;
+  if (partners.length !== ids.length) {
+    res.status(404).json({ error: ids.length > 1 ? `One of those ${kind === 'pharmacy' ? 'pharmacies' : 'labs'} is not available on Vyasa any more — choose again` : `That ${kind} is not available on Vyasa` });
+    return;
+  }
   const fulfilment = str(b.fulfilment, 20);
   if (!FULFIL[kind].includes(fulfilment)) fail('Choose how you want it');
   const atHome = fulfilment === 'delivery' || fulfilment === 'home_collection';
-  if (atHome && !p.home_service) fail(`${p.name} does not offer ${FULFIL_LABEL[fulfilment]}`);
+  const noHome = partners.find(p => !p.home_service);
+  if (atHome && noHome) fail(`${noHome.name} does not offer ${FULFIL_LABEL[fulfilment]}`);
   const address = str(b.address, 300);
   if (atHome && address.length < 8) fail('Enter the full address');
   const phone = digits(b.phone).slice(-10);
@@ -924,33 +936,40 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
     ? 'These medicines are already ordered. Cancel that order first to send them elsewhere.'
     : 'These tests are already booked. Cancel that booking first to send them elsewhere.');
 
-  const labTests = Array.isArray(p.tests) ? p.tests : [];
-  const items = kind === 'pharmacy'
+  const medicines = kind === 'pharmacy'
     ? rec.drugs.map((d: Record<string, any>) => ({
         drug: d.drug ?? '', form: d.form ?? '', strength: d.strength ?? '', dose: d.dose ?? '', route: d.route ?? '',
         frequency: d.frequency ?? '', duration: d.duration ?? '', instructions: d.instructions ?? '',
       }))
-    : matchTests(tests, labTests).map(m => ({ name: m.requested, labTest: m.name, price: m.price }));
+    : [];
   const rx = kind === 'pharmacy'
     ? { visit: rec, issuer: (await issuersFor([Number(v.doctor_id)]))[String(v.doctor_id)] ?? null }
     : null;
-  const id = `po-${randomUUID()}`;
-  await sql`
+  const groupId = ids.length > 1 ? `pg-${randomUUID()}` : null;
+  const made = partners.map(p => ({
+    p, id: `po-${randomUUID()}`,
+    // Each lab with its own list prices for the tests.
+    items: kind === 'pharmacy' ? medicines : matchTests(tests, Array.isArray(p.tests) ? p.tests : []).map(m => ({ name: m.requested, labTest: m.name, price: m.price })),
+  }));
+  await sql.transaction(made.map(({ p, id, items }) => sql`
     INSERT INTO partner_orders (id, kind, account_id, profile_id, partner_id, visit_id, patient_record_id, clinic_id, doctor_id, doctor_name,
-      visit_date, patient_name, patient_age, patient_sex, phone, address, fulfilment, note, items, rx)
+      visit_date, patient_name, patient_age, patient_sex, phone, address, fulfilment, note, items, rx, group_id, group_size)
     VALUES (${id}, ${kind}, ${me}, ${v.profile_id ?? null}, ${Number(p.user_id)}, ${v.id}, ${v.patient_id}, ${v.clinic_id ?? null},
       ${v.doctor_id ?? null}, ${v.doctor_name ?? null}, ${v.date ?? null}, ${maybeEncrypt(rec.patient.name || null)},
       ${rec.patient.age == null ? null : Number(rec.patient.age) || null}, ${rec.patient.gender || null},
       ${maybeEncrypt(phone)}, ${maybeEncrypt(address || null)}, ${fulfilment}, ${str(b.note, 300) || null},
-      ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb)`;
-  notifyUser(Number(p.user_id), 'partner_order', { id, kind });
-  try {
-    if (p.email) {
-      const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: rec.patient.name || 'A patient', count: items.length, fulfilment: FULFIL_LABEL[fulfilment] });
-      sendMail(p.email as string, m.subject, m.html);
-    }
-  } catch (e) { console.error('[order email]', e); }
-  res.status(201).json(orderToApi((await orderById(id))!, 'patient'));
+      ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb, ${groupId}, ${groupId ? ids.length : null})`));
+  for (const { p, id, items } of made) {
+    notifyUser(Number(p.user_id), 'partner_order', { id, kind });
+    try {
+      if (p.email) {
+        const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: rec.patient.name || 'A patient', count: items.length, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });
+        sendMail(p.email as string, m.subject, m.html);
+      }
+    } catch (e) { console.error('[order email]', e); }
+  }
+  const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
+  res.status(201).json(many ? { orders: out } : out[0]);
 }));
 
 router.get('/orders', requireAuth, handle(async (req, res) => {
@@ -958,7 +977,7 @@ router.get('/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
-           (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.account_id = ${req.user!.userId}
@@ -966,14 +985,28 @@ router.get('/orders', requireAuth, handle(async (req, res) => {
   res.json(rows.map(o => orderToApi(o, 'patient')));
 }));
 
+const CHOSEN = ['confirmed', 'ready', 'out_for_delivery', 'sample_collected', 'completed'];
 router.post('/orders/:id/confirm', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
-  const [o] = await sql`
-    UPDATE partner_orders SET status = 'confirmed', updated_at = NOW()
-    WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND status = 'quoted' RETURNING partner_id`;
-  if (!o) { res.status(409).json({ error: 'This order can no longer be confirmed' }); return; }
-  notifyUser(Number(o.partner_id), 'partner_order', { id: req.params.id });
-  res.json(orderToApi((await orderById(req.params.id))!, 'patient'));
+  const id = String(req.params.id), me = req.user!.userId;
+  // Confirm this quote — unless another in its comparison was already confirmed —
+  // and close the others in one go: they're told the patient chose elsewhere.
+  const [mine, others] = await sql.transaction([
+    sql`
+      UPDATE partner_orders o SET status = 'confirmed', updated_at = NOW()
+      WHERE o.id = ${id} AND o.account_id = ${me} AND o.status = 'quoted'
+        AND NOT EXISTS (SELECT 1 FROM partner_orders x WHERE o.group_id IS NOT NULL AND x.group_id = o.group_id AND x.id <> o.id AND x.status = ANY(${CHOSEN}::text[]))
+      RETURNING partner_id`,
+    sql`
+      UPDATE partner_orders s SET status = 'not_chosen', updated_at = NOW()
+      WHERE s.group_id = (SELECT c.group_id FROM partner_orders c WHERE c.id = ${id} AND c.account_id = ${me} AND c.status = 'confirmed')
+        AND s.id <> ${id} AND s.status IN ('sent', 'quoted')
+      RETURNING id, partner_id`,
+  ]) as Record<string, any>[][];
+  if (!mine.length) { res.status(409).json({ error: 'This order can no longer be confirmed' }); return; }
+  notifyUser(Number(mine[0].partner_id), 'partner_order', { id });
+  for (const s of others) notifyUser(Number(s.partner_id), 'partner_order', { id: s.id });
+  res.json(orderToApi((await orderById(id))!, 'patient'));
 }));
 
 router.post('/orders/:id/cancel', requireAuth, handle(async (req, res) => {
@@ -999,7 +1032,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
-           (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.partner_id = ${req.user!.userId}
@@ -1016,24 +1049,33 @@ async function myOrder(req: Request, res: Response) {
 router.post('/partner/orders/:id/respond', requireAuth, handle(async (req, res) => {
   if (!partnerOnly(req, res)) return;
   const o = await myOrder(req, res); if (!o) return;
+  if (o.status === 'not_chosen') fail('The patient went with another quote for this prescription');
   if (!['sent', 'quoted'].includes(o.status)) fail('This order has already moved on');
   const note = str(req.body?.note, 300);
+  const comparing = Number(o.group_size) > 1;
   if (req.body?.action === 'decline') {
     await sql`UPDATE partner_orders SET status = 'declined', partner_note = ${note || null}, updated_at = NOW() WHERE id = ${o.id} AND status = ${o.status}`;
     const n = (await orderById(o.id))!;
     await tellPatient(n, o.kind === 'pharmacy' ? 'could not take your order' : 'could not take your test booking',
-      `${o.partner_name} can't take this order${note ? `: “${note}”` : ''}. You can send it to another ${o.kind} from My orders.`);
+      `${o.partner_name} can't take this order${note ? `: “${note}”` : ''}. ${comparing ? 'The other quotes you asked for are still coming.' : `You can send it to another ${o.kind} from My orders.`}`);
     res.json(orderToApi(n, 'partner')); return;
   }
   const total = Math.round(Number(req.body?.total));
   if (!Number.isFinite(total) || total < 0 || total > 1_000_000) fail('Enter the total price in rupees');
   const slot = o.kind === 'lab' ? str(req.body?.slot, 80) : '';
+  // What they have: one true/false per line (all available if not given).
+  const lines = Array.isArray(o.items) ? o.items.length : 0;
+  const has = Array.isArray(req.body?.available) && req.body.available.length === lines
+    ? (req.body.available as unknown[]).map(x => x !== false) : null;
+  if (has && !has.some(Boolean)) fail('Nothing available? Use “Can’t take it” instead');
   await sql`
-    UPDATE partner_orders SET status = 'quoted', quote_total = ${total}, partner_note = ${note || null}, slot = ${slot || null}, updated_at = NOW()
+    UPDATE partner_orders SET status = 'quoted', quote_total = ${total}, partner_note = ${note || null}, slot = ${slot || null},
+      quote_items = ${has ? JSON.stringify(has) : null}::jsonb, updated_at = NOW()
     WHERE id = ${o.id} AND status = ${o.status}`;
   const n = (await orderById(o.id))!;
-  await tellPatient(n, 'replied with a price — please confirm',
-    `${o.partner_name} can ${o.kind === 'pharmacy' ? 'supply your medicines' : 'do your tests'} for ₹${total}${slot ? `, ${slot}` : ''}${note ? ` (“${note}”)` : ''}. Open Vyasa to confirm.`);
+  const missing = has ? has.filter(x => !x).length : 0;
+  await tellPatient(n, comparing ? 'sent a quote — compare and confirm' : 'replied with a price — please confirm',
+    `${o.partner_name} can ${o.kind === 'pharmacy' ? 'supply your medicines' : 'do your tests'} for ₹${total}${missing ? ` (${lines - missing} of ${lines} available)` : ''}${slot ? `, ${slot}` : ''}${note ? ` (“${note}”)` : ''}. Open Vyasa to ${comparing ? 'compare quotes and ' : ''}confirm.`);
   res.json(orderToApi(n, 'partner'));
 }));
 

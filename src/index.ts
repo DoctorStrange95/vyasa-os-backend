@@ -309,13 +309,21 @@ app.get('/partner-orders', requireAuth, async (req, res) => {
   const patientId = typeof req.query.patientId === 'string' ? req.query.patientId : '';
   if (!patientId) { res.json([]); return; }
   try {
+    // A prescription sent to several pharmacies to compare quotes shows once:
+    // the one the patient chose, else the best reply so far.
     const rows = await sql`
-      SELECT o.id, o.kind, o.status, o.fulfilment, o.items, o.quote_total, o.created_at, o.updated_at, o.completed_at,
-             (o.report_data_url IS NOT NULL) AS has_report, p.name AS partner_name, p.phone AS partner_phone
-      FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
-      WHERE o.patient_record_id = ${patientId}
-        AND (o.doctor_id = ${userId} OR o.clinic_id IN (SELECT visible_clinics(${userId}::int)))
-      ORDER BY o.created_at DESC LIMIT 50`;
+      SELECT * FROM (
+        SELECT DISTINCT ON (COALESCE(o.group_id, o.id))
+               o.id, o.kind, o.status, o.fulfilment, o.items, o.quote_total, o.created_at, o.updated_at, o.completed_at,
+               (o.report_data_url IS NOT NULL) AS has_report, p.name AS partner_name, p.phone AS partner_phone
+        FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+        WHERE o.patient_record_id = ${patientId} AND o.status <> 'not_chosen'
+          AND (o.doctor_id = ${userId} OR o.clinic_id IN (SELECT visible_clinics(${userId}::int)))
+        ORDER BY COALESCE(o.group_id, o.id),
+                 (o.status IN ('confirmed', 'ready', 'out_for_delivery', 'sample_collected', 'completed')) DESC,
+                 (o.status = 'quoted') DESC, (o.status = 'sent') DESC, o.created_at
+      ) t
+      ORDER BY t.created_at DESC LIMIT 50`;
     res.json(rows.map(o => ({
       id: o.id, kind: o.kind, status: o.status, fulfilment: o.fulfilment, itemCount: Array.isArray(o.items) ? o.items.length : 0,
       items: (Array.isArray(o.items) ? o.items : []).map((i: Record<string, unknown>) => String(i.drug ?? i.name ?? '')).filter(Boolean),
