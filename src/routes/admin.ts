@@ -304,6 +304,62 @@ router.get('/stats', async (_req: Request, res: Response) => {
   res.json({ users, patients, visits, bookings, logins });
 });
 
+// ─── Patient sign-ups (patient app accounts) ─────────────────────────────────
+// How many patients are joining, per day (India time), what they go on to do,
+// where they are, and the latest ones. Plain inline SQL (Neon can't nest sql``).
+router.get('/patient-enrolment', async (req: Request, res: Response) => {
+  const days = [7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+  try {
+    const [t] = await sql`
+      SELECT
+        COUNT(*)::int AS accounts,
+        COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date)::int AS today,
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::int AS last7,
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS last30,
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '60 days' AND created_at <= NOW() - INTERVAL '30 days')::int AS prev30
+      FROM users WHERE role = 'patient'`;
+    const [pr] = await sql`
+      SELECT COUNT(*)::int AS profiles, COUNT(*) FILTER (WHERE relation <> 'self')::int AS family
+      FROM patient_profiles p JOIN users u ON u.id = p.account_id AND u.role = 'patient'`;
+    const byDay = await sql`
+      WITH d AS (SELECT generate_series((NOW() AT TIME ZONE 'Asia/Kolkata')::date - ${days - 1}::int, (NOW() AT TIME ZONE 'Asia/Kolkata')::date, '1 day')::date AS day)
+      SELECT d.day::text AS day,
+        (SELECT COUNT(*)::int FROM users u WHERE u.role = 'patient' AND (u.created_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS joined
+      FROM d ORDER BY d.day`;
+    // What accounts went on to do (ever).
+    const [act] = await sql`
+      SELECT
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM booking_requests b WHERE b.account_id = u.id)
+                            OR EXISTS (SELECT 1 FROM care_requests c WHERE c.account_id = u.id))::int AS booked,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM booking_requests b WHERE b.account_id = u.id AND b.status = 'confirmed'))::int AS confirmed,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM patient_links pl JOIN visits v ON v.patient_id = pl.patient_id
+                                        WHERE pl.account_id = u.id AND v.voided_at IS NULL))::int AS prescribed,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM partner_orders o WHERE o.account_id = u.id))::int AS ordered
+      FROM users u WHERE u.role = 'patient'`;
+    const cities = await sql`
+      SELECT INITCAP(LOWER(TRIM(city))) AS city, COUNT(*)::int AS n FROM users
+      WHERE role = 'patient' AND COALESCE(TRIM(city), '') <> ''
+      GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 8`;
+    const [noCity] = await sql`SELECT COUNT(*)::int AS n FROM users WHERE role = 'patient' AND COALESCE(TRIM(city), '') = ''`;
+    const recent = await sql`
+      SELECT u.id, u.name, u.city, u.created_at,
+        (SELECT COUNT(*)::int FROM patient_profiles p WHERE p.account_id = u.id) AS profiles,
+        (EXISTS (SELECT 1 FROM booking_requests b WHERE b.account_id = u.id) OR EXISTS (SELECT 1 FROM care_requests c WHERE c.account_id = u.id)) AS booked
+      FROM users u WHERE u.role = 'patient' ORDER BY u.created_at DESC LIMIT 20`;
+    res.json({
+      days,
+      totals: { ...t, profiles: pr.profiles, family: pr.family },
+      byDay: byDay.map(r => ({ day: r.day, joined: r.joined })),
+      activity: act,
+      cities: cities.map(c => ({ city: c.city as string, count: c.n as number })), noCity: noCity.n,
+      recent: recent.map(r => ({ id: r.id, name: r.name ?? '', city: r.city ?? '', joinedAt: r.created_at, profiles: r.profiles, booked: !!r.booked })),
+    });
+  } catch (e: any) {
+    console.error('[patient-enrolment]', e);
+    res.status(500).json({ error: 'Could not load patient sign-ups' });
+  }
+});
+
 // ─── Audit log (superadmin) ───────────────────────────────────────────────────
 
 router.get('/audit', async (req: Request, res: Response) => {
