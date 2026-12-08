@@ -22,7 +22,7 @@ const roleGroup = (role: string): RoleGroup =>
   role === 'patient' ? 'patient' : role === 'pharmacy' ? 'pharmacy' : role === 'lab' ? 'lab'
   : role === 'doctor' || role === 'clinic_admin' ? 'doctor' : 'staff';
 
-interface Person {
+export interface Person {
   id: number; name: string; email: string; phone: string; role: string; group: RoleGroup; city: string; state: string; specialty: string;
   business: string; status: string; joinedAt: string; approvedAt: string | null; lastLogin: string | null; logins: number;
   stage: 'pending' | 'blocked' | 'new' | 'active' | 'loyal' | 'inactive';
@@ -31,7 +31,7 @@ interface Person {
   tags: string[]; openFollowups: number; dueFollowups: number; notes: number;
 }
 
-async function loadPeople(): Promise<Person[]> {
+export async function loadPeople(): Promise<Person[]> {
   const rows = await sql`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.city, u.state, u.specialty, u.approval_status, u.created_at, u.approved_at,
       ls.last_login, ls.logins, pa.name AS business, pa.city AS business_city,
@@ -107,7 +107,7 @@ const SEGMENTS: { key: string; label: string; hint: string; test: (p: Person) =>
   { key: 'loyal', label: 'Loyal users', hint: 'Active and using Vyasa a lot', test: p => p.stage === 'loyal' },
 ];
 
-function filterPeople(all: Person[], q: Record<string, unknown>) {
+export function filterPeople(all: Person[], q: Record<string, unknown>) {
   const seg = SEGMENTS.find(s => s.key === str(q.segment, 40)) ?? SEGMENTS[0];
   const role = str(q.role, 20) as RoleGroup | '';
   const tag = str(q.tag, 40).toLowerCase();

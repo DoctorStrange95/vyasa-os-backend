@@ -926,6 +926,27 @@ function partnerOnly(req: Request, res: Response): boolean {
   return false;
 }
 
+// ─── Notifications for patients, pharmacies and labs (their bell) ────────────
+// Same notifications table as clinic staff; portal accounts reach it here.
+router.get('/notifications', requireAuth, handle(async (req, res) => {
+  const rows = await sql`
+    SELECT id, type, title, message, link, read, created_at FROM notifications
+    WHERE user_id = ${req.user!.userId} AND cleared_at IS NULL ORDER BY created_at DESC LIMIT 50`;
+  res.json(rows.map(r => ({ id: Number(r.id), type: r.type, title: r.title, message: r.message, link: r.link ?? '', read: !!r.read, createdAt: r.created_at })));
+}));
+router.patch('/notifications/read-all', requireAuth, handle(async (req, res) => {
+  await sql`UPDATE notifications SET read = true WHERE user_id = ${req.user!.userId} AND read = false`;
+  res.json({ ok: true });
+}));
+router.patch('/notifications/clear-all', requireAuth, handle(async (req, res) => {
+  await sql`UPDATE notifications SET cleared_at = NOW(), read = true WHERE user_id = ${req.user!.userId} AND cleared_at IS NULL`;
+  res.json({ ok: true });
+}));
+router.patch('/notifications/:id/clear', requireAuth, handle(async (req, res) => {
+  await sql`UPDATE notifications SET cleared_at = NOW(), read = true WHERE id = ${Number(req.params.id)} AND user_id = ${req.user!.userId}`;
+  res.json({ ok: true });
+}));
+
 /** "Notify me": none near the patient yet — email them when one is approved nearby. */
 router.post('/waitlist', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;

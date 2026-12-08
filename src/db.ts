@@ -1037,6 +1037,31 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_crm_followups_open ON crm_followups(due_date) WHERE done_at IS NULL`;
+  // CRM campaigns (email / in-app) and who they went to; unsubscribes.
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out_at TIMESTAMPTZ`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS crm_campaigns (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      channel TEXT NOT NULL DEFAULT 'email' CHECK (channel IN ('email', 'inapp', 'both')),
+      subject TEXT, body TEXT NOT NULL DEFAULT '', cta_label TEXT, cta_url TEXT,
+      audience JSONB NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'scheduled', 'sending', 'sent', 'cancelled')),
+      scheduled_at TIMESTAMPTZ, started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ,
+      recipients INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS crm_campaign_recipients (
+      campaign_id INTEGER NOT NULL REFERENCES crm_campaigns(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT, name TEXT,
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'skipped')),
+      error TEXT, sent_at TIMESTAMPTZ, opened_at TIMESTAMPTZ, clicked_at TIMESTAMPTZ,
+      PRIMARY KEY (campaign_id, user_id)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_crm_recipients_queued ON crm_campaign_recipients(campaign_id) WHERE status = 'queued'`;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.

@@ -40,7 +40,7 @@ function parseFrom(): { name?: string; email: string } {
   return m ? { name: m[1].trim().replace(/^"|"$/g, ''), email: m[2].trim() } : { email: FROM.trim() };
 }
 
-async function sendViaBrevoApi(to: string, subject: string, html: string, cc: string[] = []): Promise<void> {
+async function sendViaBrevoApi(to: string, subject: string, html: string, cc: string[] = [], headers: Record<string, string> = {}): Promise<void> {
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'api-key': BREVO_KEY!, 'content-type': 'application/json', accept: 'application/json' },
@@ -50,6 +50,7 @@ async function sendViaBrevoApi(to: string, subject: string, html: string, cc: st
       ...(cc.length ? { cc: cc.map(email => ({ email })) } : {}),
       subject,
       htmlContent: html,
+      ...(Object.keys(headers).length ? { headers } : {}),
     }),
   });
   if (!res.ok) throw new Error(`Brevo API ${res.status}: ${await res.text()}`);
@@ -93,7 +94,28 @@ export function sendMail(to: string, subject: string, html: string, cc: string[]
     .catch(err => console.error(`✉️  FAILED "${subject}" → ${to}:`, err.message));
 }
 
-function escapeHtml(value: string): string {
+/**
+ * Send one email and wait for the result (throws if it could not be sent).
+ * Used where each send is tracked — campaigns. Transactional mail keeps using
+ * sendMail (fire-and-forget).
+ */
+export async function sendMailNow(to: string, subject: string, html: string, headers: Record<string, string> = {}): Promise<void> {
+  if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], headers);
+  if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, headers }); return; }
+  throw new Error('Email is not set up on the server');
+}
+
+/** A campaign email: the message, an optional button, the unsubscribe line and an open pixel. */
+export function campaignEmail(d: { title: string; bodyHtml: string; ctaLabel?: string; ctaUrl?: string; unsubscribeUrl: string; pixelUrl: string }): string {
+  const button = d.ctaLabel && d.ctaUrl
+    ? `<p style="margin:24px 0"><a href="${d.ctaUrl}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">${escapeHtml(d.ctaLabel)}</a></p>` : '';
+  return layout(d.title, `${d.bodyHtml}${button}
+    <p style="color:#94a3b8;font-size:11px;line-height:1.6;margin-top:28px">You're receiving this because you have an account on Vyasa.
+      <a href="${d.unsubscribeUrl}" style="color:#94a3b8">Unsubscribe from updates</a> — you'll still get messages about your bookings and orders.</p>
+    <img src="${d.pixelUrl}" width="1" height="1" alt="" style="display:block;border:0;width:1px;height:1px" />`);
+}
+
+export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[char]!));

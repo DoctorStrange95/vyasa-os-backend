@@ -25,6 +25,7 @@ import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
 import crmRouter from './routes/crm';
+import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
 import partnerAnalyticsRouter from './routes/partnerAnalytics';
@@ -292,7 +293,9 @@ app.use('/vitals', vitalsRouter);
 app.use('/appointments', appointmentsRouter);
 app.use('/clinics', clinicsRouter);
 app.use('/chat', chatRouter);
+app.use('/admin/crm/campaigns', crmCampaigns);
 app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
+app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);
 app.use('/staff', staffRouter);
 app.use('/public/partner-applications', partnerApplicationLimiter);
@@ -816,6 +819,7 @@ const PORT = Number(process.env.PORT ?? 3001);
 
 async function start() {
   await runMigrations();
+  void startCampaignWorker().catch(e => console.error('[campaign worker start]', e));
   try {
     const n = await backfillMissingMrns();
     if (n) console.log(`🪪 Gave ${n} patient(s) without an MRN one`);

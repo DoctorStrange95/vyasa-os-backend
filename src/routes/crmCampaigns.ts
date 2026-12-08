@@ -1,0 +1,314 @@
+import { Router, Request, Response } from 'express';
+import { createHmac } from 'crypto';
+import sql from '../db';
+import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { loadPeople, filterPeople, type Person } from './crm';
+import { campaignEmail, escapeHtml, sendMailNow } from '../lib/mailer';
+import { notifyUser } from '../lib/realtime';
+
+// Campaigns: a message (email, in-app notification, or both) to a segment of
+// people. Emails go out in the background, at most CRM_DAILY_EMAIL_CAP a day
+// (default 250 — inside Brevo's free 300/day, leaving room for booking mail);
+// bigger campaigns carry on the next day. Opens, clicks and unsubscribes are
+// tracked per person. People who unsubscribed never get campaign messages
+// (important messages about their own bookings and orders are separate).
+
+export const campaigns = Router();
+campaigns.use(requireAuth);
+campaigns.use(requireSuperAdmin);
+export const tracking = Router(); // public: /t/…
+
+const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const API = () => (process.env.PUBLIC_API_URL || 'https://vyasa-os-backend.onrender.com').replace(/\/$/, '');
+const CAP = () => Math.max(1, Number(process.env.CRM_DAILY_EMAIL_CAP) || 250);
+
+// Signed per-person token for tracking links (no guessing other people's links).
+const sign = (v: string) => createHmac('sha256', process.env.JWT_SECRET || 'vyasa').update(v).digest('base64url').slice(0, 22);
+const tokenFor = (cid: number, uid: number) => `${cid}.${uid}.${sign(`${cid}.${uid}`)}`;
+function readToken(t: string): { cid: number; uid: number } | null {
+  const m = /^(\d+)\.(\d+)\.([\w-]{22})$/.exec(t);
+  if (!m || sign(`${m[1]}.${m[2]}`) !== m[3]) return null;
+  return { cid: Number(m[1]), uid: Number(m[2]) };
+}
+
+type Audience = { segment?: string; role?: string; tag?: string; city?: string; stage?: string; q?: string };
+function audienceOf(v: unknown): Audience {
+  const a = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  return { segment: str(a.segment, 40) || 'all', role: str(a.role, 20), tag: str(a.tag, 40), city: str(a.city, 60), stage: str(a.stage, 20), q: str(a.q, 80) };
+}
+async function optedOut(): Promise<Set<number>> {
+  return new Set((await sql`SELECT id FROM users WHERE marketing_opt_out_at IS NOT NULL`).map(r => Number(r.id)));
+}
+/** Who a campaign reaches: the segment, minus blocked accounts and people who unsubscribed. */
+async function audiencePeople(a: Audience, channel: string): Promise<{ people: Person[]; skippedOptOut: number; skippedNoEmail: number }> {
+  const out = await optedOut();
+  const base = filterPeople(await loadPeople(), a as Record<string, unknown>).filter(p => p.stage !== 'blocked');
+  const notOut = base.filter(p => !out.has(p.id));
+  const people = channel === 'email' ? notOut.filter(p => /@/.test(p.email)) : notOut;
+  return { people, skippedOptOut: base.length - notOut.length, skippedNoEmail: notOut.length - people.length };
+}
+
+/** {name} {first_name} {city} → the person's own. */
+function personalise(text: string, p: { name: string; city?: string }) {
+  const bare = p.name.replace(/^\s*(dr\.?\s+)+/i, '').trim();
+  const first = bare.split(/\s+/)[0] || 'there';
+  return text.replace(/\{\s*name\s*\}/gi, p.name || 'there').replace(/\{\s*first_name\s*\}/gi, first).replace(/\{\s*city\s*\}/gi, p.city || 'your city');
+}
+/** Plain text with blank lines → email paragraphs (escaped). */
+const paragraphs = (t: string) => t.split(/\n{2,}/).map(par =>
+  `<p style="color:#334155;font-size:14px;line-height:1.7;margin:0 0 12px">${escapeHtml(par).replace(/\n/g, '<br/>')}</p>`).join('');
+
+function campaignToApi(c: Record<string, any>) {
+  return {
+    id: Number(c.id), name: c.name, channel: c.channel, subject: c.subject ?? '', body: c.body ?? '', ctaLabel: c.cta_label ?? '', ctaUrl: c.cta_url ?? '',
+    audience: c.audience ?? {}, status: c.status, scheduledAt: c.scheduled_at ?? null, createdAt: c.created_at, startedAt: c.started_at ?? null, finishedAt: c.finished_at ?? null,
+    stats: {
+      recipients: Number(c.recipients ?? 0), sent: Number(c.n_sent ?? 0), failed: Number(c.n_failed ?? 0), queued: Number(c.n_queued ?? 0),
+      opened: Number(c.n_opened ?? 0), clicked: Number(c.n_clicked ?? 0), unsubscribed: Number(c.n_unsub ?? 0),
+    },
+  };
+}
+async function campaignById(id: number) {
+  const [c] = await sql`
+    SELECT c.*,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'sent')::int AS n_sent,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'failed')::int AS n_failed,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.status IN ('queued', 'sending'))::int AS n_queued,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.opened_at IS NOT NULL)::int AS n_opened,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.clicked_at IS NOT NULL)::int AS n_clicked,
+      (SELECT COUNT(*) FROM crm_campaign_recipients r JOIN users u ON u.id = r.user_id
+        WHERE r.campaign_id = c.id AND u.marketing_opt_out_at IS NOT NULL AND u.marketing_opt_out_at >= c.started_at)::int AS n_unsub
+    FROM crm_campaigns c WHERE c.id = ${id}`;
+  return c ?? null;
+}
+function fields(b: Record<string, unknown>) {
+  const channel = ['email', 'inapp', 'both'].includes(str(b.channel, 10)) ? str(b.channel, 10) : 'email';
+  const ctaUrl = str(b.ctaUrl, 500);
+  if (ctaUrl && !/^https:\/\//.test(ctaUrl)) throw new Error('The button link must start with https://');
+  return {
+    name: str(b.name, 120) || 'Untitled campaign', channel, subject: str(b.subject, 200), body: str(b.body, 5000),
+    cta_label: str(b.ctaLabel, 60) || null, cta_url: ctaUrl || null, audience: JSON.stringify(audienceOf(b.audience)),
+  };
+}
+
+// ─── Admin ───────────────────────────────────────────────────────────────────
+campaigns.get('/', async (_req, res) => {
+  try {
+    const rows = await sql`SELECT id FROM crm_campaigns ORDER BY created_at DESC LIMIT 100`;
+    const list = [];
+    for (const r of rows) list.push(campaignToApi((await campaignById(Number(r.id)))!));
+    const [{ today }] = await sql`
+      SELECT COUNT(*)::int AS today FROM crm_campaign_recipients r JOIN crm_campaigns c ON c.id = r.campaign_id
+      WHERE r.status = 'sent' AND c.channel IN ('email', 'both') AND (r.sent_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
+    const [{ out }] = await sql`SELECT COUNT(*)::int AS out FROM users WHERE marketing_opt_out_at IS NOT NULL`;
+    res.json({ campaigns: list, dailyCap: CAP(), sentToday: today, unsubscribed: out });
+  } catch (e) { console.error('[campaigns]', e); res.status(500).json({ error: 'Could not load campaigns' }); }
+});
+
+campaigns.post('/audience', async (req, res) => {
+  try {
+    const channel = str(req.body?.channel, 10) || 'email';
+    const { people, skippedOptOut, skippedNoEmail } = await audiencePeople(audienceOf(req.body?.audience), channel);
+    res.json({ count: people.length, skippedOptOut, skippedNoEmail, sample: people.slice(0, 6).map(p => ({ id: p.id, name: p.name, role: p.role, city: p.city })) });
+  } catch (e) { console.error('[campaign audience]', e); res.status(500).json({ error: 'Could not count the audience' }); }
+});
+
+campaigns.get('/:id', async (req, res) => {
+  try {
+    const c = await campaignById(Number(req.params.id));
+    if (!c) { res.status(404).json({ error: 'Not found' }); return; }
+    const recipients = await sql`
+      SELECT r.user_id, r.name, r.email, r.status, r.error, r.sent_at, r.opened_at, r.clicked_at, u.role
+      FROM crm_campaign_recipients r LEFT JOIN users u ON u.id = r.user_id
+      WHERE r.campaign_id = ${c.id} ORDER BY r.clicked_at DESC NULLS LAST, r.opened_at DESC NULLS LAST, r.name LIMIT 300`;
+    res.json({ ...campaignToApi(c), recipients: recipients.map(r => ({
+      userId: Number(r.user_id), name: r.name ?? '', email: r.email ?? '', role: r.role ?? '', status: r.status, error: r.error ?? '',
+      sentAt: r.sent_at ?? null, openedAt: r.opened_at ?? null, clickedAt: r.clicked_at ?? null })) });
+  } catch (e) { console.error('[campaign]', e); res.status(500).json({ error: 'Could not load the campaign' }); }
+});
+
+campaigns.post('/', async (req, res) => {
+  try {
+    const f = fields(req.body ?? {});
+    const [c] = await sql`
+      INSERT INTO crm_campaigns (name, channel, subject, body, cta_label, cta_url, audience, created_by)
+      VALUES (${f.name}, ${f.channel}, ${f.subject}, ${f.body}, ${f.cta_label}, ${f.cta_url}, ${f.audience}::jsonb, ${req.user!.userId}) RETURNING id`;
+    res.status(201).json(campaignToApi((await campaignById(Number(c.id)))!));
+  } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Could not save' }); }
+});
+
+campaigns.put('/:id', async (req, res) => {
+  try {
+    const f = fields(req.body ?? {});
+    const [c] = await sql`
+      UPDATE crm_campaigns SET name = ${f.name}, channel = ${f.channel}, subject = ${f.subject}, body = ${f.body}, cta_label = ${f.cta_label},
+        cta_url = ${f.cta_url}, audience = ${f.audience}::jsonb
+      WHERE id = ${Number(req.params.id)} AND status = 'draft' RETURNING id`;
+    if (!c) { res.status(409).json({ error: 'Only a draft can be changed' }); return; }
+    res.json(campaignToApi((await campaignById(Number(c.id)))!));
+  } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Could not save' }); }
+});
+
+/** Send it to yourself first, exactly as recipients will see it. */
+campaigns.post('/:id/test', async (req, res) => {
+  try {
+    const c = await campaignById(Number(req.params.id));
+    if (!c) { res.status(404).json({ error: 'Not found' }); return; }
+    const [me] = await sql`SELECT name, email, city FROM users WHERE id = ${req.user!.userId}`;
+    if (!me?.email) { res.status(400).json({ error: 'Your account has no email' }); return; }
+    const t = tokenFor(0, 0);
+    await sendMailNow(me.email as string, `[Test] ${personalise(c.subject || c.name, me as { name: string; city: string })}`, campaignEmail({
+      title: personalise(c.subject || c.name, me as { name: string; city: string }), bodyHtml: paragraphs(personalise(c.body, me as { name: string; city: string })),
+      ctaLabel: c.cta_label ?? undefined, ctaUrl: c.cta_url ?? undefined, unsubscribeUrl: `${API()}/t/u/${t}`, pixelUrl: `${API()}/t/o/${t}.gif`,
+    }));
+    res.json({ ok: true, to: me.email });
+  } catch (e) { console.error('[campaign test]', e); res.status(500).json({ error: e instanceof Error ? e.message : 'Could not send the test' }); }
+});
+
+/** Lock the audience and send now, or at a set time. */
+campaigns.post('/:id/send', async (req, res) => {
+  try {
+    const c = await campaignById(Number(req.params.id));
+    if (!c) { res.status(404).json({ error: 'Not found' }); return; }
+    if (c.status !== 'draft') { res.status(409).json({ error: 'This campaign was already sent or scheduled' }); return; }
+    if (c.channel !== 'inapp' && !String(c.subject ?? '').trim()) { res.status(400).json({ error: 'Write a subject line' }); return; }
+    if (String(c.body ?? '').trim().length < 10) { res.status(400).json({ error: 'Write the message' }); return; }
+    const at = str(req.body?.scheduledAt, 40);
+    const when = at ? new Date(at) : new Date();
+    if (Number.isNaN(when.getTime())) { res.status(400).json({ error: 'Choose a valid time' }); return; }
+    const { people } = await audiencePeople(audienceOf(c.audience), c.channel);
+    if (!people.length) { res.status(400).json({ error: 'Nobody in this audience can receive it' }); return; }
+    await sql`
+      INSERT INTO crm_campaign_recipients (campaign_id, user_id, email, name)
+      SELECT ${c.id}, x.uid, x.email, x.name FROM unnest(${people.map(p => p.id)}::int[], ${people.map(p => p.email)}::text[], ${people.map(p => p.name)}::text[]) AS x(uid, email, name)
+      ON CONFLICT DO NOTHING`;
+    await sql`UPDATE crm_campaigns SET status = 'scheduled', scheduled_at = ${when.toISOString()}, recipients = ${people.length} WHERE id = ${c.id} AND status = 'draft'`;
+    void tick();
+    res.json(campaignToApi((await campaignById(Number(c.id)))!));
+  } catch (e) { console.error('[campaign send]', e); res.status(500).json({ error: 'Could not send' }); }
+});
+
+campaigns.post('/:id/cancel', async (req, res) => {
+  try {
+    await sql`UPDATE crm_campaigns SET status = 'cancelled', finished_at = NOW() WHERE id = ${Number(req.params.id)} AND status IN ('scheduled', 'sending')`;
+    await sql`UPDATE crm_campaign_recipients SET status = 'skipped' WHERE campaign_id = ${Number(req.params.id)} AND status = 'queued'`;
+    res.json(campaignToApi((await campaignById(Number(req.params.id)))!));
+  } catch (e) { console.error('[campaign cancel]', e); res.status(500).json({ error: 'Could not cancel' }); }
+});
+
+campaigns.delete('/:id', async (req, res) => {
+  try {
+    const [c] = await sql`DELETE FROM crm_campaigns WHERE id = ${Number(req.params.id)} AND status = 'draft' RETURNING id`;
+    if (!c) { res.status(409).json({ error: 'Only a draft can be deleted' }); return; }
+    res.json({ ok: true });
+  } catch (e) { console.error('[campaign delete]', e); res.status(500).json({ error: 'Could not delete' }); }
+});
+
+// ─── Background sending ──────────────────────────────────────────────────────
+let busy = false;
+export async function tick(): Promise<void> {
+  if (busy) return;
+  busy = true;
+  try {
+    // Campaigns whose time has come: in-app notifications go out at once.
+    const starting = await sql`UPDATE crm_campaigns SET status = 'sending', started_at = NOW() WHERE status = 'scheduled' AND scheduled_at <= NOW() RETURNING *`;
+    for (const c of starting) {
+      if (c.channel === 'inapp' || c.channel === 'both') {
+        const rs = await sql`SELECT user_id FROM crm_campaign_recipients WHERE campaign_id = ${c.id}`;
+        const ids = rs.map(r => Number(r.user_id));
+        // One insert for everyone; a clickable notification goes through the click tracker.
+        const links = ids.map(uid => (c.cta_url ? `${API()}/t/c/${tokenFor(Number(c.id), uid)}` : ''));
+        await sql`
+          INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
+          SELECT x.uid, 'campaign', ${c.subject || c.name}, ${String(c.body).slice(0, 480)}, 'campaign', ${String(c.id)}, NULLIF(x.link, '')
+          FROM unnest(${ids}::int[], ${links}::text[]) AS x(uid, link)`;
+        for (const r of rs) notifyUser(Number(r.user_id), 'notification', { type: 'campaign' });
+        if (c.channel === 'inapp') await sql`UPDATE crm_campaign_recipients SET status = 'sent', sent_at = NOW() WHERE campaign_id = ${c.id}`;
+      }
+    }
+    // Emails, within today's cap.
+    const [{ today }] = await sql`
+      SELECT COUNT(*)::int AS today FROM crm_campaign_recipients r JOIN crm_campaigns c ON c.id = r.campaign_id
+      WHERE r.status = 'sent' AND c.channel IN ('email', 'both') AND (r.sent_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
+    const room = Math.min(CAP() - Number(today), 40);
+    if (room > 0) {
+      const batch = await sql`
+        UPDATE crm_campaign_recipients r SET status = 'sending'
+        WHERE (r.campaign_id, r.user_id) IN (
+          SELECT r2.campaign_id, r2.user_id FROM crm_campaign_recipients r2 JOIN crm_campaigns c2 ON c2.id = r2.campaign_id
+          WHERE r2.status = 'queued' AND c2.status = 'sending' AND c2.channel IN ('email', 'both')
+          ORDER BY r2.campaign_id, r2.user_id LIMIT ${room} FOR UPDATE OF r2 SKIP LOCKED)
+        RETURNING r.campaign_id, r.user_id, r.email, r.name`;
+      const cache = new Map<number, Record<string, any>>();
+      for (const r of batch) {
+        const cid = Number(r.campaign_id), uid = Number(r.user_id);
+        if (!cache.has(cid)) { const [c] = await sql`SELECT * FROM crm_campaigns WHERE id = ${cid}`; cache.set(cid, c); }
+        const c = cache.get(cid)!;
+        const [u] = await sql`SELECT name, city, marketing_opt_out_at FROM users WHERE id = ${uid}`;
+        if (!u || u.marketing_opt_out_at) { await sql`UPDATE crm_campaign_recipients SET status = 'skipped' WHERE campaign_id = ${cid} AND user_id = ${uid}`; continue; }
+        const t = tokenFor(cid, uid);
+        const subject = personalise(c.subject || c.name, u as { name: string; city: string });
+        try {
+          await sendMailNow(r.email as string, subject, campaignEmail({
+            title: subject, bodyHtml: paragraphs(personalise(c.body, u as { name: string; city: string })),
+            ctaLabel: c.cta_label ?? undefined, ctaUrl: c.cta_url ? `${API()}/t/c/${t}` : undefined,
+            unsubscribeUrl: `${API()}/t/u/${t}`, pixelUrl: `${API()}/t/o/${t}.gif`,
+          }), { 'List-Unsubscribe': `<${API()}/t/u/${t}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+          await sql`UPDATE crm_campaign_recipients SET status = 'sent', sent_at = NOW() WHERE campaign_id = ${cid} AND user_id = ${uid}`;
+          await sql`INSERT INTO email_logs (sent_by, recipient_id, recipient_email, recipient_name, template_name, subject)
+                    VALUES (${c.created_by ?? null}, ${uid}, ${r.email}, ${r.name ?? ''}, ${`campaign:${cid}`}, ${subject})`;
+        } catch (e) {
+          await sql`UPDATE crm_campaign_recipients SET status = 'failed', error = ${e instanceof Error ? e.message.slice(0, 300) : 'failed'} WHERE campaign_id = ${cid} AND user_id = ${uid}`;
+        }
+        await new Promise(ok => setTimeout(ok, 120));
+      }
+    }
+    await sql`
+      UPDATE crm_campaigns c SET status = 'sent', finished_at = NOW()
+      WHERE c.status = 'sending' AND NOT EXISTS (SELECT 1 FROM crm_campaign_recipients r WHERE r.campaign_id = c.id AND r.status IN ('queued', 'sending'))`;
+  } catch (e) {
+    console.error('[campaign worker]', e);
+  } finally { busy = false; }
+}
+export async function startCampaignWorker() {
+  // Anything left half-sent by a restart goes back in the queue.
+  await sql`UPDATE crm_campaign_recipients SET status = 'queued' WHERE status = 'sending'`.catch(() => {});
+  setInterval(() => { void tick(); }, 60_000);
+  void tick();
+}
+
+// ─── Public tracking: open pixel, click, unsubscribe ─────────────────────────
+const GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+tracking.get('/o/:token.gif', async (req, res) => {
+  const t = readToken(String(req.params.token));
+  if (t && t.cid) await sql`UPDATE crm_campaign_recipients SET opened_at = COALESCE(opened_at, NOW()) WHERE campaign_id = ${t.cid} AND user_id = ${t.uid}`.catch(() => {});
+  res.set({ 'Content-Type': 'image/gif', 'Cache-Control': 'no-store, max-age=0' }).send(GIF);
+});
+tracking.get('/c/:token', async (req, res) => {
+  const t = readToken(String(req.params.token));
+  // Only ever redirect to the campaign's own link (never an address from the URL).
+  const [c] = t ? await sql`SELECT cta_url FROM crm_campaigns WHERE id = ${t.cid}` : [];
+  if (t && t.cid) {
+    await sql`UPDATE crm_campaign_recipients SET clicked_at = COALESCE(clicked_at, NOW()), opened_at = COALESCE(opened_at, NOW())
+              WHERE campaign_id = ${t.cid} AND user_id = ${t.uid}`.catch(() => {});
+  }
+  res.redirect(302, (c?.cta_url as string) || 'https://app.vyasaa.com');
+});
+const page = (title: string, body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
+<style>body{font-family:Inter,Arial,sans-serif;background:#f6f7fb;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+.card{background:#fff;border-radius:18px;padding:32px;max-width:420px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}
+button{background:#0d9488;color:#fff;border:0;border-radius:10px;padding:12px 22px;font-weight:700;font-size:14px;cursor:pointer}p{color:#475569;line-height:1.6}</style></head>
+<body><div class="card">${body}</div></body></html>`;
+// A link scanner can open the page; only the button (POST) unsubscribes.
+tracking.get('/u/:token', (req, res) => {
+  const ok = !!readToken(String(req.params.token));
+  res.send(page('Unsubscribe', ok
+    ? `<h2>Stop updates from Vyasa?</h2><p>You'll still get messages about your own bookings, orders and reports.</p>
+       <form method="post"><button type="submit">Unsubscribe</button></form>`
+    : '<h2>This link is not valid</h2>'));
+});
+tracking.post('/u/:token', async (req, res) => {
+  const t = readToken(String(req.params.token));
+  if (t && t.uid) await sql`UPDATE users SET marketing_opt_out_at = COALESCE(marketing_opt_out_at, NOW()) WHERE id = ${t.uid}`.catch(() => {});
+  res.send(page('Unsubscribed', '<h2>You’re unsubscribed</h2><p>You won’t get updates from Vyasa any more. Messages about your own bookings and orders still reach you.</p>'));
+});
