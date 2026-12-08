@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { notifyUser } from '../lib/realtime';
 
 // Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
 // staff, pharmacies, labs), ready-made segments, each person's activity
@@ -224,6 +225,11 @@ router.get('/people/:id', async (req: Request, res: Response) => {
       const ua = String(l.user_agent ?? '');
       ev.push({ at: l.logged_in_at, kind: 'login', text: `Signed in${/android/i.test(ua) ? ' · Android' : /iphone|ipad/i.test(ua) ? ' · iPhone' : /windows|macintosh|linux/i.test(ua) ? ' · computer' : ''}` });
     }
+    for (const n of await sql`
+      SELECT created_at, title, read, cleared_at, entity_type FROM notifications
+      WHERE user_id = ${id} AND type = 'campaign' ORDER BY created_at DESC LIMIT 20`) {
+      ev.push({ at: n.created_at, kind: 'notify', text: `${n.entity_type === 'crm' ? 'Messaged' : 'Campaign'} in the bell: ${n.title}${n.read ? ' · seen' : ''}` });
+    }
     for (const m of await sql`SELECT sent_at, subject FROM email_logs WHERE recipient_id = ${id} ORDER BY sent_at DESC LIMIT 20`) {
       ev.push({ at: m.sent_at, kind: 'email', text: `Emailed: ${m.subject}` });
     }
@@ -292,6 +298,26 @@ router.get('/people/:id', async (req: Request, res: Response) => {
     console.error('[crm person]', e);
     res.status(500).json({ error: 'Could not load this person' });
   }
+});
+
+// ─── A message straight to one person's bell ─────────────────────────────────
+/** In-app pages only: a path inside Vyasa, never another site. */
+const safeLink = (v: unknown) => { const l = str(v, 200); return /^\/(?!\/)[A-Za-z0-9/_\-?=&.]*$/.test(l) ? l : ''; };
+router.post('/people/:id/notify', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const title = str(req.body?.title, 120);
+  const message = str(req.body?.message, 500);
+  if (title.length < 2 || message.length < 2) { res.status(400).json({ error: 'Write a title and a message' }); return; }
+  try {
+    const [u] = await sql`SELECT id, name FROM users WHERE id = ${id}`;
+    if (!u) { res.status(404).json({ error: 'Not found' }); return; }
+    const [n] = await sql`
+      INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
+      VALUES (${id}, 'campaign', ${title}, ${message}, 'crm', ${String(req.user!.userId)}, ${safeLink(req.body?.link) || null})
+      RETURNING id, created_at`;
+    notifyUser(id, 'notification', { type: 'campaign' });
+    res.status(201).json({ id: Number(n.id), at: n.created_at });
+  } catch (e) { console.error('[crm notify]', e); res.status(500).json({ error: 'Could not send' }); }
 });
 
 // ─── Notes, tags, follow-ups ─────────────────────────────────────────────────
