@@ -211,6 +211,95 @@ router.get('/people.csv', async (req: Request, res: Response) => {
   }
 });
 
+// ─── Everything a person filled in, for the CRM panel ────────────────────────
+type Item = { label: string; value: string; warn?: boolean };
+type Section = { title: string; items: Item[]; text?: string };
+const yes = (b: unknown) => (b === true ? 'Yes' : b === false ? 'No' : '—');
+const rupees = (n: unknown) => (n == null || n === '' ? '' : `₹${Number(n).toLocaleString('en-IN')}`);
+const day = (d: unknown) => (d ? new Date(String(d)).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '');
+
+async function profileFor(id: number, group: string) {
+  const sections: Section[] = [];
+  let clinics: Record<string, unknown>[] = [];
+  let photoUrl = ''; let publicUrl = '';
+  if (group === 'doctor' || group === 'staff') {
+    const [u] = await sql`
+      SELECT u.degrees, u.specialty, u.department, u.medical_council, u.license_number, u.reg_number, u.reg_state,
+             u.years_experience, u.languages, u.education, u.services, u.awards, u.bio,
+             u.consultation_fee, u.tele_fee, u.remote_phone, u.remote_video, u.accepting_patients,
+             u.public_profile_enabled, u.show_in_directory, u.is_featured, u.profile_slug, u.profile_photo_url,
+             u.video_meet_link, u.upi_id, u.payment_qr_url, u.advance_payment, u.advance_amount, u.gbp_url, u.show_reg_number,
+             u.approval_status, u.approved_at, u.rejected_at, u.rejection_reason, u.consent_given_at,
+             o.name AS org_name
+      FROM users u LEFT JOIN organizations o ON o.id = u.org_id WHERE u.id = ${id}`;
+    if (u) {
+      const isDoc = group === 'doctor';
+      photoUrl = u.profile_photo_url ?? '';
+      publicUrl = u.profile_slug ? `https://vyasaa.com/dr/${u.profile_slug}` : '';
+      sections.push({ title: 'Registration', items: [
+        { label: 'Medical council', value: u.medical_council ?? '', warn: isDoc },
+        { label: 'Registration no.', value: u.license_number || u.reg_number || '', warn: isDoc },
+        { label: 'State of registration', value: u.reg_state ?? '', warn: isDoc },
+        { label: 'Approval', value: `${({ pending: 'Waiting', approved: 'Approved', rejected: 'Rejected', suspended: 'Blocked' } as Record<string, string>)[String(u.approval_status)] ?? String(u.approval_status ?? '')}${u.approved_at ? ` · ${day(u.approved_at)}` : u.rejected_at ? ` · ${day(u.rejected_at)}` : ''}` },
+        ...(u.rejection_reason && u.approval_status === 'rejected' ? [{ label: 'Rejection reason', value: u.rejection_reason }] : []),
+        { label: 'Agreed to terms', value: day(u.consent_given_at) || 'Not yet' },
+      ] });
+      sections.push({ title: 'Qualifications', items: [
+        { label: 'Degrees', value: u.degrees ?? '', warn: isDoc },
+        { label: 'Specialty', value: u.specialty ?? '' },
+        ...(u.department ? [{ label: 'Department', value: u.department }] : []),
+        { label: 'Experience', value: u.years_experience ? `${u.years_experience} years` : '' },
+        { label: 'Languages', value: u.languages ?? '' },
+        ...(u.org_name ? [{ label: 'Hospital / organisation', value: u.org_name }] : []),
+      ], text: [u.education && `Education: ${u.education}`, u.services && `Services: ${u.services}`, u.awards && `Awards: ${u.awards}`].filter(Boolean).join('\n') || undefined });
+      if (isDoc) {
+        sections.push({ title: 'Consultations', items: [
+          { label: 'Accepting patients', value: yes(u.accepting_patients !== false) },
+          { label: 'Clinic fee', value: rupees(u.consultation_fee) },
+          { label: 'Phone consults', value: yes(!!u.remote_phone) },
+          { label: 'Video consults', value: yes(!!u.remote_video) },
+          { label: 'Phone / video fee', value: rupees(u.tele_fee) },
+          { label: 'Video room link', value: u.video_meet_link ? 'Set' : 'Not set' },
+          { label: 'Payment (UPI / QR)', value: u.upi_id || u.payment_qr_url ? 'Set' : 'Not set' },
+          { label: 'Advance payment', value: u.advance_payment ? `Yes${u.advance_amount ? ` · ${rupees(u.advance_amount)}` : ''}` : 'No' },
+        ] });
+        sections.push({ title: 'Public profile', items: [
+          { label: 'Public page', value: u.public_profile_enabled === false ? 'Off' : u.profile_slug ? 'On' : 'Not created' },
+          { label: 'In doctor directory', value: yes(!!u.show_in_directory) },
+          { label: 'Featured', value: yes(!!u.is_featured) },
+          { label: 'Shows registration no.', value: yes(!!u.show_reg_number) },
+          { label: 'Profile photo', value: u.profile_photo_url ? 'Added' : 'None' },
+          { label: 'Google business page', value: u.gbp_url ? 'Linked' : '—' },
+        ], text: u.bio ? `About: ${u.bio}` : undefined });
+      }
+    }
+    clinics = (await sql`
+      SELECT id, name, address, city, state, pincode, phone, fee, schedule, (lat IS NOT NULL) AS pinned, public_enabled
+      FROM clinics WHERE id IN (SELECT doctor_clinics(${id}::int)) ORDER BY created_at ASC`).map(c => ({
+      id: c.id, name: c.name ?? '', address: c.address ?? '', place: [c.city, c.state, c.pincode].filter(Boolean).join(', '),
+      phone: c.phone ?? '', fee: c.fee == null ? null : Number(c.fee), pinned: !!c.pinned, public: c.public_enabled !== false,
+      schedule: Array.isArray(c.schedule) ? c.schedule : [],
+    }));
+  } else if (group === 'pharmacy' || group === 'lab') {
+    const [p] = await sql`
+      SELECT kind, name, contact_name, licence_no, nabl_no, gstin, phone, address, city, state, pincode, hours, home_service, (lat IS NOT NULL) AS pinned
+      FROM partners WHERE user_id = ${id}`;
+    if (p) sections.push({ title: p.kind === 'lab' ? 'Lab' : 'Pharmacy', items: [
+      { label: 'Business name', value: p.name ?? '' },
+      { label: 'Contact person', value: p.contact_name ?? '' },
+      { label: p.kind === 'lab' ? 'Lab licence / registration' : 'Drug licence no.', value: p.licence_no ?? '', warn: true },
+      ...(p.kind === 'lab' ? [{ label: 'NABL no.', value: p.nabl_no ?? '' }] : []),
+      { label: 'GSTIN', value: p.gstin ?? '' },
+      { label: 'Shop phone', value: p.phone ?? '' },
+      { label: 'Address', value: [p.address, p.city, p.state, p.pincode].filter(Boolean).join(', '), warn: true },
+      { label: 'Map pin', value: p.pinned ? 'Set' : 'Not set' },
+      { label: 'Hours', value: p.hours ?? '' },
+      { label: p.kind === 'lab' ? 'Home sample collection' : 'Home delivery', value: yes(!!p.home_service) },
+    ] });
+  }
+  return { sections, clinics, photoUrl, publicUrl };
+}
+
 // ─── One person: profile + timeline ──────────────────────────────────────────
 interface Event { at: string; kind: string; text: string }
 
@@ -290,7 +379,7 @@ router.get('/people/:id', async (req: Request, res: Response) => {
       SELECT f.id, f.due_date::text AS due, f.note, f.done_at, f.created_at, a.name AS author FROM crm_followups f LEFT JOIN users a ON a.id = f.author_id
       WHERE f.user_id = ${id} ORDER BY (f.done_at IS NULL) DESC, f.due_date ASC`;
     res.json({
-      person, stats, timeline: ev.slice(0, 120),
+      person, stats, profile: await profileFor(id, person.group).catch(e => { console.error('[crm profile]', id, e); return undefined; }), timeline: ev.slice(0, 120),
       notes: notes.map(n => ({ id: Number(n.id), body: n.body, at: n.created_at, author: n.author ?? '' })),
       followups: followups.map(f => ({ id: Number(f.id), due: f.due, note: f.note ?? '', done: !!f.done_at, at: f.created_at, author: f.author ?? '' })),
     });
