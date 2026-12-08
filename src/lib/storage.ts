@@ -19,6 +19,10 @@ function s3(): S3Client {
   if (!client) {
     client = new S3Client({
       region: 'auto',
+      // R2 doesn't support the SDK's default extra checksums (aws-sdk ≥ 3.729):
+      // only send / check them when an operation strictly needs them (Cloudflare's advice).
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       endpoint: `https://${(process.env.R2_ACCOUNT_ID ?? '').trim()}.r2.cloudflarestorage.com`,
       credentials: { accessKeyId: (process.env.R2_ACCESS_KEY_ID ?? '').trim(), secretAccessKey: (process.env.R2_SECRET_ACCESS_KEY ?? '').trim() },
     });
