@@ -87,7 +87,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              u.years_experience, u.consultation_fee, u.profile_slug,
              u.public_profile_enabled, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v, u.clinic_id,
              u.education, u.services, u.awards,
-             u.advance_payment, u.advance_amount, u.payment_qr_url,
+             u.advance_payment, u.advance_amount, u.payment_qr_url, u.remote_phone, u.remote_video,
              p.doctor_name, p.email, p.timings,
              -- A doctor in a clinic is listed with the clinic's own details.
              COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
@@ -125,6 +125,9 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       bio: r.bio || '',
       languages: r.languages || '',
       acceptingPatients: r.accepting_patients !== false,
+      // Takes phone / video consult requests (needs a clinic to file them under).
+      remotePhone: r.accepting_patients !== false && r.remote_phone !== false && clinics.length > 0,
+      remoteVideo: r.accepting_patients !== false && r.remote_video !== false && clinics.length > 0,
       gbpUrl: r.gbp_url || '',
       yearsExperience: r.years_experience || 0,
       consultationFee: r.consultation_fee || null,

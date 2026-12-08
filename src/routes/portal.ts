@@ -596,6 +596,8 @@ function careToApi(r: Record<string, any>) {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
     mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' ? (r.meeting_link ?? '') : '',
+    // Asked from one doctor's page: that doctor's name (others only if the patient widens).
+    directDoctor: r.direct_doctor_id ? (r.direct_doctor_name ?? '') : null,
     // The doctor has finished this consultation (the visit was saved).
     done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
@@ -640,12 +642,33 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM care_requests WHERE account_id = ${accountId} AND status = 'open' AND expires_at > NOW()`;
   if (n >= 2) fail('You already have 2 requests waiting. Cancel one, or wait for a doctor to accept.');
 
-  // At the clinic: doctors nearby. Phone / video: doctors who take them, in the
-  // patient's state first, anywhere in India if none there.
-  let doctors = remote
-    ? await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state, lat, lng })
-    : await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
-  if (remote && !doctors.length && state) doctors = await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state: '', lat, lng });
+  // From a doctor's page: phone / video with that doctor only.
+  const doctorSlug = str(b.doctorSlug, 120);
+  let direct: { id: number; name: string; specialty: string } | null = null;
+  let doctors: NearbyDoctor[];
+  if (doctorSlug) {
+    if (!remote) fail('Choose a phone or video consultation');
+    const [d] = await sql`
+      SELECT u.id, COALESCE(NULLIF(p.doctor_name, ''), u.name) AS name, u.email, COALESCE(u.specialty, '') AS specialty,
+             (SELECT c.id FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_id
+      FROM users u LEFT JOIN pad_settings p ON p.user_id = u.id
+      WHERE u.profile_slug = ${doctorSlug} AND u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
+        AND u.public_profile_enabled = true AND u.accepting_patients IS NOT FALSE
+        AND (${mode} <> 'phone' OR u.remote_phone IS NOT FALSE) AND (${mode} <> 'video' OR u.remote_video IS NOT FALSE)`;
+    if (!d || !d.clinic_id) {
+      res.status(404).json({ error: `This doctor isn't taking ${mode === 'phone' ? 'phone' : 'video'} consults right now. You can ask other doctors instead.` });
+      return;
+    }
+    direct = { id: Number(d.id), name: d.name as string, specialty: d.specialty as string };
+    doctors = [{ doctor_id: direct.id, name: direct.name, email: (d.email as string | null) ?? null, clinic_id: d.clinic_id as string, clinic_name: '', km: null }];
+  } else {
+    // At the clinic: doctors nearby. Phone / video: doctors who take them, in the
+    // patient's state first, anywhere in India if none there.
+    doctors = remote
+      ? await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state, lat, lng })
+      : await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
+    if (remote && !doctors.length && state) doctors = await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state: '', lat, lng });
+  }
   if (!doctors.length) {
     res.status(404).json({ error: remote
       ? `No ${specialty ? `${specialty} ` : ''}doctors are taking ${mode === 'phone' ? 'phone' : 'video'} consults on Vyasa yet. Try another speciality, or a clinic visit.`
@@ -656,12 +679,12 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
   const [row] = await sql`
     INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
-                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode)
-    VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty}, ${complaint}, ${date}, ${window},
-            ${lat}, ${lng}, ${city || state || null}, ${pincode || null}, ${remote ? null : radiusKm}, ${maxFee}, ${expires.toISOString()}, ${mode})
+                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode, direct_doctor_id)
+    VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty || direct?.specialty || ''}, ${complaint}, ${date}, ${window},
+            ${lat}, ${lng}, ${city || state || null}, ${pincode || null}, ${remote ? null : radiusKm}, ${maxFee}, ${expires.toISOString()}, ${mode}, ${direct?.id ?? null})
     RETURNING *`;
   await sendToDoctors(row, doctors);
-  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+  res.status(201).json(careToApi({ ...row, sent_to: doctors.length, direct_doctor_name: direct?.name ?? null }));
 }));
 
 /** Add these doctors to a request: they see it pop up at once and get an email. */
@@ -728,7 +751,8 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
            CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS doctor_photo_v,
            c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng,
            -- The consultation it led to: once the visit is done, the request is history.
-           (SELECT a.status FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS appt_status
+           (SELECT a.status FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS appt_status,
+           (SELECT COALESCE(NULLIF(p.doctor_name, ''), d.name) FROM users d LEFT JOIN pad_settings p ON p.user_id = d.id WHERE d.id = cr.direct_doctor_id) AS direct_doctor_name
     FROM care_requests cr
     LEFT JOIN users u ON u.id = cr.accepted_by
     LEFT JOIN clinics c ON c.id = cr.accepted_clinic_id
