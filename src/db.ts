@@ -984,6 +984,29 @@ export async function runMigrations() {
   // Compare quotes: one prescription sent to up to 3 pharmacies / labs at once
   // shares a group_id; confirming one closes the others ('not_chosen').
   // quote_items: what the business has, one true/false per line of the order.
+  // Files a patient sends to a doctor (reports, old prescriptions, scans). The
+  // bytes live in Cloudflare R2 (r2_key); a share ties a file to one doctor and
+  // the clinic record (patient_id) it lands on.
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_files (
+      id TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      profile_id TEXT,
+      kind TEXT NOT NULL DEFAULT 'other' CHECK (kind IN ('lab', 'prescription', 'scan', 'discharge', 'other')),
+      title TEXT, doc_date TEXT, mime TEXT NOT NULL, size INTEGER NOT NULL, file_name TEXT, r2_key TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW(), deleted_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patient_files_account ON patient_files(account_id)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_file_shares (
+      file_id TEXT NOT NULL REFERENCES patient_files(id) ON DELETE CASCADE,
+      doctor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      clinic_id TEXT, patient_id TEXT, booking_id BIGINT,
+      shared_at TIMESTAMPTZ DEFAULT NOW(), seen_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ,
+      PRIMARY KEY (file_id, doctor_id)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_file_shares_patient ON patient_file_shares(patient_id)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_file_shares_booking ON patient_file_shares(booking_id)`;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.

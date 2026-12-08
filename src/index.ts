@@ -24,6 +24,7 @@ import appointmentsRouter from './routes/appointments';
 import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
+import patientFilesRouter from './routes/patientFiles';
 import staffRouter from './routes/staff';
 import publicRouter from './routes/public';
 import orgRouter from './routes/org';
@@ -298,6 +299,7 @@ app.use('/discharge', dischargeRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
+app.use('/', patientFilesRouter); // /portal/files…, /patient-files… (before /portal)
 app.use('/portal', portalRouter);
 // A pharmacy's stock and picking an order from it (after the portal routes).
 app.use('/portal', partnerStockRouter);
@@ -446,7 +448,9 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
     const rows = status
       ? await sql`
           SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group,
-                 ap.status AS visit_status, ap.patient_id AS visit_patient_id
+                 ap.status AS visit_status, ap.patient_id AS visit_patient_id,
+                 (SELECT COUNT(*)::int FROM patient_file_shares fs JOIN patient_files pf ON pf.id = fs.file_id
+                  WHERE fs.booking_id = br.id AND fs.revoked_at IS NULL AND pf.deleted_at IS NULL) AS file_count
           FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
           LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
@@ -467,7 +471,9 @@ app.get('/booking-requests', requireAuth, async (req, res) => {
           ORDER BY br.created_at DESC`
       : await sql`
           SELECT br.*, c.name AS clinic_name, pp.allergies AS profile_allergies, pp.blood_group AS profile_blood_group,
-                 ap.status AS visit_status, ap.patient_id AS visit_patient_id
+                 ap.status AS visit_status, ap.patient_id AS visit_patient_id,
+                 (SELECT COUNT(*)::int FROM patient_file_shares fs JOIN patient_files pf ON pf.id = fs.file_id
+                  WHERE fs.booking_id = br.id AND fs.revoked_at IS NULL AND pf.deleted_at IS NULL) AS file_count
           FROM booking_requests br
           LEFT JOIN clinics c ON c.id = br.clinic_id
           LEFT JOIN patient_profiles pp ON pp.id = br.profile_id
