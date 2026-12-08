@@ -303,6 +303,26 @@ export function partnerApprovedEmail(name: string, kind: string): { subject: str
   };
 }
 
+/** To a doctor whose clinic has no address / opening days: nearby patients can't find or book them. */
+export function clinicSetupNudgeEmail(d: { doctorName: string; link: string; missing: string }): { subject: string; html: string } {
+  const name = d.doctorName.replace(/^\s*dr\.?\s*/i, '');
+  return {
+    subject: 'Patients near you are looking for a doctor — add your clinic (1 minute)',
+    html: layout('Let nearby patients find you', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Dear Dr. ${escapeHtml(name)},</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Patients on Vyasa are asking for doctors near them. Your profile is live, but your clinic
+        doesn't have <b>${escapeHtml(d.missing)}</b> yet — so these requests can't reach you, and your page shows “Online booking opening soon”.</p>
+      <p style="color:#0f172a;font-size:14px;line-height:1.8;margin:16px 0 6px"><b>It takes about a minute:</b></p>
+      <ol style="color:#475569;font-size:14px;line-height:1.8;margin:0 0 16px;padding-left:20px">
+        <li>Open your clinic in Vyasa (button below).</li>
+        <li>Tap <b>Use GPS</b> at the clinic — the address, city and pincode fill in.</li>
+        <li>Tick your days and hours, and <b>Save</b>.</li>
+      </ol>
+      <p style="margin:22px 0"><a href="${d.link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Set up my clinic →</a></p>
+      <p style="color:#64748b;font-size:13px;line-height:1.7">Phone and video consults already work without a clinic — keep Vyasa open to receive those requests.</p>`),
+  };
+}
+
 /** To a patient on the waitlist: a pharmacy / lab near them is now on Vyasa. */
 export function serviceNearYouEmail(d: { patientName: string; kind: 'pharmacy' | 'lab'; partnerName: string; city: string }): { subject: string; html: string } {
   const label = d.kind === 'lab' ? 'lab' : 'pharmacy';

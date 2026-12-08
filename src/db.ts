@@ -984,6 +984,8 @@ export async function runMigrations() {
   // Compare quotes: one prescription sent to up to 3 pharmacies / labs at once
   // shares a group_id; confirming one closes the others ('not_chosen').
   // quote_items: what the business has, one true/false per line of the order.
+  // When the "add your clinic" reminder was emailed to a doctor (sent once).
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.
   await sql`
     CREATE TABLE IF NOT EXISTS service_waitlist (

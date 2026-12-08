@@ -4,7 +4,7 @@ import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
-import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail } from '../lib/mailer';
+import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail } from '../lib/mailer';
 
 const router = Router();
 
@@ -90,6 +90,55 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
     try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
   }
   res.json({ ok: true });
+});
+
+// ─── "Add your clinic" reminder ──────────────────────────────────────────────
+// Doctors who run their own practice (clinic_admin), are approved and accepting
+// patients, but have no clinic that patients can find and book: an address,
+// a city / pincode / map pin, and at least one open day. Emailed once each.
+async function clinicNudgeTargets() {
+  return sql`
+    SELECT u.id, u.name, u.email,
+           (SELECT c.id FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_id,
+           EXISTS (SELECT 1 FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(TRIM(c.address), '') <> '') AS has_address,
+           EXISTS (SELECT 1 FROM clinics c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.schedule) = 'array' THEN c.schedule ELSE '[]'::jsonb END) d
+                   WHERE c.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean) AS has_days
+    FROM users u
+    WHERE u.role = 'clinic_admin' AND u.approval_status = 'approved' AND COALESCE(u.email, '') <> ''
+      AND u.accepting_patients IS NOT FALSE AND u.clinic_nudge_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM clinics c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.schedule) = 'array' THEN c.schedule ELSE '[]'::jsonb END) d
+        WHERE c.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean
+          AND COALESCE(TRIM(c.address), '') <> ''
+          AND (c.lat IS NOT NULL OR COALESCE(TRIM(c.city), '') <> '' OR COALESCE(c.pincode, '') <> ''))
+    ORDER BY u.id`;
+}
+
+router.get('/clinic-nudge', async (_req: Request, res: Response) => {
+  try {
+    const rows = await clinicNudgeTargets();
+    const [{ done }] = await sql`SELECT COUNT(*)::int AS done FROM users WHERE clinic_nudge_at IS NOT NULL`;
+    res.json({ pending: rows.length, alreadyEmailed: done, sample: rows.slice(0, 8).map(r => r.name) });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/clinic-nudge', async (_req: Request, res: Response) => {
+  try {
+    const rows = await clinicNudgeTargets();
+    let sent = 0;
+    for (const r of rows) {
+      // Mark first, so a second press (or two admins at once) never emails twice.
+      const [mine] = await sql`UPDATE users SET clinic_nudge_at = NOW() WHERE id = ${r.id} AND clinic_nudge_at IS NULL RETURNING id`;
+      if (!mine) continue;
+      const missing = !r.has_address && !r.has_days ? 'an address and opening days' : !r.has_address ? 'an address' : !r.has_days ? 'opening days' : 'a city or map location';
+      const link = `https://app.vyasaa.com/app/settings?tab=clinics${r.clinic_id ? `&edit=${encodeURIComponent(r.clinic_id as string)}` : ''}`;
+      const m = clinicSetupNudgeEmail({ doctorName: r.name as string, link, missing });
+      sendMail(r.email as string, m.subject, m.html);
+      sent++;
+      await new Promise(ok => setTimeout(ok, 150)); // gentle on the mail service
+    }
+    res.json({ sent });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 /** Patients who asked "notify me" near this newly approved pharmacy / lab: tell them, once. */
