@@ -104,6 +104,16 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
     await sql`UPDATE care_requests SET booking_id = ${booking.id} WHERE id = ${id}`;
     const others = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${id} AND doctor_id <> ${me}`;
     for (const t of others) notifyUser(Number(t.doctor_id), 'care_request_closed', { id });
+    // The linked request (clinic visit ↔ video/phone) closes: the patient has a doctor.
+    if (cr.pair_id) {
+      const [closed] = await sql`
+        UPDATE care_requests SET status = 'cancelled', closed_note = 'pair_accepted'
+        WHERE id = ${cr.pair_id} AND status = 'open' RETURNING id`;
+      if (closed) {
+        const pairTargets = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${closed.id} AND doctor_id <> ${me}`;
+        for (const t of pairTargets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(closed.id) });
+      }
+    }
     // Same as confirming any booking: OPD appointment, patient record with MRN, email to the patient.
     await onBookingConfirmed(booking, me);
     res.json({ ok: true, bookingId: Number(booking.id), patientName: cr.patient_name, patientPhone: phone, date: cr.pref_date, time, mode, meetingLink });

@@ -598,6 +598,8 @@ function careToApi(r: Record<string, any>) {
     mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' ? (r.meeting_link ?? '') : '',
     // Asked from one doctor's page: that doctor's name (others only if the patient widens).
     directDoctor: r.direct_doctor_id ? (r.direct_doctor_name ?? '') : null,
+    // Linked request (clinic visit + video/phone "too"), and whether this one closed because the other was accepted.
+    pairId: r.pair_id == null ? null : Number(r.pair_id), pairAccepted: r.closed_note === 'pair_accepted',
     // The doctor has finished this consultation (the visit was saved).
     done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
@@ -713,6 +715,46 @@ async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) 
   }
 }
 
+// Few doctors nearby: ask phone / video doctors too, with the same details.
+// The two requests are linked — whichever is accepted first, the other closes.
+router.post('/care-requests/:id/also-remote', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const m = str(req.body?.mode, 10);
+  const mode: 'phone' | 'video' = m === 'phone' ? 'phone' : m === 'video' ? 'video' : fail('Choose phone or video');
+  if (req.body?.teleConsent !== true) fail('Please agree to a phone / video consultation');
+  const [orig] = await sql`
+    SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${me}
+      AND status = 'open' AND expires_at > NOW() AND mode = 'clinic' AND pair_id IS NULL`;
+  if (!orig) { res.status(404).json({ error: 'This request is no longer open' }); return; }
+  const [acct] = await sql`SELECT state FROM users WHERE id = ${me}`;
+  const state = (acct?.state as string | null) ?? '';
+  let doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state, lat: orig.lat ?? null, lng: orig.lng ?? null });
+  if (!doctors.length && state) doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state: '', lat: orig.lat ?? null, lng: orig.lng ?? null });
+  // Not the doctors who already have the clinic request.
+  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${orig.id}`).map(t => Number(t.doctor_id)));
+  doctors = doctors.filter(d => !asked.has(d.doctor_id));
+  if (!doctors.length) {
+    res.status(404).json({ error: `No other doctors are taking ${mode} consults on Vyasa right now. Your request to doctors nearby is still open.` });
+    return;
+  }
+  const [row] = await sql`
+    INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
+                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode, pair_id)
+    VALUES (${me}, ${orig.profile_id}, ${orig.patient_name}, ${orig.patient_age}, ${orig.patient_sex}, ${orig.specialty}, ${orig.complaint},
+            ${orig.pref_date}, ${orig.time_window}, ${orig.lat}, ${orig.lng}, ${orig.city}, ${orig.pincode}, ${null}, ${null}, ${orig.expires_at}, ${mode}, ${orig.id})
+    RETURNING *`;
+  const [linked] = await sql`UPDATE care_requests SET pair_id = ${row.id} WHERE id = ${orig.id} AND pair_id IS NULL AND status = 'open' RETURNING id`;
+  if (!linked) {
+    // Accepted / cancelled / linked meanwhile: drop the new one before anyone sees it.
+    await sql`DELETE FROM care_requests WHERE id = ${row.id}`;
+    res.status(409).json({ error: 'This request changed just now — check its status' });
+    return;
+  }
+  await sendToDoctors(row, doctors);
+  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+}));
+
 // Search wider: a larger distance (up to 50 km), plus doctors who became
 // available since. Doctors already asked are not asked again.
 router.post('/care-requests/:id/widen', requireAuth, handle(async (req, res) => {
@@ -767,8 +809,14 @@ router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) =>
     UPDATE care_requests SET status = 'cancelled'
     WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId} AND status = 'open' RETURNING id`;
   if (!rows.length) { res.status(404).json({ error: 'This request is no longer open — a doctor may have accepted it. Check My appointments.' }); return; }
-  const targets = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${rows[0].id}`;
-  for (const t of targets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(rows[0].id) });
+  // Withdrawing stops the linked phone/video (or clinic) request too.
+  const closed = await sql`
+    UPDATE care_requests SET status = 'cancelled'
+    WHERE id = (SELECT pair_id FROM care_requests WHERE id = ${rows[0].id}) AND account_id = ${req.user!.userId} AND status = 'open'
+    RETURNING id`;
+  const ids = [Number(rows[0].id), ...closed.map(c => Number(c.id))];
+  const targets = await sql`SELECT request_id, doctor_id FROM care_request_targets WHERE request_id = ANY(${ids}::int[])`;
+  for (const t of targets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(t.request_id) });
   res.json({ ok: true });
 }));
 

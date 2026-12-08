@@ -1139,6 +1139,10 @@ export async function runMigrations() {
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
   // A phone / video request made from one doctor's page goes to that doctor first.
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS direct_doctor_id INTEGER`;
+  // A clinic-visit request and the video/phone request the patient added "too":
+  // the first doctor to accept either gets the patient; the other closes ('pair_accepted').
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS pair_id INTEGER`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS closed_note TEXT`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS consultation_type TEXT DEFAULT 'offline'`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
   // Doctors take phone / video requests unless they switch them off.
