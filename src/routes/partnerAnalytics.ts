@@ -23,8 +23,13 @@ router.get('/partner/analytics', requireAuth, async (req: Request, res: Response
       SELECT d.day::text AS day,
         (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = ${me} AND (o.created_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS received,
         (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = ${me} AND o.status = 'completed' AND (o.completed_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS completed,
-        (SELECT COALESCE(SUM(o.quote_total), 0)::int FROM partner_orders o WHERE o.partner_id = ${me} AND o.status = 'completed' AND (o.completed_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS sales
+        (SELECT COALESCE(SUM(o.quote_total), 0)::int FROM partner_orders o WHERE o.partner_id = ${me} AND o.status = 'completed' AND (o.completed_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS sales,
+        (SELECT COALESCE(SUM(b.total), 0)::int FROM partner_bills b WHERE b.partner_id = ${me} AND b.voided_at IS NULL AND (b.created_at AT TIME ZONE 'Asia/Kolkata')::date = d.day) AS counter
       FROM d ORDER BY d.day`;
+    // Counter billing (walk-in sales), not cancelled.
+    const [cb] = await sql`
+      SELECT COUNT(*)::int AS n, COALESCE(SUM(total), 0)::int AS total FROM partner_bills
+      WHERE partner_id = ${me} AND voided_at IS NULL AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= ${start}::date`;
 
     const [k] = await sql`
       SELECT
@@ -87,10 +92,10 @@ router.get('/partner/analytics', requireAuth, async (req: Request, res: Response
 
     res.json({
       days, start,
-      byDay: byDay.map(r => ({ day: r.day, received: r.received, completed: r.completed, sales: r.sales })),
+      byDay: byDay.map(r => ({ day: r.day, received: r.received, completed: r.completed, sales: r.sales, counter: r.counter })),
       totals: {
         received: k.received, quoted: k.quoted, accepted: k.accepted, declined: k.declined, cancelled: k.cancelled,
-        completed: done.completed, sales: done.sales,
+        completed: done.completed, sales: done.sales, counterBills: cb.n, counterSales: cb.total,
         compared: k.compared, comparedWon: k.compared_won, comparedLost: k.compared_lost,
         replyMinutes: k.reply_secs == null ? null : Math.round(Number(k.reply_secs) / 60), replyN: k.reply_n,
         turnaroundHours: done.turnaround_secs == null ? null : Math.round(Number(done.turnaround_secs) / 360) / 10, turnaroundN: done.turnaround_n,

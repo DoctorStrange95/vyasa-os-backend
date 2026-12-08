@@ -27,6 +27,7 @@ import adminRouter from './routes/admin';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
 import partnerAnalyticsRouter from './routes/partnerAnalytics';
+import partnerBillingRouter from './routes/partnerBilling';
 import staffRouter from './routes/staff';
 import publicRouter from './routes/public';
 import orgRouter from './routes/org';
@@ -307,6 +308,7 @@ app.use('/portal', portalRouter);
 // A pharmacy's stock and picking an order from it (after the portal routes).
 app.use('/portal', partnerStockRouter);
 app.use('/portal', partnerAnalyticsRouter);
+app.use('/portal', partnerBillingRouter);
 
 // Pharmacy and lab orders a patient placed from a prescription, for the clinic
 // treating that patient (shown on the patient's record).

@@ -1069,6 +1069,28 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_moves_item ON partner_stock_moves(item_id, created_at DESC)`;
+  // Counter billing: a pharmacy's GST invoices for walk-in sales. Lines are a
+  // snapshot (name, HSN, batch, expiry, rate, GST) — the bill never changes
+  // when the stock list does. Stock is deducted (and restored on cancel) in
+  // the same transaction as the bill.
+  await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS bill_settings JSONB NOT NULL DEFAULT '{}'`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_bills (
+      id TEXT PRIMARY KEY,
+      partner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      number TEXT NOT NULL,
+      scheme TEXT NOT NULL DEFAULT 'regular',
+      customer_name TEXT, customer_phone TEXT, doctor_name TEXT,
+      lines JSONB NOT NULL DEFAULT '[]',
+      gross NUMERIC NOT NULL DEFAULT 0, discount NUMERIC NOT NULL DEFAULT 0,
+      taxable NUMERIC NOT NULL DEFAULT 0, cgst NUMERIC NOT NULL DEFAULT 0, sgst NUMERIC NOT NULL DEFAULT 0,
+      round_off NUMERIC NOT NULL DEFAULT 0, total NUMERIC NOT NULL DEFAULT 0,
+      payment_mode TEXT NOT NULL DEFAULT 'cash', received NUMERIC,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      voided_at TIMESTAMPTZ, void_reason TEXT,
+      UNIQUE (partner_id, number)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_partner_bills_day ON partner_bills(partner_id, created_at DESC)`;
   // Purchasing: suppliers, and indents (purchase orders) sent to them and
   // received against — each received line becomes a stock batch.
   await sql`
