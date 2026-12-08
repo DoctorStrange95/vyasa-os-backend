@@ -1,0 +1,351 @@
+import { Router, Request, Response } from 'express';
+import sql from '../db';
+import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+
+// Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
+// staff, pharmacies, labs), ready-made segments, each person's activity
+// timeline, and the team's notes, tags and follow-ups.
+//
+// The list is computed in one query (activity per person) and filtered in code:
+// it keeps every segment consistent with its count, and avoids building SQL
+// from pieces (the Neon driver can't nest sql`` fragments).
+// Clinical content (diagnoses, medicines) is never shown here — only activity.
+const router = Router();
+router.use(requireAuth);
+router.use(requireSuperAdmin);
+
+const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const DAY = 86_400_000;
+
+type RoleGroup = 'patient' | 'doctor' | 'staff' | 'pharmacy' | 'lab';
+const roleGroup = (role: string): RoleGroup =>
+  role === 'patient' ? 'patient' : role === 'pharmacy' ? 'pharmacy' : role === 'lab' ? 'lab'
+  : role === 'doctor' || role === 'clinic_admin' ? 'doctor' : 'staff';
+
+interface Person {
+  id: number; name: string; email: string; phone: string; role: string; group: RoleGroup; city: string; state: string; specialty: string;
+  business: string; status: string; joinedAt: string; approvedAt: string | null; lastLogin: string | null; logins: number;
+  stage: 'pending' | 'blocked' | 'new' | 'active' | 'loyal' | 'inactive';
+  activity: number; activityLabel: string;
+  flags: { booked: boolean; ordered: boolean; clinicReady: boolean; hasStock: boolean; hasPartnerOrders: boolean; recentDoctorBookings: boolean };
+  tags: string[]; openFollowups: number; dueFollowups: number; notes: number;
+}
+
+async function loadPeople(): Promise<Person[]> {
+  const rows = await sql`
+    SELECT u.id, u.name, u.email, u.phone, u.role, u.city, u.state, u.specialty, u.approval_status, u.created_at, u.approved_at,
+      ls.last_login, ls.logins, pa.name AS business, pa.city AS business_city,
+      (SELECT COUNT(*)::int FROM booking_requests b WHERE b.account_id = u.id)
+        + (SELECT COUNT(*)::int FROM care_requests c WHERE c.account_id = u.id) AS patient_bookings,
+      (SELECT COUNT(*)::int FROM partner_orders o WHERE o.account_id = u.id) AS patient_orders,
+      (SELECT COUNT(*)::int FROM booking_requests b WHERE b.doctor_id = u.id) AS doctor_bookings,
+      EXISTS (SELECT 1 FROM booking_requests b WHERE b.doctor_id = u.id AND b.created_at > NOW() - INTERVAL '30 days') AS doctor_recent_bookings,
+      (SELECT COUNT(*)::int FROM visits v WHERE v.doctor_id = u.id AND v.voided_at IS NULL) AS doctor_visits,
+      (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = u.id) AS partner_orders,
+      (SELECT COUNT(*)::int FROM partner_bills pb WHERE pb.partner_id = u.id AND pb.voided_at IS NULL) AS partner_bills,
+      (SELECT COUNT(*)::int FROM partner_items pi WHERE pi.partner_id = u.id AND NOT pi.archived) AS partner_items,
+      EXISTS (
+        SELECT 1 FROM clinics c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.schedule) = 'array' THEN c.schedule ELSE '[]'::jsonb END) d
+        WHERE c.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean AND COALESCE(TRIM(c.address), '') <> ''
+      ) AS clinic_ready,
+      COALESCE((SELECT array_agg(t.tag ORDER BY t.tag) FROM crm_tags t WHERE t.user_id = u.id), '{}') AS tags,
+      (SELECT COUNT(*)::int FROM crm_followups f WHERE f.user_id = u.id AND f.done_at IS NULL) AS open_followups,
+      (SELECT COUNT(*)::int FROM crm_followups f WHERE f.user_id = u.id AND f.done_at IS NULL AND f.due_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS due_followups,
+      (SELECT COUNT(*)::int FROM crm_notes n WHERE n.user_id = u.id) AS notes
+    FROM users u
+    LEFT JOIN LATERAL (SELECT MAX(l.logged_in_at) AS last_login, COUNT(*)::int AS logins FROM login_sessions l WHERE l.user_id = u.id) ls ON TRUE
+    LEFT JOIN partners pa ON pa.user_id = u.id
+    WHERE u.role <> 'superadmin'`;
+  const now = Date.now();
+  return rows.map(r => {
+    const group = roleGroup(r.role as string);
+    const activity = group === 'patient' ? r.patient_bookings + r.patient_orders
+      : group === 'doctor' ? r.doctor_bookings + r.doctor_visits
+      : group === 'pharmacy' || group === 'lab' ? r.partner_orders + r.partner_bills : 0;
+    const activityLabel = group === 'patient' ? `${r.patient_bookings} bookings · ${r.patient_orders} orders`
+      : group === 'doctor' ? `${r.doctor_visits} consults · ${r.doctor_bookings} bookings`
+      : group === 'pharmacy' ? `${r.partner_orders} orders · ${r.partner_bills} bills · ${r.partner_items} in stock list`
+      : group === 'lab' ? `${r.partner_orders} bookings` : `${r.logins} sign-ins`;
+    const joined = new Date(r.created_at).getTime();
+    const last = r.last_login ? new Date(r.last_login).getTime() : null;
+    const status = (r.approval_status as string) ?? '';
+    const stage: Person['stage'] =
+      status === 'pending' ? 'pending'
+      : ['suspended', 'rejected', 'blocked'].includes(status) ? 'blocked'
+      : (last == null ? now - joined > 7 * DAY : now - last > 30 * DAY) ? 'inactive'
+      : now - joined <= 7 * DAY ? 'new'
+      : activity >= 10 && last != null && now - last <= 14 * DAY ? 'loyal'
+      : 'active';
+    return {
+      id: Number(r.id), name: r.name ?? '', email: r.email ?? '', phone: r.phone ?? '', role: r.role, group,
+      city: r.city || r.business_city || '', state: r.state ?? '', specialty: r.specialty ?? '', business: r.business ?? '',
+      status, joinedAt: r.created_at, approvedAt: r.approved_at ?? null, lastLogin: r.last_login ?? null, logins: Number(r.logins) || 0,
+      stage, activity, activityLabel,
+      flags: {
+        booked: r.patient_bookings > 0, ordered: r.patient_orders > 0, clinicReady: !!r.clinic_ready, hasStock: r.partner_items > 0,
+        hasPartnerOrders: r.partner_orders > 0, recentDoctorBookings: !!r.doctor_recent_bookings,
+      },
+      tags: (r.tags as string[]) ?? [], openFollowups: r.open_followups, dueFollowups: r.due_followups, notes: r.notes,
+    };
+  });
+}
+
+// Ready-made segments: who they are, and who needs attention.
+const SEGMENTS: { key: string; label: string; hint: string; test: (p: Person) => boolean }[] = [
+  { key: 'all', label: 'Everyone', hint: '', test: () => true },
+  { key: 'followups', label: 'Follow-ups due', hint: 'Your reminders due today or earlier', test: p => p.dueFollowups > 0 },
+  { key: 'new7', label: 'Joined in the last 7 days', hint: '', test: p => Date.now() - new Date(p.joinedAt).getTime() <= 7 * DAY },
+  { key: 'pending2', label: 'Waiting for approval > 2 days', hint: 'Approve or reject them', test: p => p.status === 'pending' && Date.now() - new Date(p.joinedAt).getTime() > 2 * DAY },
+  { key: 'patients_no_booking', label: 'Patients who never booked', hint: 'Signed up but no booking or consult yet', test: p => p.group === 'patient' && !p.flags.booked },
+  { key: 'patients_no_order', label: 'Patients who booked but never ordered', hint: 'Could use medicines / tests ordering', test: p => p.group === 'patient' && p.flags.booked && !p.flags.ordered },
+  { key: 'doctors_no_clinic', label: 'Doctors without clinic hours', hint: 'Nearby patients can’t find or book them', test: p => p.group === 'doctor' && p.status === 'approved' && !p.flags.clinicReady },
+  { key: 'doctors_no_bookings', label: 'Doctors with no bookings in 30 days', hint: '', test: p => p.group === 'doctor' && p.status === 'approved' && !p.flags.recentDoctorBookings },
+  { key: 'partners_no_orders', label: 'Pharmacies & labs with no orders yet', hint: '', test: p => (p.group === 'pharmacy' || p.group === 'lab') && p.status === 'approved' && !p.flags.hasPartnerOrders },
+  { key: 'pharmacy_no_stock', label: 'Pharmacies without a stock list', hint: 'Not using stock or billing yet', test: p => p.group === 'pharmacy' && p.status === 'approved' && !p.flags.hasStock },
+  { key: 'never_logged_in', label: 'Never signed in after joining', hint: '', test: p => p.logins === 0 && p.status === 'approved' },
+  { key: 'inactive30', label: 'Inactive for 30+ days', hint: 'No sign-in for a month', test: p => p.stage === 'inactive' },
+  { key: 'loyal', label: 'Loyal users', hint: 'Active and using Vyasa a lot', test: p => p.stage === 'loyal' },
+];
+
+function filterPeople(all: Person[], q: Record<string, unknown>) {
+  const seg = SEGMENTS.find(s => s.key === str(q.segment, 40)) ?? SEGMENTS[0];
+  const role = str(q.role, 20) as RoleGroup | '';
+  const tag = str(q.tag, 40).toLowerCase();
+  const city = str(q.city, 60).toLowerCase();
+  const stage = str(q.stage, 20);
+  const text = str(q.q, 80).toLowerCase();
+  const digits = text.replace(/\D/g, '');
+  let list = all.filter(p => seg.test(p)
+    && (!role || p.group === role)
+    && (!tag || p.tags.some(t => t.toLowerCase() === tag))
+    && (!city || p.city.toLowerCase().includes(city))
+    && (!stage || p.stage === stage)
+    && (!text || [p.name, p.email, p.city, p.business, p.specialty].some(x => x.toLowerCase().includes(text))
+        || (digits.length >= 4 && p.phone.replace(/\D/g, '').includes(digits))));
+  const sort = str(q.sort, 20);
+  const t = (d: string | null) => (d ? new Date(d).getTime() : 0);
+  list = [...list].sort(
+    sort === 'name' ? (a, b) => a.name.localeCompare(b.name)
+    : sort === 'activity' ? (a, b) => b.activity - a.activity
+    : sort === 'last_active' ? (a, b) => t(b.lastLogin) - t(a.lastLogin)
+    : (a, b) => t(b.joinedAt) - t(a.joinedAt));
+  return list;
+}
+
+router.get('/people', async (req: Request, res: Response) => {
+  try {
+    const all = await loadPeople();
+    const list = filterPeople(all, req.query as Record<string, unknown>);
+    const page = Math.max(0, Number(req.query.page) || 0), size = 50;
+    const tagCounts = new Map<string, number>();
+    for (const p of all) for (const t of p.tags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+    const groups: RoleGroup[] = ['patient', 'doctor', 'staff', 'pharmacy', 'lab'];
+    res.json({
+      total: list.length, page, pageSize: size,
+      people: list.slice(page * size, page * size + size),
+      segments: SEGMENTS.map(s => ({ key: s.key, label: s.label, hint: s.hint, count: all.filter(s.test).length })),
+      roles: groups.map(g => ({ key: g, count: all.filter(p => p.group === g).length })),
+      tags: [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).map(([tag, count]) => ({ tag, count })),
+    });
+  } catch (e) {
+    console.error('[crm people]', e);
+    res.status(500).json({ error: 'Could not load people' });
+  }
+});
+
+/** The home of the CRM: each role at a glance, what needs attention, who joined lately. */
+router.get('/overview', async (_req: Request, res: Response) => {
+  try {
+    const all = await loadPeople();
+    const now = Date.now();
+    const groups: RoleGroup[] = ['patient', 'doctor', 'staff', 'pharmacy', 'lab'];
+    const roles = groups.map(g => {
+      const ps = all.filter(p => p.group === g);
+      return {
+        key: g, total: ps.length,
+        new7: ps.filter(p => now - new Date(p.joinedAt).getTime() <= 7 * DAY).length,
+        active: ps.filter(p => p.stage === 'active' || p.stage === 'loyal' || p.stage === 'new').length,
+        inactive: ps.filter(p => p.stage === 'inactive').length,
+        pending: ps.filter(p => p.stage === 'pending').length,
+      };
+    });
+    // Sign-ups per day, last 30 days (India time), all roles together and by role.
+    const ist = (d: string | number) => new Date(new Date(d).getTime() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+    const days: { day: string; total: number; byRole: Record<RoleGroup, number> }[] = [];
+    for (let k = 29; k >= 0; k--) days.push({ day: ist(now - k * DAY), total: 0, byRole: { patient: 0, doctor: 0, staff: 0, pharmacy: 0, lab: 0 } });
+    const idx = new Map(days.map((d, i) => [d.day, i]));
+    for (const p of all) {
+      const i = idx.get(ist(p.joinedAt));
+      if (i != null) { days[i].total++; days[i].byRole[p.group]++; }
+    }
+    const stages: Record<string, number> = {};
+    for (const p of all) stages[p.stage] = (stages[p.stage] ?? 0) + 1;
+    res.json({
+      total: all.length, roles, stages, signups: days,
+      attention: SEGMENTS.filter(s => !['all', 'loyal', 'new7'].includes(s.key)).map(s => ({ key: s.key, label: s.label, hint: s.hint, count: all.filter(s.test).length })),
+      latest: [...all].sort((a, b) => new Date(b.joinedAt).getTime() - new Date(a.joinedAt).getTime()).slice(0, 10),
+      dueFollowups: all.reduce((n, p) => n + p.dueFollowups, 0),
+    });
+  } catch (e) {
+    console.error('[crm overview]', e);
+    res.status(500).json({ error: 'Could not load the overview' });
+  }
+});
+
+/** The current list as a spreadsheet (CSV opens in Excel / Google Sheets). */
+router.get('/people.csv', async (req: Request, res: Response) => {
+  try {
+    const list = filterPeople(await loadPeople(), req.query as Record<string, unknown>);
+    const cell = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const head = ['Name', 'Role', 'Business', 'Email', 'Phone', 'City', 'State', 'Stage', 'Status', 'Joined', 'Last sign-in', 'Sign-ins', 'Activity', 'Tags'];
+    const lines = list.map(p => [p.name, p.role, p.business, p.email, p.phone, p.city, p.state, p.stage, p.status,
+      p.joinedAt ? new Date(p.joinedAt).toISOString().slice(0, 10) : '', p.lastLogin ? new Date(p.lastLogin).toISOString().slice(0, 10) : '',
+      p.logins, p.activityLabel, p.tags.join('; ')].map(cell).join(','));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="vyasa-people-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.send('﻿' + [head.join(','), ...lines].join('\n'));
+  } catch (e) {
+    console.error('[crm csv]', e);
+    res.status(500).json({ error: 'Could not export' });
+  }
+});
+
+// ─── One person: profile + timeline ──────────────────────────────────────────
+interface Event { at: string; kind: string; text: string }
+
+router.get('/people/:id', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  try {
+    const person = (await loadPeople()).find(p => p.id === id);
+    if (!person) { res.status(404).json({ error: 'Not found' }); return; }
+    const ev: Event[] = [{ at: person.joinedAt, kind: 'joined', text: `Joined Vyasa as ${person.role.replace('_', ' ')}` }];
+    if (person.approvedAt) ev.push({ at: person.approvedAt, kind: 'approved', text: 'Approved' });
+    for (const l of await sql`SELECT logged_in_at, user_agent FROM login_sessions WHERE user_id = ${id} ORDER BY logged_in_at DESC LIMIT 15`) {
+      const ua = String(l.user_agent ?? '');
+      ev.push({ at: l.logged_in_at, kind: 'login', text: `Signed in${/android/i.test(ua) ? ' · Android' : /iphone|ipad/i.test(ua) ? ' · iPhone' : /windows|macintosh|linux/i.test(ua) ? ' · computer' : ''}` });
+    }
+    for (const m of await sql`SELECT sent_at, subject FROM email_logs WHERE recipient_id = ${id} ORDER BY sent_at DESC LIMIT 20`) {
+      ev.push({ at: m.sent_at, kind: 'email', text: `Emailed: ${m.subject}` });
+    }
+    let stats: { label: string; value: string }[] = [];
+    if (person.group === 'patient') {
+      for (const b of await sql`
+        SELECT b.created_at, b.status, b.consultation_type, u.name AS doctor FROM booking_requests b LEFT JOIN users u ON u.id = b.doctor_id
+        WHERE b.account_id = ${id} ORDER BY b.created_at DESC LIMIT 20`) {
+        ev.push({ at: b.created_at, kind: 'booking', text: `Booked ${b.consultation_type === 'video' ? 'a video consult' : b.consultation_type === 'phone' ? 'a phone consult' : 'a visit'} with ${b.doctor ?? 'a doctor'} · ${b.status}` });
+      }
+      for (const c of await sql`SELECT created_at, mode, status FROM care_requests WHERE account_id = ${id} ORDER BY created_at DESC LIMIT 20`) {
+        ev.push({ at: c.created_at, kind: 'request', text: `Asked doctors for a ${c.mode === 'clinic' ? 'clinic visit' : `${c.mode} consult`} · ${c.status}` });
+      }
+      for (const v of await sql`
+        SELECT DISTINCT ON (v.id) v.created_at, v.date, v.doctor_name FROM patient_links pl JOIN visits v ON v.patient_id = pl.patient_id
+        WHERE pl.account_id = ${id} AND v.voided_at IS NULL ORDER BY v.id, v.created_at DESC LIMIT 20`) {
+        ev.push({ at: v.created_at ?? v.date, kind: 'visit', text: `Received a prescription from ${v.doctor_name}` });
+      }
+      for (const o of await sql`
+        SELECT o.created_at, o.kind, o.status, p.name AS partner FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
+        WHERE o.account_id = ${id} ORDER BY o.created_at DESC LIMIT 20`) {
+        ev.push({ at: o.created_at, kind: 'order', text: `${o.kind === 'lab' ? 'Booked tests' : 'Ordered medicines'} at ${o.partner ?? 'a partner'} · ${String(o.status).replace(/_/g, ' ')}` });
+      }
+      const [pr] = await sql`SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE relation <> 'self')::int AS fam FROM patient_profiles WHERE account_id = ${id}`;
+      stats = [{ label: 'People on account', value: `${pr.n}${pr.fam ? ` (${pr.fam} family)` : ''}` }, { label: 'Activity', value: person.activityLabel }];
+    } else if (person.group === 'doctor') {
+      for (const d of await sql`
+        SELECT date, COUNT(*)::int AS n FROM visits WHERE doctor_id = ${id} AND voided_at IS NULL
+        GROUP BY date ORDER BY date DESC LIMIT 20`) {
+        ev.push({ at: `${d.date}T12:00:00+05:30`, kind: 'visit', text: `${d.n} consultation${d.n === 1 ? '' : 's'}` });
+      }
+      for (const d of await sql`
+        SELECT (created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS day, COUNT(*)::int AS n FROM booking_requests WHERE doctor_id = ${id}
+        GROUP BY 1 ORDER BY 1 DESC LIMIT 20`) {
+        ev.push({ at: `${d.day}T12:00:00+05:30`, kind: 'booking', text: `${d.n} booking request${d.n === 1 ? '' : 's'} received` });
+      }
+      const [c] = await sql`SELECT COUNT(*)::int AS n FROM clinics WHERE id IN (SELECT doctor_clinics(${id}::int))`;
+      stats = [{ label: 'Clinic hours set', value: person.flags.clinicReady ? 'Yes' : 'No' }, { label: 'Clinics', value: String(c.n) }, { label: 'Activity', value: person.activityLabel }];
+    } else if (person.group === 'pharmacy' || person.group === 'lab') {
+      for (const d of await sql`
+        SELECT (created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS day, COUNT(*)::int AS n FROM partner_orders WHERE partner_id = ${id}
+        GROUP BY 1 ORDER BY 1 DESC LIMIT 20`) {
+        ev.push({ at: `${d.day}T12:00:00+05:30`, kind: 'order', text: `${d.n} ${person.group === 'lab' ? 'booking' : 'order'}${d.n === 1 ? '' : 's'} received` });
+      }
+      for (const d of await sql`
+        SELECT (created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS day, COUNT(*)::int AS n, COALESCE(SUM(total), 0)::int AS total
+        FROM partner_bills WHERE partner_id = ${id} AND voided_at IS NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 20`) {
+        ev.push({ at: `${d.day}T12:00:00+05:30`, kind: 'bill', text: `${d.n} counter bill${d.n === 1 ? '' : 's'} · ₹${Number(d.total).toLocaleString('en-IN')}` });
+      }
+      stats = [{ label: 'Activity', value: person.activityLabel }];
+    }
+    ev.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+
+    const notes = await sql`
+      SELECT n.id, n.body, n.created_at, a.name AS author FROM crm_notes n LEFT JOIN users a ON a.id = n.author_id
+      WHERE n.user_id = ${id} ORDER BY n.created_at DESC`;
+    const followups = await sql`
+      SELECT f.id, f.due_date::text AS due, f.note, f.done_at, f.created_at, a.name AS author FROM crm_followups f LEFT JOIN users a ON a.id = f.author_id
+      WHERE f.user_id = ${id} ORDER BY (f.done_at IS NULL) DESC, f.due_date ASC`;
+    res.json({
+      person, stats, timeline: ev.slice(0, 120),
+      notes: notes.map(n => ({ id: Number(n.id), body: n.body, at: n.created_at, author: n.author ?? '' })),
+      followups: followups.map(f => ({ id: Number(f.id), due: f.due, note: f.note ?? '', done: !!f.done_at, at: f.created_at, author: f.author ?? '' })),
+    });
+  } catch (e) {
+    console.error('[crm person]', e);
+    res.status(500).json({ error: 'Could not load this person' });
+  }
+});
+
+// ─── Notes, tags, follow-ups ─────────────────────────────────────────────────
+router.post('/people/:id/notes', async (req: Request, res: Response) => {
+  const body = str(req.body?.body, 2000);
+  if (body.length < 2) { res.status(400).json({ error: 'Write a note' }); return; }
+  try {
+    const [n] = await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${Number(req.params.id)}, ${req.user!.userId}, ${body}) RETURNING id, body, created_at`;
+    res.status(201).json({ id: Number(n.id), body: n.body, at: n.created_at, author: '' });
+  } catch (e) { console.error('[crm note]', e); res.status(500).json({ error: 'Could not save the note' }); }
+});
+router.delete('/notes/:noteId', async (req: Request, res: Response) => {
+  try { await sql`DELETE FROM crm_notes WHERE id = ${Number(req.params.noteId)}`; res.json({ ok: true }); }
+  catch (e) { console.error('[crm note delete]', e); res.status(500).json({ error: 'Could not delete' }); }
+});
+
+router.put('/people/:id/tags', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const tags = [...new Set((Array.isArray(req.body?.tags) ? req.body.tags : []).map((t: unknown) => str(t, 30).toLowerCase()).filter(Boolean))].slice(0, 15) as string[];
+  try {
+    await sql.transaction([
+      sql`DELETE FROM crm_tags WHERE user_id = ${id}`,
+      ...tags.map(t => sql`INSERT INTO crm_tags (user_id, tag) VALUES (${id}, ${t}) ON CONFLICT DO NOTHING`),
+    ]);
+    res.json({ tags: tags.sort() });
+  } catch (e) { console.error('[crm tags]', e); res.status(500).json({ error: 'Could not save tags' }); }
+});
+
+router.post('/people/:id/followups', async (req: Request, res: Response) => {
+  const due = str(req.body?.due, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) { res.status(400).json({ error: 'Choose a date' }); return; }
+  try {
+    const [f] = await sql`
+      INSERT INTO crm_followups (user_id, author_id, due_date, note) VALUES (${Number(req.params.id)}, ${req.user!.userId}, ${due}, ${str(req.body?.note, 500) || null})
+      RETURNING id, due_date::text AS due, note, created_at`;
+    res.status(201).json({ id: Number(f.id), due: f.due, note: f.note ?? '', done: false, at: f.created_at, author: '' });
+  } catch (e) { console.error('[crm followup]', e); res.status(500).json({ error: 'Could not save' }); }
+});
+router.patch('/followups/:fid', async (req: Request, res: Response) => {
+  try {
+    await sql`UPDATE crm_followups SET done_at = CASE WHEN ${req.body?.done === true} THEN NOW() ELSE NULL END WHERE id = ${Number(req.params.fid)}`;
+    res.json({ ok: true });
+  } catch (e) { console.error('[crm followup done]', e); res.status(500).json({ error: 'Could not update' }); }
+});
+
+/** All open follow-ups (overdue first) — the team's to-do list. */
+router.get('/followups', async (_req: Request, res: Response) => {
+  try {
+    const rows = await sql`
+      SELECT f.id, f.due_date::text AS due, f.note, f.user_id, u.name, u.role, u.phone
+      FROM crm_followups f JOIN users u ON u.id = f.user_id
+      WHERE f.done_at IS NULL ORDER BY f.due_date ASC LIMIT 200`;
+    res.json(rows.map(r => ({ id: Number(r.id), due: r.due, note: r.note ?? '', userId: Number(r.user_id), name: r.name ?? '', role: r.role, phone: r.phone ?? '' })));
+  } catch (e) { console.error('[crm followups]', e); res.status(500).json({ error: 'Could not load follow-ups' }); }
+});
+
+export default router;

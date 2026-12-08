@@ -1010,6 +1010,33 @@ export async function runMigrations() {
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_file_shares_patient ON patient_file_shares(patient_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_file_shares_booking ON patient_file_shares(booking_id)`;
+  // Super admin CRM: the team's notes, tags and follow-up reminders per person.
+  await sql`
+    CREATE TABLE IF NOT EXISTS crm_notes (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_crm_notes_user ON crm_notes(user_id)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS crm_tags (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      tag TEXT NOT NULL,
+      PRIMARY KEY (user_id, tag)
+    )`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS crm_followups (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      due_date DATE NOT NULL,
+      note TEXT,
+      done_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_crm_followups_open ON crm_followups(due_date) WHERE done_at IS NULL`;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.

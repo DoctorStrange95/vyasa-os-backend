@@ -24,6 +24,7 @@ import appointmentsRouter from './routes/appointments';
 import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
+import crmRouter from './routes/crm';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
 import partnerAnalyticsRouter from './routes/partnerAnalytics';
@@ -291,6 +292,7 @@ app.use('/vitals', vitalsRouter);
 app.use('/appointments', appointmentsRouter);
 app.use('/clinics', clinicsRouter);
 app.use('/chat', chatRouter);
+app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
 app.use('/admin', adminRouter);
 app.use('/staff', staffRouter);
 app.use('/public/partner-applications', partnerApplicationLimiter);
