@@ -4,7 +4,7 @@ import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
-import { sendMail, approvalEmail, partnerApprovedEmail } from '../lib/mailer';
+import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail } from '../lib/mailer';
 
 const router = Router();
 
@@ -86,8 +86,32 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
     const mail = partnerApprovedEmail(existing.name as string, existing.role as string);
     sendMail(existing.email as string, mail.subject, mail.html);
   }
+  if (['pharmacy', 'lab'].includes(existing.role as string)) {
+    try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
+  }
   res.json({ ok: true });
 });
+
+/** Patients who asked "notify me" near this newly approved pharmacy / lab: tell them, once. */
+async function tellWaitlist(partnerId: number, kind: 'pharmacy' | 'lab') {
+  const rows = await sql`
+    UPDATE service_waitlist w SET notified_at = NOW()
+    FROM partners p, users u
+    WHERE p.user_id = ${partnerId} AND u.id = w.account_id AND w.kind = ${kind} AND w.notified_at IS NULL
+      AND (
+        (w.lat IS NOT NULL AND p.lat IS NOT NULL AND 6371 * acos(LEAST(1, GREATEST(-1,
+            cos(radians(w.lat)) * cos(radians(p.lat)) * cos(radians(p.lng) - radians(w.lng)) + sin(radians(w.lat)) * sin(radians(p.lat)))))
+          <= GREATEST(COALESCE(p.radius_km, 0)::float8, 25))
+        OR (COALESCE(w.city, '') <> '' AND LOWER(TRIM(w.city)) = LOWER(TRIM(COALESCE(p.city, ''))))
+        OR (COALESCE(w.pincode, '') <> '' AND COALESCE(p.pincode, '') <> '' AND LEFT(w.pincode, 3) = LEFT(p.pincode, 3))
+      )
+    RETURNING u.email, u.name, p.name AS partner_name, p.city AS partner_city`;
+  for (const r of rows) {
+    if (!r.email) continue;
+    const m = serviceNearYouEmail({ patientName: (r.name as string) || 'there', kind, partnerName: r.partner_name as string, city: (r.partner_city as string) || '' });
+    sendMail(r.email as string, m.subject, m.html);
+  }
+}
 
 // ─── Reject / suspend a user ──────────────────────────────────────────────────
 

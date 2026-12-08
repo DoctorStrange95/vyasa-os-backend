@@ -984,6 +984,17 @@ export async function runMigrations() {
   // Compare quotes: one prescription sent to up to 3 pharmacies / labs at once
   // shares a group_id; confirming one closes the others ('not_chosen').
   // quote_items: what the business has, one true/false per line of the order.
+  // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.
+  await sql`
+    CREATE TABLE IF NOT EXISTS service_waitlist (
+      id SERIAL PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('pharmacy', 'lab')),
+      city TEXT, pincode TEXT, lat DOUBLE PRECISION, lng DOUBLE PRECISION,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      notified_at TIMESTAMPTZ,
+      UNIQUE (account_id, kind)
+    )`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_id TEXT`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_size INTEGER`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quote_items JSONB`;

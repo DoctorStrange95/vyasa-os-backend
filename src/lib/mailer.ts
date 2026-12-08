@@ -303,6 +303,18 @@ export function partnerApprovedEmail(name: string, kind: string): { subject: str
   };
 }
 
+/** To a patient on the waitlist: a pharmacy / lab near them is now on Vyasa. */
+export function serviceNearYouEmail(d: { patientName: string; kind: 'pharmacy' | 'lab'; partnerName: string; city: string }): { subject: string; html: string } {
+  const label = d.kind === 'lab' ? 'lab' : 'pharmacy';
+  return {
+    subject: `A ${label} near you is now on Vyasa — ${d.partnerName}`,
+    html: layout(`${d.kind === 'lab' ? 'Lab tests' : 'Medicines'} near you, on Vyasa`, `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.patientName)}, you asked us to tell you. <b>${escapeHtml(d.partnerName)}</b>${d.city ? ` in ${escapeHtml(d.city)}` : ''}
+        has joined Vyasa. You can now send your ${d.kind === 'lab' ? 'tests' : 'prescription'} to them from your health records and get a price back.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient/records" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open my health records →</a></p>`),
+  };
+}
+
 /** Tells the superadmin a pharmacy or lab signed up and is waiting for approval. */
 export function newPartnerSignupEmail(d: { kind: string; name: string; contactName: string; email: string; phone: string; licence: string; address: string }): { subject: string; html: string } {
   const label = d.kind === 'lab' ? 'Lab' : 'Pharmacy';

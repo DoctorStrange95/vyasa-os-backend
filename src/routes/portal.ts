@@ -866,6 +866,26 @@ function partnerOnly(req: Request, res: Response): boolean {
   return false;
 }
 
+/** "Notify me": none near the patient yet — email them when one is approved nearby. */
+router.post('/waitlist', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const b = req.body ?? {};
+  const kind = b.kind === 'lab' ? 'lab' : b.kind === 'pharmacy' ? 'pharmacy' : fail('Choose a pharmacy or a lab');
+  const ok = (n: unknown, max: number) => (typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= max ? n : null);
+  let lat = ok(b.lat, 90), lng = ok(b.lng, 180);
+  if (lat == null || lng == null) { lat = null; lng = null; }
+  const [u] = await sql`SELECT city FROM users WHERE id = ${req.user!.userId}`;
+  const city = str(b.city, 80) || (u?.city as string | null) || '';
+  const pincode = digits(b.pincode).slice(0, 6);
+  if (lat == null && !city && pincode.length !== 6) fail('Share your location, or enter your city or pincode');
+  await sql`
+    INSERT INTO service_waitlist (account_id, kind, city, pincode, lat, lng)
+    VALUES (${req.user!.userId}, ${kind}, ${city || null}, ${pincode || null}, ${lat}, ${lng})
+    ON CONFLICT (account_id, kind) DO UPDATE
+      SET city = EXCLUDED.city, pincode = EXCLUDED.pincode, lat = EXCLUDED.lat, lng = EXCLUDED.lng, created_at = NOW(), notified_at = NULL`;
+  res.json({ ok: true });
+}));
+
 /** Verified pharmacies / labs near the patient. For labs, the price of each test on the prescription. */
 router.get('/partners/nearby', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
@@ -886,6 +906,8 @@ router.get('/partners/nearby', requireAuth, handle(async (req, res) => {
   const found = await findNearbyPartners({ kind, lat, lng, city, pincode });
   res.json({
     requestedTests: tests,
+    // Where we looked, to say "coming soon to <place>" when there's nobody yet.
+    place: lat != null ? '' : (city || pincode),
     partners: found.map(p => {
       const matches = kind === 'lab' ? matchTests(tests, p.tests) : [];
       return {
