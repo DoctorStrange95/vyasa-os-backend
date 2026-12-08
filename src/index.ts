@@ -25,6 +25,7 @@ import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
+import { storageReady } from './lib/storage';
 import staffRouter from './routes/staff';
 import publicRouter from './routes/public';
 import orgRouter from './routes/org';
@@ -343,7 +344,16 @@ app.use('/care-requests', careRequestsRouter);
 app.use('/', nursingRouter);   // /nursing-notes, /mar
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
+  // fileStorage: whether each R2 setting is present (yes/no only — never the values).
+  const has = (k: string) => !!(process.env[k] ?? '').trim();
+  res.json({
+    status: 'ok', time: new Date().toISOString(),
+    fileStorage: {
+      ready: storageReady(),
+      R2_ACCOUNT_ID: has('R2_ACCOUNT_ID'), R2_ACCESS_KEY_ID: has('R2_ACCESS_KEY_ID'),
+      R2_SECRET_ACCESS_KEY: has('R2_SECRET_ACCESS_KEY'), R2_BUCKET: has('R2_BUCKET'),
+    },
+  });
 });
 
 // ─── Public profile settings (authenticated) ──────────────────────────────────

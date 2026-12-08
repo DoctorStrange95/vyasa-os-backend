@@ -8,38 +8,39 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 //   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET (Render env)
 
 let client: S3Client | null = null;
+const bucket = () => (process.env.R2_BUCKET ?? '').trim();
 
 export function storageReady(): boolean {
-  const e = process.env;
-  return !!(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET);
+  // Trimmed: a stray space pasted into Render must not switch uploads off.
+  return ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET'].every(k => !!(process.env[k] ?? '').trim());
 }
 
 function s3(): S3Client {
   if (!client) {
     client = new S3Client({
       region: 'auto',
-      endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-      credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID!, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY! },
+      endpoint: `https://${(process.env.R2_ACCOUNT_ID ?? '').trim()}.r2.cloudflarestorage.com`,
+      credentials: { accessKeyId: (process.env.R2_ACCESS_KEY_ID ?? '').trim(), secretAccessKey: (process.env.R2_SECRET_ACCESS_KEY ?? '').trim() },
     });
   }
   return client;
 }
 
 export async function putFile(key: string, body: Buffer, mime: string): Promise<void> {
-  await s3().send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET!, Key: key, Body: body, ContentType: mime }));
+  await s3().send(new PutObjectCommand({ Bucket: bucket(), Key: key, Body: body, ContentType: mime }));
 }
 
 /** A link that opens the file in the browser for `seconds` (default 5 minutes). */
 export async function fileLink(key: string, filename: string, mime: string, seconds = 300): Promise<string> {
   const safe = filename.replace(/[^\w.\- ]+/g, '_').slice(0, 120) || 'file';
   return getSignedUrl(s3(), new GetObjectCommand({
-    Bucket: process.env.R2_BUCKET!, Key: key,
+    Bucket: bucket(), Key: key,
     ResponseContentType: mime, ResponseContentDisposition: `inline; filename="${safe}"`,
   }), { expiresIn: seconds });
 }
 
 export async function deleteFile(key: string): Promise<void> {
-  await s3().send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET!, Key: key }));
+  await s3().send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }));
 }
 
 /** What the bytes really are (not what the name says). */
