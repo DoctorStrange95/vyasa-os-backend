@@ -1024,6 +1024,9 @@ export async function runMigrations() {
       UNIQUE (account_id, kind)
     )`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_id TEXT`;
+  // For analytics: when the first price was sent, and when the patient confirmed.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quoted_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_size INTEGER`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quote_items JSONB`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_group ON partner_orders(group_id) WHERE group_id IS NOT NULL`;

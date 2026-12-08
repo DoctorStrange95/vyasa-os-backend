@@ -1075,7 +1075,7 @@ router.post('/orders/:id/confirm', requireAuth, handle(async (req, res) => {
   // and close the others in one go: they're told the patient chose elsewhere.
   const [mine, others] = await sql.transaction([
     sql`
-      UPDATE partner_orders o SET status = 'confirmed', updated_at = NOW()
+      UPDATE partner_orders o SET status = 'confirmed', confirmed_at = NOW(), updated_at = NOW()
       WHERE o.id = ${id} AND o.account_id = ${me} AND o.status = 'quoted'
         AND NOT EXISTS (SELECT 1 FROM partner_orders x WHERE o.group_id IS NOT NULL AND x.group_id = o.group_id AND x.id <> o.id AND x.status = ANY(${CHOSEN}::text[]))
       RETURNING partner_id`,
@@ -1152,7 +1152,7 @@ router.post('/partner/orders/:id/respond', requireAuth, handle(async (req, res) 
   if (has && !has.some(Boolean)) fail('Nothing available? Use “Can’t take it” instead');
   await sql`
     UPDATE partner_orders SET status = 'quoted', quote_total = ${total}, partner_note = ${note || null}, slot = ${slot || null},
-      quote_items = ${has ? JSON.stringify(has) : null}::jsonb, updated_at = NOW()
+      quote_items = ${has ? JSON.stringify(has) : null}::jsonb, quoted_at = COALESCE(quoted_at, NOW()), updated_at = NOW()
     WHERE id = ${o.id} AND status = ${o.status}`;
   const n = (await orderById(o.id))!;
   const missing = has ? has.filter(x => !x).length : 0;
