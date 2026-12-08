@@ -214,14 +214,19 @@ export async function tick(): Promise<void> {
     const starting = await sql`UPDATE crm_campaigns SET status = 'sending', started_at = NOW() WHERE status = 'scheduled' AND scheduled_at <= NOW() RETURNING *`;
     for (const c of starting) {
       if (c.channel === 'inapp' || c.channel === 'both') {
-        const rs = await sql`SELECT user_id FROM crm_campaign_recipients WHERE campaign_id = ${c.id}`;
+        const rs = await sql`
+          SELECT r.user_id, u.name, u.city FROM crm_campaign_recipients r JOIN users u ON u.id = r.user_id
+          WHERE r.campaign_id = ${c.id}`;
         const ids = rs.map(r => Number(r.user_id));
-        // One insert for everyone; a clickable notification goes through the click tracker.
+        // Each person sees their own name; a clickable notification goes through the click tracker.
+        const who = (r: Record<string, any>) => ({ name: String(r.name || ''), city: r.city ? String(r.city) : undefined });
+        const titles = rs.map(r => personalise(c.subject || c.name, who(r)).slice(0, 200));
+        const messages = rs.map(r => personalise(String(c.body), who(r)).slice(0, 480));
         const links = ids.map(uid => (c.cta_url ? `${API()}/t/c/${tokenFor(Number(c.id), uid)}` : ''));
         await sql`
           INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
-          SELECT x.uid, 'campaign', ${c.subject || c.name}, ${String(c.body).slice(0, 480)}, 'campaign', ${String(c.id)}, NULLIF(x.link, '')
-          FROM unnest(${ids}::int[], ${links}::text[]) AS x(uid, link)`;
+          SELECT x.uid, 'campaign', x.title, x.message, 'campaign', ${String(c.id)}, NULLIF(x.link, '')
+          FROM unnest(${ids}::int[], ${titles}::text[], ${messages}::text[], ${links}::text[]) AS x(uid, title, message, link)`;
         for (const r of rs) notifyUser(Number(r.user_id), 'notification', { type: 'campaign' });
         if (c.channel === 'inapp') await sql`UPDATE crm_campaign_recipients SET status = 'sent', sent_at = NOW() WHERE campaign_id = ${c.id}`;
       }
@@ -270,9 +275,24 @@ export async function tick(): Promise<void> {
     console.error('[campaign worker]', e);
   } finally { busy = false; }
 }
+/** Early campaign bell messages went out with {first_name} unfilled: fill them in. */
+async function repairUnpersonalisedNotifications() {
+  const rows = await sql`
+    SELECT n.id, n.title, n.message, u.name, u.city FROM notifications n JOIN users u ON u.id = n.user_id
+    WHERE n.type = 'campaign' AND (n.title LIKE '%{%' OR n.message LIKE '%{%')`;
+  if (!rows.length) return;
+  const who = (r: Record<string, any>) => ({ name: String(r.name || ''), city: r.city ? String(r.city) : undefined });
+  await sql`
+    UPDATE notifications n SET title = x.title, message = x.message
+    FROM unnest(${rows.map(r => Number(r.id))}::int[], ${rows.map(r => personalise(String(r.title), who(r)))}::text[], ${rows.map(r => personalise(String(r.message ?? ''), who(r)))}::text[]) AS x(id, title, message)
+    WHERE n.id = x.id`;
+  console.log(`[crm] personalised ${rows.length} earlier campaign notification(s)`);
+}
+
 export async function startCampaignWorker() {
   // Anything left half-sent by a restart goes back in the queue.
   await sql`UPDATE crm_campaign_recipients SET status = 'queued' WHERE status = 'sending'`.catch(() => {});
+  await repairUnpersonalisedNotifications().catch(e => console.error('[crm] notification repair failed', e));
   setInterval(() => { void tick(); }, 60_000);
   void tick();
 }
