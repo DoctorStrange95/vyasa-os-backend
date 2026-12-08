@@ -25,6 +25,7 @@ import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
 import crmRouter from './routes/crm';
+import crmApprovals from './routes/crmApprovals';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
@@ -294,6 +295,7 @@ app.use('/appointments', appointmentsRouter);
 app.use('/clinics', clinicsRouter);
 app.use('/chat', chatRouter);
 app.use('/admin/crm/campaigns', crmCampaigns);
+app.use('/admin/crm/approvals', crmApprovals);
 app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
 app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);

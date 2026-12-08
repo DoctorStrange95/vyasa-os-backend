@@ -4,7 +4,7 @@ import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
-import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail } from '../lib/mailer';
+import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail, rejectionEmail, partnerRejectedEmail, escapeHtml } from '../lib/mailer';
 
 const router = Router();
 
@@ -80,7 +80,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
   }
 
   if (existing.email && ['clinic_admin', 'doctor'].includes(existing.role as string)) {
-    const mail = approvalEmail(existing.name as string);
+    const mail = approvalEmail(escapeHtml(String(existing.name).replace(/^\s*(dr\.?\s+)+/i, '')));
     sendMail(existing.email as string, mail.subject, mail.html);
   } else if (existing.email && ['pharmacy', 'lab'].includes(existing.role as string)) {
     const mail = partnerApprovedEmail(existing.name as string, existing.role as string);
@@ -165,11 +165,21 @@ async function tellWaitlist(partnerId: number, kind: 'pharmacy' | 'lab') {
 // ─── Reject / suspend a user ──────────────────────────────────────────────────
 
 router.post('/users/:id/reject', async (req: Request, res: Response) => {
-  const { reason } = req.body;
-  await sql`
-    UPDATE users SET approval_status = 'rejected', rejection_reason = ${reason ?? 'License not verified'}
-    WHERE id = ${req.params.id}
+  const reason = (typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '') || 'Registration could not be verified';
+  const [u] = await sql`
+    UPDATE users SET approval_status = 'rejected', rejection_reason = ${reason}, rejected_at = NOW()
+    WHERE id = ${Number(req.params.id)}
+    RETURNING name, email, role
   `;
+  if (!u) { res.status(404).json({ error: 'User not found' }); return; }
+  // The server tells them why — the same email whichever screen rejected them.
+  if (u.email && req.body?.notify !== false) {
+    const role = String(u.role);
+    const mail = role === 'pharmacy' || role === 'lab'
+      ? partnerRejectedEmail(String(u.name), role, reason)
+      : rejectionEmail(escapeHtml(String(u.name).replace(/^\s*(dr\.?\s+)+/i, '')), escapeHtml(reason), new Date());
+    sendMail(String(u.email), mail.subject, mail.html);
+  }
   res.json({ ok: true });
 });
 

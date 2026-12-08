@@ -40,7 +40,7 @@ function parseFrom(): { name?: string; email: string } {
   return m ? { name: m[1].trim().replace(/^"|"$/g, ''), email: m[2].trim() } : { email: FROM.trim() };
 }
 
-async function sendViaBrevoApi(to: string, subject: string, html: string, cc: string[] = [], headers: Record<string, string> = {}): Promise<void> {
+async function sendViaBrevoApi(to: string, subject: string, html: string, cc: string[] = [], headers: Record<string, string> = {}, replyTo = ''): Promise<void> {
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'api-key': BREVO_KEY!, 'content-type': 'application/json', accept: 'application/json' },
@@ -51,6 +51,7 @@ async function sendViaBrevoApi(to: string, subject: string, html: string, cc: st
       subject,
       htmlContent: html,
       ...(Object.keys(headers).length ? { headers } : {}),
+      ...(replyTo ? { replyTo: { email: replyTo } } : {}),
     }),
   });
   if (!res.ok) throw new Error(`Brevo API ${res.status}: ${await res.text()}`);
@@ -103,6 +104,50 @@ export async function sendMailNow(to: string, subject: string, html: string, hea
   if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], headers);
   if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, headers }); return; }
   throw new Error('Email is not set up on the server');
+}
+
+/** Where people's replies should land (the team inbox, not no-reply). */
+const SUPPORT = process.env.SUPPORT_EMAIL || 'support@vyasaa.com';
+
+/** One email the person is expected to reply to — replies go to the team inbox. Throws if not sent. */
+export async function sendReplyableMail(to: string, subject: string, html: string): Promise<void> {
+  if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], {}, SUPPORT);
+  if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, replyTo: SUPPORT }); return; }
+  throw new Error('Email is not set up on the server');
+}
+
+/** A plain written message from the team, in the Vyasa layout. */
+export function teamEmail(title: string, text: string): string {
+  const body = text.split(/\n{2,}/).map(par =>
+    `<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 12px">${escapeHtml(par).replace(/\n/g, '<br/>')}</p>`).join('');
+  return layout(escapeHtml(title), body);
+}
+
+/** To a doctor waiting for approval: send us your registration certificate. */
+export function certificateRequestEmail(doctorName: string): { subject: string; html: string } {
+  const name = escapeHtml(doctorName.replace(/^\s*(dr\.?\s+)+/i, '').trim());
+  return {
+    subject: `Action needed to approve your Vyasa account, Dr. ${name}`,
+    html: layout('One step to activate your account', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Dear Dr. ${name},</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Thank you for registering with Vyasa. Your account is waiting for approval.</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">We could not confirm your medical registration online. Please <strong>reply to this email with a copy of your medical registration certificate</strong> (or your registration number and the council that issued it).</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">We usually approve within a few hours of receiving it. This keeps Vyasa a trusted place for genuine, practising doctors — thank you for understanding.</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7;margin-top:18px">Warm regards,<br/>Dr Nilanjan Roy (MD, AIIMS)<br/>Founder, Vyasa</p>`),
+  };
+}
+
+/** To a pharmacy or lab whose application was not approved. */
+export function partnerRejectedEmail(name: string, kind: string, reason: string): { subject: string; html: string } {
+  const label = kind === 'lab' ? 'lab' : 'pharmacy';
+  return {
+    subject: `Your ${label} registration on Vyasa — update needed`,
+    html: layout('Registration update needed', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(name)},</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Thank you for registering your ${label} with Vyasa. We could not approve it yet.</p>
+      <p style="background:#fef2f2;border-left:4px solid #dc2626;padding:14px;border-radius:4px;color:#7f1d1d;font-size:13px;line-height:1.6"><strong>Reason:</strong> ${escapeHtml(reason)}</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Reply to this email or write to <strong>${SUPPORT}</strong> and we'll help you finish.</p>`),
+  };
 }
 
 /** A campaign email: the message, an optional button, the unsubscribe line and an open pixel. */
