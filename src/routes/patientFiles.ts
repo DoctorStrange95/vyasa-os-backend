@@ -9,7 +9,11 @@ import { storageReady, putFile, fileLink, deleteFile, sniffType } from '../lib/s
 // prescriptions, scans, discharge summaries. Stored in R2 (lib/storage), shared
 // per doctor: a file reaches only the doctor (and their clinic team) it was sent
 // to, lands on that clinic's record for the patient, and can be withdrawn.
-const router = Router();
+// Two routers, because portal accounts (patients) may only reach /portal/*:
+//   portalFiles  → mounted at /portal         (the patient)
+//   doctorFiles  → mounted at /patient-files  (doctors and their clinic team)
+export const portalFiles = Router();
+export const doctorFiles = Router();
 
 const KINDS = ['lab', 'prescription', 'scan', 'discharge', 'other'] as const;
 const MAX_BYTES = 10 * 1024 * 1024;
@@ -42,7 +46,7 @@ function fileToApi(f: Record<string, any>) {
 // ─── The patient ─────────────────────────────────────────────────────────────
 
 /** Upload one file (raw bytes). Query: kind, title, date, profileId, name, bookingId (optional: share at once). */
-router.post('/portal/files', requireAuth, express.raw({ type: () => true, limit: '11mb' }), handle(async (req, res) => {
+portalFiles.post('/files', requireAuth, express.raw({ type: () => true, limit: '11mb' }), handle(async (req, res) => {
   if (!patient(req, res) || !ready(res)) return;
   const me = req.user!.userId;
   const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -67,7 +71,7 @@ router.post('/portal/files', requireAuth, express.raw({ type: () => true, limit:
 }));
 
 /** My files, with who each is shared with. */
-router.get('/portal/files', requireAuth, handle(async (req, res) => {
+portalFiles.get('/files', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   const me = req.user!.userId;
   const files = await sql`SELECT * FROM patient_files WHERE account_id = ${me} AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 400`;
@@ -88,7 +92,7 @@ router.get('/portal/files', requireAuth, handle(async (req, res) => {
 }));
 
 /** Doctors I can send files to: my confirmed bookings (incl. accepted consult requests). */
-router.get('/portal/files/targets', requireAuth, handle(async (req, res) => {
+portalFiles.get('/files/targets', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   const rows = await sql`
     SELECT br.id, br.preferred_date, br.preferred_time, br.profile_id, br.consultation_type, u.name AS doctor_name, c.name AS clinic_name
@@ -102,7 +106,7 @@ router.get('/portal/files/targets', requireAuth, handle(async (req, res) => {
 }));
 
 /** Send some of my files to the doctor of one of my bookings. */
-router.post('/portal/files/share', requireAuth, handle(async (req, res) => {
+portalFiles.post('/files/share', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   const me = req.user!.userId;
   const ids = Array.isArray(req.body?.fileIds) ? (req.body.fileIds as unknown[]).map(x => str(x, 80)).filter(Boolean).slice(0, 30) : [];
@@ -125,7 +129,7 @@ router.post('/portal/files/share', requireAuth, handle(async (req, res) => {
 }));
 
 /** Stop sharing a file with a doctor. */
-router.post('/portal/files/:id/unshare', requireAuth, handle(async (req, res) => {
+portalFiles.post('/files/:id/unshare', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   await sql`
     UPDATE patient_file_shares s SET revoked_at = NOW()
@@ -134,7 +138,7 @@ router.post('/portal/files/:id/unshare', requireAuth, handle(async (req, res) =>
   res.json({ ok: true });
 }));
 
-router.get('/portal/files/:id/link', requireAuth, handle(async (req, res) => {
+portalFiles.get('/files/:id/link', requireAuth, handle(async (req, res) => {
   if (!patient(req, res) || !ready(res)) return;
   const [f] = await sql`SELECT * FROM patient_files WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND deleted_at IS NULL`;
   if (!f) { res.status(404).json({ error: 'File not found' }); return; }
@@ -142,7 +146,7 @@ router.get('/portal/files/:id/link', requireAuth, handle(async (req, res) => {
 }));
 
 /** Remove a file: gone from storage and from every doctor it was shared with. */
-router.delete('/portal/files/:id', requireAuth, handle(async (req, res) => {
+portalFiles.delete('/files/:id', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   const [f] = await sql`
     UPDATE patient_files SET deleted_at = NOW() WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND deleted_at IS NULL
@@ -156,7 +160,7 @@ router.delete('/portal/files/:id', requireAuth, handle(async (req, res) => {
 // ─── The doctor (and their clinic team) ──────────────────────────────────────
 
 /** Files a patient sent for this clinic record. */
-router.get('/patient-files', requireAuth, handle(async (req, res) => {
+doctorFiles.get('/', requireAuth, handle(async (req, res) => {
   const me = req.user!.userId;
   const patientId = str(req.query.patientId, 100);
   if (!patientId) { res.json([]); return; }
@@ -175,7 +179,7 @@ router.get('/patient-files', requireAuth, handle(async (req, res) => {
 }));
 
 /** Open one (marks it seen by me). */
-router.get('/patient-files/:id/link', requireAuth, handle(async (req, res) => {
+doctorFiles.get('/:id/link', requireAuth, handle(async (req, res) => {
   if (!ready(res)) return;
   const me = req.user!.userId;
   const [f] = await sql`
@@ -188,4 +192,4 @@ router.get('/patient-files/:id/link', requireAuth, handle(async (req, res) => {
   res.json({ url: await fileLink(f.r2_key, f.file_name || f.title || 'report', f.mime) });
 }));
 
-export default router;
+

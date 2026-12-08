@@ -600,6 +600,8 @@ function careToApi(r: Record<string, any>) {
     directDoctor: r.direct_doctor_id ? (r.direct_doctor_name ?? '') : null,
     // Linked request (clinic visit + video/phone "too"), and whether this one closed because the other was accepted.
     pairId: r.pair_id == null ? null : Number(r.pair_id), pairAccepted: r.closed_note === 'pair_accepted',
+    // The appointment it became (to send reports to the doctor who accepted).
+    bookingId: r.status === 'accepted' && r.booking_id != null ? Number(r.booking_id) : null,
     // The doctor has finished this consultation (the visit was saved).
     done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),

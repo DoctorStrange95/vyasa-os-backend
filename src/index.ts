@@ -24,7 +24,7 @@ import appointmentsRouter from './routes/appointments';
 import clinicsRouter from './routes/clinics';
 import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
-import patientFilesRouter from './routes/patientFiles';
+import { portalFiles, doctorFiles } from './routes/patientFiles';
 import staffRouter from './routes/staff';
 import publicRouter from './routes/public';
 import orgRouter from './routes/org';
@@ -299,7 +299,8 @@ app.use('/discharge', dischargeRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
-app.use('/', patientFilesRouter); // /portal/files…, /patient-files… (before /portal)
+app.use('/portal', portalFiles);          // the patient's files (before the portal router)
+app.use('/patient-files', doctorFiles);   // files patients sent, for doctors
 app.use('/portal', portalRouter);
 // A pharmacy's stock and picking an order from it (after the portal routes).
 app.use('/portal', partnerStockRouter);
