@@ -1091,6 +1091,18 @@ export async function runMigrations() {
       UNIQUE (partner_id, number)
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_bills_day ON partner_bills(partner_id, created_at DESC)`;
+  // Repair (Dec 2026): the first counter bills were saved with a serialised query
+  // as their number. Rebuild it from the prefix / FY / counter it carries.
+  await sql`
+    UPDATE partner_stock_moves m SET ref = (j.p->>0) || '/' || (j.p->>1) || '/' || LPAD(c.n::text, 5, '0')
+    FROM (SELECT id, (ref::jsonb)->'parameterizedQuery'->'params' AS p FROM partner_stock_moves WHERE ref LIKE '{"parameterizedQuery"%') j
+    JOIN mrn_counters c ON c.scope = j.p->>2
+    WHERE m.id = j.id`;
+  await sql`
+    UPDATE partner_bills b SET number = (j.p->>0) || '/' || (j.p->>1) || '/' || LPAD(c.n::text, 5, '0')
+    FROM (SELECT id, (number::jsonb)->'parameterizedQuery'->'params' AS p FROM partner_bills WHERE number LIKE '{"parameterizedQuery"%') j
+    JOIN mrn_counters c ON c.scope = j.p->>2
+    WHERE b.id = j.id`;
   // Purchasing: suppliers, and indents (purchase orders) sent to them and
   // received against — each received line becomes a stock batch.
   await sql`

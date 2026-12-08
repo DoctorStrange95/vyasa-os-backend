@@ -152,7 +152,9 @@ router.post('/partner/bills', handle(async (req, res) => {
 
   const id = `pb-${randomUUID()}`;
   const scope = `bill:${me}:${fyOf()}`;
-  const numberSql = sql`(SELECT ${st.prefix} || '/' || ${fyOf()} || '/' || LPAD(n::text, 5, '0') FROM mrn_counters WHERE scope = ${scope})`;
+  const prefix = st.prefix, fy = fyOf();
+  // NB: the Neon driver can't nest one sql`` inside another (it would be sent as
+  // text), so the "number from the counter" subquery is written out in each statement.
   // One transaction: the number, every stock deduction (the qty ≥ 0 check
   // refuses an oversell), the stock log, and the bill — all or nothing.
   const results = await sql.transaction([
@@ -161,11 +163,12 @@ router.post('/partner/bills', handle(async (req, res) => {
     ...takes.map(t => sql`UPDATE partner_batches SET qty = qty - ${t.qty} WHERE id = ${t.batchId} AND partner_id = ${me}`),
     ...takes.map(t => sql`
       INSERT INTO partner_stock_moves (partner_id, item_id, batch_id, change, reason, ref)
-      VALUES (${me}, ${t.itemId}, ${t.batchId}, ${-t.qty}, 'sale', ${numberSql})`),
+      VALUES (${me}, ${t.itemId}, ${t.batchId}, ${-t.qty}, 'sale',
+        (SELECT ${prefix} || '/' || ${fy} || '/' || LPAD(n::text, 5, '0') FROM mrn_counters WHERE scope = ${scope}))`),
     sql`
       INSERT INTO partner_bills (id, partner_id, number, scheme, customer_name, customer_phone, doctor_name, lines,
         gross, discount, taxable, cgst, sgst, round_off, total, payment_mode, received)
-      VALUES (${id}, ${me}, ${numberSql}, ${st.scheme}, ${str(b.customerName, 80) || null}, ${str(b.customerPhone, 15).replace(/\D/g, '') || null},
+      VALUES (${id}, ${me}, (SELECT ${prefix} || '/' || ${fy} || '/' || LPAD(n::text, 5, '0') FROM mrn_counters WHERE scope = ${scope}), ${st.scheme}, ${str(b.customerName, 80) || null}, ${str(b.customerPhone, 15).replace(/\D/g, '') || null},
         ${str(b.doctorName, 80) || null}, ${JSON.stringify(lines)}::jsonb,
         ${gross}, ${r2(gross - net)}, ${st.scheme === 'composition' ? net : taxable}, ${st.scheme === 'composition' ? 0 : cgst},
         ${st.scheme === 'composition' ? 0 : sgst}, ${roundOff}, ${total}, ${mode}, ${received})

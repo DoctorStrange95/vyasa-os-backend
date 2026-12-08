@@ -396,37 +396,8 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
 // ─── GET /public/doctors/featured — homepage carousel ─────────────────────────
 router.get('/doctors/featured', async (req: Request, res: Response) => {
   try {
-    const scheduleExists = sql`
-      EXISTS (
-        SELECT 1 FROM clinics c2, jsonb_array_elements(c2.schedule) d
-        WHERE c2.id IN (SELECT doctor_clinics(u.id))
-          AND (d->>'open')::boolean
-      )`;
-
-    // Completeness score: profile photo heavily weighted
-    const completeness = sql`
-      (CASE WHEN u.profile_photo_url IS NOT NULL AND u.profile_photo_url != '' THEN 5 ELSE 0 END
-       + CASE WHEN u.bio IS NOT NULL AND LENGTH(u.bio) > 20 THEN 2 ELSE 0 END
-       + CASE WHEN u.years_experience IS NOT NULL AND u.years_experience > 0 THEN 1 ELSE 0 END
-       + CASE WHEN u.city IS NOT NULL AND u.city != '' THEN 1 ELSE 0 END
-       + CASE WHEN u.consultation_fee IS NOT NULL THEN 1 ELSE 0 END
-       + CASE WHEN u.specialty IS NOT NULL AND u.specialty != '' THEN 1 ELSE 0 END)`;
-
-    // Dynamic score: bookings + recent login + profile completeness + has open schedule
-    const dynamicScore = sql`
-      (
-        -- Booking activity: up to 10 pts
-        LEAST(COALESCE(br.total_bookings, 0), 10)
-        -- Recent login within 7 days: 5 pts
-        + CASE WHEN ls.last_login > NOW() - INTERVAL '7 days' THEN 5 ELSE 0 END
-        -- Recent login within 30 days: 2 pts
-        + CASE WHEN ls.last_login > NOW() - INTERVAL '30 days' THEN 2 ELSE 0 END
-        -- Accepting patients with open schedule: 4 pts
-        + CASE WHEN u.accepting_patients = true AND ${scheduleExists} THEN 4 ELSE 0 END
-        -- Profile completeness (matches ${completeness})
-        + ${completeness}
-      )`;
-
+    // (Written out in one query: the Neon driver can't nest sql`` fragments —
+    // they'd be sent as text, so scores and "has a schedule" were never computed.)
     // Pinned (is_featured=true) doctors always first, rest ranked by dynamic score
     const rows = await sql`
       SELECT u.id, u.name, u.specialty, u.degrees, u.profile_slug, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v,
@@ -436,9 +407,27 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
              COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
              COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
              COALESCE(NULLIF(o.phone, ''), p.phone) AS phone,
-             ${scheduleExists} AS has_schedule,
-             ${completeness} AS completeness,
-             ${dynamicScore} AS score
+             EXISTS (
+               SELECT 1 FROM clinics c2, jsonb_array_elements(CASE WHEN jsonb_typeof(c2.schedule) = 'array' THEN c2.schedule ELSE '[]'::jsonb END) d
+               WHERE c2.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean) AS has_schedule,
+             (CASE WHEN u.profile_photo_url IS NOT NULL AND u.profile_photo_url != '' THEN 5 ELSE 0 END
+              + CASE WHEN u.bio IS NOT NULL AND LENGTH(u.bio) > 20 THEN 2 ELSE 0 END
+              + CASE WHEN u.years_experience IS NOT NULL AND u.years_experience > 0 THEN 1 ELSE 0 END
+              + CASE WHEN u.city IS NOT NULL AND u.city != '' THEN 1 ELSE 0 END
+              + CASE WHEN u.consultation_fee IS NOT NULL THEN 1 ELSE 0 END
+              + CASE WHEN u.specialty IS NOT NULL AND u.specialty != '' THEN 1 ELSE 0 END) AS completeness,
+             (LEAST(COALESCE(br.total_bookings, 0), 10)
+              + CASE WHEN ls.last_login > NOW() - INTERVAL '7 days' THEN 5 ELSE 0 END
+              + CASE WHEN ls.last_login > NOW() - INTERVAL '30 days' THEN 2 ELSE 0 END
+              + CASE WHEN u.accepting_patients = true AND EXISTS (
+               SELECT 1 FROM clinics c2, jsonb_array_elements(CASE WHEN jsonb_typeof(c2.schedule) = 'array' THEN c2.schedule ELSE '[]'::jsonb END) d
+               WHERE c2.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean) THEN 4 ELSE 0 END
+              + (CASE WHEN u.profile_photo_url IS NOT NULL AND u.profile_photo_url != '' THEN 5 ELSE 0 END
+              + CASE WHEN u.bio IS NOT NULL AND LENGTH(u.bio) > 20 THEN 2 ELSE 0 END
+              + CASE WHEN u.years_experience IS NOT NULL AND u.years_experience > 0 THEN 1 ELSE 0 END
+              + CASE WHEN u.city IS NOT NULL AND u.city != '' THEN 1 ELSE 0 END
+              + CASE WHEN u.consultation_fee IS NOT NULL THEN 1 ELSE 0 END
+              + CASE WHEN u.specialty IS NOT NULL AND u.specialty != '' THEN 1 ELSE 0 END)) AS score
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
       LEFT JOIN organizations o ON o.id = u.org_id
