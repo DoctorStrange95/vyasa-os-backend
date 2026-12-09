@@ -13,6 +13,7 @@ import { photoUrl } from '../lib/doctorPhoto';
 import { addNotification } from '../lib/notify';
 import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
+import { creditSignup } from '../lib/referrals';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -225,6 +226,8 @@ router.post('/signup', handle(async (req, res) => {
   } catch {
     res.status(409).json({ error: 'This email already has a Vyasa account. Sign in instead.' }); return;
   }
+
+  await creditSignup(Number(user.id), b.refCode);
 
   if (profile) {
     await sql`

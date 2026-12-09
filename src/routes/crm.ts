@@ -30,6 +30,8 @@ export interface Person {
   activity: number; activityLabel: string;
   flags: { booked: boolean; ordered: boolean; clinicReady: boolean; hasStock: boolean; hasPartnerOrders: boolean; recentDoctorBookings: boolean };
   tags: string[]; openFollowups: number; dueFollowups: number; notes: number;
+  /** Who invited them (Invite & Recommend), and how many people they brought. */
+  invitedBy: { id: number; name: string } | null; invited: number;
 }
 
 export async function loadPeople(): Promise<Person[]> {
@@ -52,7 +54,9 @@ export async function loadPeople(): Promise<Person[]> {
       COALESCE((SELECT array_agg(t.tag ORDER BY t.tag) FROM crm_tags t WHERE t.user_id = u.id), '{}') AS tags,
       (SELECT COUNT(*)::int FROM crm_followups f WHERE f.user_id = u.id AND f.done_at IS NULL) AS open_followups,
       (SELECT COUNT(*)::int FROM crm_followups f WHERE f.user_id = u.id AND f.done_at IS NULL AND f.due_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS due_followups,
-      (SELECT COUNT(*)::int FROM crm_notes n WHERE n.user_id = u.id) AS notes
+      (SELECT COUNT(*)::int FROM crm_notes n WHERE n.user_id = u.id) AS notes,
+      u.referred_by, (SELECT r.name FROM users r WHERE r.id = u.referred_by) AS referred_by_name,
+      (SELECT COUNT(*)::int FROM users x WHERE x.referred_by = u.id) AS invited
     FROM users u
     LEFT JOIN LATERAL (SELECT MAX(l.logged_in_at) AS last_login, COUNT(*)::int AS logins FROM login_sessions l WHERE l.user_id = u.id) ls ON TRUE
     LEFT JOIN partners pa ON pa.user_id = u.id
@@ -87,6 +91,7 @@ export async function loadPeople(): Promise<Person[]> {
         hasPartnerOrders: r.partner_orders > 0, recentDoctorBookings: !!r.doctor_recent_bookings,
       },
       tags: (r.tags as string[]) ?? [], openFollowups: r.open_followups, dueFollowups: r.due_followups, notes: r.notes,
+      invitedBy: r.referred_by ? { id: Number(r.referred_by), name: r.referred_by_name ?? '' } : null, invited: Number(r.invited) || 0,
     };
   });
 }
@@ -106,6 +111,8 @@ const SEGMENTS: { key: string; label: string; hint: string; test: (p: Person) =>
   { key: 'never_logged_in', label: 'Never signed in after joining', hint: '', test: p => p.logins === 0 && p.status === 'approved' },
   { key: 'inactive30', label: 'Inactive for 30+ days', hint: 'No sign-in for a month', test: p => p.stage === 'inactive' },
   { key: 'loyal', label: 'Loyal users', hint: 'Active and using Vyasa a lot', test: p => p.stage === 'loyal' },
+  { key: 'inviters', label: 'Brought people to Vyasa', hint: 'Someone joined from their invite — say thanks', test: p => p.invited > 0 },
+  { key: 'invited', label: 'Joined from an invite', hint: '', test: p => p.invitedBy != null },
 ];
 
 export function filterPeople(all: Person[], q: Record<string, unknown>) {
@@ -129,6 +136,7 @@ export function filterPeople(all: Person[], q: Record<string, unknown>) {
     sort === 'name' ? (a, b) => a.name.localeCompare(b.name)
     : sort === 'activity' ? (a, b) => b.activity - a.activity
     : sort === 'last_active' ? (a, b) => t(b.lastLogin) - t(a.lastLogin)
+    : sort === 'invited' || (!sort && seg.key === 'inviters') ? (a, b) => b.invited - a.invited || t(b.joinedAt) - t(a.joinedAt)
     : (a, b) => t(b.joinedAt) - t(a.joinedAt));
   return list;
 }

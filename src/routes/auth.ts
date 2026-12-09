@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
+import { creditSignup } from '../lib/referrals';
 
 const router = Router();
 
@@ -28,6 +29,7 @@ const RegisterSchema = z.object({
   clinicIds: z.string().optional(),
   clinicName: z.string().optional(),
   invitedByUserId: z.number().optional(),
+  refCode: z.string().max(20).optional(),
 });
 
 const LoginSchema = z.object({
@@ -116,6 +118,8 @@ router.post('/register', async (req: Request, res: Response) => {
               ${clinicIds ?? null}, ${invitedClinicName ?? null}, ${invitedByUserId ?? null})
       RETURNING id, name, email, role, specialty, degrees, phone, clinic_id, approval_status
     `;
+    // A brand-new account opened from someone's invite link (a reapplication never counts).
+    await creditSignup(Number(user.id), parsed.data.refCode);
   }
 
   // Auto-create a default clinic for anyone who owns their own practice.

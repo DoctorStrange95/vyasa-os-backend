@@ -22,7 +22,8 @@ declare global {
 // the clinic's records (patients, visits, billing …) through the staff API —
 // only their own portal API and the sign-in endpoints.
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
-const PORTAL_PATHS = ['/portal', '/auth'];
+// '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
+const PORTAL_PATHS = ['/portal', '/auth', '/invites'];
 
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;

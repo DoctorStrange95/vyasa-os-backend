@@ -110,9 +110,9 @@ export async function sendMailNow(to: string, subject: string, html: string, hea
 const SUPPORT = process.env.SUPPORT_EMAIL || 'support@vyasaa.com';
 
 /** One email the person is expected to reply to — replies go to the team inbox. Throws if not sent. */
-export async function sendReplyableMail(to: string, subject: string, html: string): Promise<void> {
-  if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], {}, SUPPORT);
-  if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, replyTo: SUPPORT }); return; }
+export async function sendReplyableMail(to: string, subject: string, html: string, replyTo: string = SUPPORT): Promise<void> {
+  if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], {}, replyTo);
+  if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, replyTo }); return; }
   throw new Error('Email is not set up on the server');
 }
 
@@ -147,6 +147,20 @@ export function partnerRejectedEmail(name: string, kind: string, reason: string)
       <p style="color:#475569;font-size:14px;line-height:1.7">Thank you for registering your ${label} with Vyasa. We could not approve it yet.</p>
       <p style="background:#fef2f2;border-left:4px solid #dc2626;padding:14px;border-radius:4px;color:#7f1d1d;font-size:13px;line-height:1.6"><strong>Reason:</strong> ${escapeHtml(reason)}</p>
       <p style="color:#475569;font-size:14px;line-height:1.7">Reply to this email or write to <strong>${SUPPORT}</strong> and we'll help you finish.</p>`),
+  };
+}
+
+/** A doctor's one-time invitation to a colleague. */
+export function colleagueInviteEmail(d: { inviter: string; specialty: string; note: string; link: string }): { subject: string; html: string } {
+  const who = escapeHtml(d.inviter);
+  return {
+    subject: `${d.inviter} invited you to Vyasa`,
+    html: layout(`${who} invited you to Vyasa`, `
+      <p style="color:#475569;font-size:14px;line-height:1.7">${who}${d.specialty ? ` (${escapeHtml(d.specialty)})` : ''} uses Vyasa for prescriptions, patient records and online bookings — and thinks you'd find it useful too.</p>
+      ${d.note ? `<p style="background:#f0fdfa;border-left:4px solid ${TEAL};padding:12px 14px;border-radius:4px;color:#134e4a;font-size:13px;line-height:1.6;white-space:pre-line">${escapeHtml(d.note)}</p>` : ''}
+      <p style="color:#475569;font-size:14px;line-height:1.7">It's free for doctors and takes 2 minutes to join.</p>
+      <p style="margin:22px 0"><a href="${d.link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Join Vyasa →</a></p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">You got this email because ${who} asked us to invite you. We won't email you again about it.</p>`),
   };
 }
 

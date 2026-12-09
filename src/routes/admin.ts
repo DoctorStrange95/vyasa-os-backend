@@ -5,6 +5,7 @@ import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
 import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail, rejectionEmail, partnerRejectedEmail, escapeHtml } from '../lib/mailer';
+import { creditApproval } from '../lib/referrals';
 
 const router = Router();
 
@@ -54,7 +55,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
 
   // Fetch current state before update so we can generate slug if missing
   const [existing] = await sql`
-    SELECT name, email, role, profile_slug FROM users WHERE id = ${userId}
+    SELECT name, email, role, profile_slug, approval_status FROM users WHERE id = ${userId}
   `;
   if (!existing) { res.status(404).json({ error: 'User not found' }); return; }
 
@@ -89,6 +90,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
   if (['pharmacy', 'lab'].includes(existing.role as string)) {
     try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
   }
+  if (existing.approval_status !== 'approved') await creditApproval(userId);
   res.json({ ok: true });
 });
 

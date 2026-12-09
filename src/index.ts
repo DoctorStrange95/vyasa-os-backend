@@ -26,6 +26,7 @@ import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
 import crmRouter from './routes/crm';
 import crmApprovals from './routes/crmApprovals';
+import { invites, invitePublic } from './routes/invites';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
@@ -301,7 +302,9 @@ app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);
 app.use('/staff', staffRouter);
 app.use('/public/partner-applications', partnerApplicationLimiter);
+app.use('/public/invite', invitePublic);
 app.use('/public', publicRouter);
+app.use('/invites', invites);
 app.use('/org', orgRouter);
 app.use('/prescriptions', prescriptionsRouter);
 app.use('/labs', labsRouter);
