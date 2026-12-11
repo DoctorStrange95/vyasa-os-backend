@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import sql from '../db';
 import { cleanCode } from '../lib/referrals';
 import { loadPhoto, renderCard } from '../lib/shareCard';
+import { publicClinics } from '../lib/clinicInfo';
 
 // ─── Share-card pictures (public) ────────────────────────────────────────────
 // /public/card/invite/:code.png  — under a shared invite link
@@ -53,11 +54,13 @@ router.get('/doctor/:file', async (req: Request, res: Response) => {
       FROM users u
       WHERE u.profile_slug = ${slug} AND u.public_profile_enabled = true AND u.approval_status = 'approved'`;
     if (!u) { res.status(404).end(); return; }
+    const [clinic] = await publicClinics(Number(u.id), 1).catch(() => []);
     const card = {
       kind: 'booking' as const, name: drName(String(u.name ?? '')), degrees: String(u.degrees ?? ''),
       detail: [u.specialty, u.clinic_city || u.city].filter(Boolean).join(' · '), features: 'Online booking · Phone & video consults',
+      place: clinic ? [clinic.name, clinic.address.split(',')[0]].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') : '',
     };
-    const key = `d:${slug}:${hash(card.name, card.degrees, card.detail, hash(u.profile_photo_url))}`;
+    const key = `d:${slug}:${hash(card.name, card.degrees, card.detail, card.place, hash(u.profile_photo_url))}`;
     send(res, renderCard(key, { ...card, photo: await loadPhoto(u.profile_photo_url) }));
   } catch (e) { console.error('[card doctor]', e); res.status(500).end(); }
 });

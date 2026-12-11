@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import sql from '../db';
 import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
 import { cleanCode, ensureRefCode } from '../lib/referrals';
+import { publicClinics } from '../lib/clinicInfo';
 import { colleagueInviteEmail, sendReplyableMail } from '../lib/mailer';
 
 // ─── Invite & Recommend ──────────────────────────────────────────────────────
@@ -51,6 +52,8 @@ invites.get('/me', async (req: Request, res: Response) => {
       colleagues: pros.map(p => ({ name: p.name ?? '', role: p.role, status: p.approval_status, joinedAt: p.created_at })),
       // For the ready-made messages: "Dr X (MBBS, MD · Family Medicine)".
       me: { name: u.name ?? '', degrees: u.degrees ?? '', specialty: u.specialty ?? '', city: u.city ?? '' },
+      // Where patients can find them — goes into the "book me" message.
+      clinics: DOCTOR_ROLES.includes(String(u.role)) ? await publicClinics(me).catch(() => []) : [],
       canEmail: !portal,
       emailsLeft,
     });

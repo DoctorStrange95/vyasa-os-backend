@@ -17,6 +17,7 @@ export interface CardInput {
   name: string;
   degrees?: string;
   detail?: string;      // "Family Medicine · Rishikesh"
+  place?: string;       // "Roy Clinic, Barrage Road" (booking card)
   features?: string;    // small line at the bottom
   photo?: CardPhoto;
 }
@@ -58,10 +59,19 @@ function svg(c: CardInput): string {
   y += 4;
   if (c.degrees) { parts.push(`<text x="${TX}" y="${y}" font-size="32" font-weight="600" fill="#99f6e4">${x(clip(c.degrees, 32, TW, true))}</text>`); y += 46; }
   if (c.detail) { parts.push(`<text x="${TX}" y="${y}" font-size="29" font-weight="400" fill="#cbd5e1">${x(clip(c.detail, 29, TW))}</text>`); y += 44; }
-  y += 14;
-  parts.push(`<rect x="${TX}" y="${y - 6}" width="72" height="4" rx="2" fill="#2dd4bf"/>`);
-  y += 44;
-  parts.push(`<text x="${TX}" y="${y}" font-size="31" font-weight="700" fill="#ffffff">${tagline}</text>`);
+  if (c.place) {
+    // A small map pin, then the clinic.
+    parts.push(`<path transform="translate(${TX},${y - 24})" d="M10 0C4.5 0 0 4.4 0 9.8 0 17.2 10 27 10 27s10-9.8 10-17.2C20 4.4 15.5 0 10 0zm0 13.6a3.8 3.8 0 1 1 0-7.6 3.8 3.8 0 0 1 0 7.6z" fill="#5eead4"/>`);
+    parts.push(`<text x="${TX + 32}" y="${y}" font-size="27" font-weight="600" fill="#e2e8f0">${x(clip(c.place, 27, TW - 32, true))}</text>`);
+    y += 44;
+  }
+  // A two-line name plus a clinic leaves no room for the closing line above the footer.
+  if (!(c.place && lines.length > 1)) {
+    y += 14;
+    parts.push(`<rect x="${TX}" y="${y - 6}" width="72" height="4" rx="2" fill="#2dd4bf"/>`);
+    y += 44;
+    parts.push(`<text x="${TX}" y="${y}" font-size="31" font-weight="700" fill="#ffffff">${tagline}</text>`);
+  }
 
   const photo = c.photo
     ? `<image href="data:${c.photo.type};base64,${c.photo.body.toString('base64')}" x="${PX - R}" y="${PY - R}" width="${R * 2}" height="${R * 2}" preserveAspectRatio="xMidYMid slice" clip-path="url(#ph)"/>`
