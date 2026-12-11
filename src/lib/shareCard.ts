@@ -1,6 +1,7 @@
 import { readFileSync } from 'fs';
 import path from 'path';
 import { Resvg } from '@resvg/resvg-js';
+import jpeg from 'jpeg-js';
 
 // ─── Share cards ─────────────────────────────────────────────────────────────
 // The picture WhatsApp / Facebook / LinkedIn show under a shared Vyasa link
@@ -105,14 +106,19 @@ function svg(c: CardInput): string {
 }
 
 const cache = new Map<string, Buffer>();
-/** The card as a PNG. Cached by `key` (change the key when the details change). */
+/** The card as a JPEG. Cached by `key` (change the key when the details change). */
 export function renderCard(key: string, c: CardInput): Buffer {
   const hit = cache.get(key);
   if (hit) return hit;
-  const draw = (input: CardInput) => new Resvg(svg(input), {
-    fitTo: { mode: 'width', value: 1200 },
-    font: { fontFiles: FONTS, loadSystemFonts: false, defaultFontFamily: 'Inter' },
-  }).render().asPng();
+  // JPEG, not PNG: WhatsApp quietly drops preview pictures over ~300 KB, and a
+  // card with a photo is ~340 KB as PNG but ~100 KB as JPEG.
+  const draw = (input: CardInput) => {
+    const img = new Resvg(svg(input), {
+      fitTo: { mode: 'width', value: 1200 },
+      font: { fontFiles: FONTS, loadSystemFonts: false, defaultFontFamily: 'Inter' },
+    }).render();
+    return jpeg.encode({ data: img.pixels, width: img.width, height: img.height }, 86).data;
+  };
   let png: Buffer;
   try { png = draw(c); } catch (e) {
     if (!c.photo) throw e;

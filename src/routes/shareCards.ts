@@ -6,8 +6,9 @@ import { loadPhoto, renderCard } from '../lib/shareCard';
 import { publicClinics } from '../lib/clinicInfo';
 
 // ─── Share-card pictures (public) ────────────────────────────────────────────
-// /public/card/invite/:code.png  — under a shared invite link
-// /public/card/doctor/:slug.png  — under a shared booking page
+// /public/card/invite/:code.jpg  — under a shared invite link
+// /public/card/doctor/:slug.jpg  — under a shared booking page
+// (.png addresses from the first version still work and get the same JPEG)
 // Only details the person already shows publicly; patients never get a photo.
 const router = Router();
 const DOCTOR_ROLES = ['doctor', 'clinic_admin'];
@@ -15,14 +16,14 @@ const hash = (...v: unknown[]) => createHash('md5').update(v.map(x => String(x ?
 const drName = (n: string) => (/^\s*dr\b/i.test(n) ? n.replace(/^\s*dr\.?\s*/i, 'Dr ') : `Dr ${n}`);
 
 function send(res: Response, png: Buffer) {
-  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.send(png);
 }
 
 router.get('/invite/:file', async (req: Request, res: Response) => {
-  const code = cleanCode(String(req.params.file).replace(/\.png$/i, ''));
+  const code = cleanCode(String(req.params.file).replace(/\.(png|jpe?g)$/i, ''));
   try {
     const [u] = code.length >= 4 ? await sql`
       SELECT u.name, u.role, u.degrees, u.specialty, u.city, u.profile_photo_url, u.public_profile_enabled, u.approval_status,
@@ -39,14 +40,14 @@ router.get('/invite/:file', async (req: Request, res: Response) => {
       : role === 'pharmacy' || role === 'lab'
         ? { kind: 'invite' as const, name: String(u.business || name), detail: [role === 'lab' ? 'Diagnostic lab' : 'Pharmacy', u.business_city || u.city].filter(Boolean).join(' · '), features: 'Prescriptions · Quotes · Home delivery' }
         : { kind: 'invite' as const, name: doctor ? drName(name) : name, degrees: doctor ? String(u.degrees ?? '') : '', detail: [doctor ? u.specialty : '', u.city].filter(Boolean).join(' · '), features: 'Prescriptions · Records · Online bookings' };
-    const key = `i:${code}:${hash(card.name, (card as { degrees?: string }).degrees, card.detail, showPhoto ? hash(u.profile_photo_url) : '')}`;
+    const key = `ij:${code}:${hash(card.name, (card as { degrees?: string }).degrees, card.detail, showPhoto ? hash(u.profile_photo_url) : '')}`;
     const photo = showPhoto ? await loadPhoto(u.profile_photo_url) : null;
     send(res, renderCard(key, { ...card, photo }));
   } catch (e) { console.error('[card invite]', e); res.status(500).end(); }
 });
 
 router.get('/doctor/:file', async (req: Request, res: Response) => {
-  const slug = String(req.params.file).replace(/\.png$/i, '').slice(0, 120);
+  const slug = String(req.params.file).replace(/\.(png|jpe?g)$/i, '').slice(0, 120);
   try {
     const [u] = await sql`
       SELECT u.id, u.name, u.degrees, u.specialty, u.city, u.profile_photo_url,
@@ -60,7 +61,7 @@ router.get('/doctor/:file', async (req: Request, res: Response) => {
       detail: [u.specialty, u.clinic_city || u.city].filter(Boolean).join(' · '), features: 'Online booking · Phone & video consults',
       place: clinic ? [clinic.name, clinic.address.split(',')[0]].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') : '',
     };
-    const key = `d:${slug}:${hash(card.name, card.degrees, card.detail, card.place, hash(u.profile_photo_url))}`;
+    const key = `dj:${slug}:${hash(card.name, card.degrees, card.detail, card.place, hash(u.profile_photo_url))}`;
     send(res, renderCard(key, { ...card, photo: await loadPhoto(u.profile_photo_url) }));
   } catch (e) { console.error('[card doctor]', e); res.status(500).end(); }
 });
