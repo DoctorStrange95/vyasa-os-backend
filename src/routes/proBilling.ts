@@ -14,7 +14,9 @@ import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
 const KEY_ID = () => (process.env.RAZORPAY_KEY_ID ?? '').trim();
 const KEY_SECRET = () => (process.env.RAZORPAY_KEY_SECRET ?? '').trim();
 const WEBHOOK_SECRET = () => (process.env.RAZORPAY_WEBHOOK_SECRET ?? '').trim();
-const PRICE_PAISE = () => Number(process.env.PRO_PRICE_PAISE) || 29900; // ₹299 for 30 days (PRO_PRICE_PAISE in Render overrides)
+const PRICE_PAISE = () => Number(process.env.PRO_PRICE_PAISE) || 49900; // ₹499 a month — what is charged (PRO_PRICE_PAISE in Render overrides)
+/** The usual price, shown struck through while the launch offer runs (PRO_LIST_PRICE_PAISE overrides; 0 = no offer shown). */
+const LIST_PRICE_PAISE = () => (process.env.PRO_LIST_PRICE_PAISE != null ? Number(process.env.PRO_LIST_PRICE_PAISE) : 99900);
 const DAYS = 30;
 const configured = () => !!KEY_ID() && !!KEY_SECRET();
 const mode = () => (KEY_ID().startsWith('rzp_live_') ? 'live' : KEY_ID().startsWith('rzp_test_') ? 'test' : 'none');
@@ -61,7 +63,9 @@ pro.get('/status', requireAuth, async (req: Request, res: Response) => {
   try {
     const [u] = await sql`SELECT pro_until FROM users WHERE id = ${req.user!.userId}`;
     const until = u?.pro_until ? new Date(u.pro_until) : null;
-    res.json({ proUntil: until?.toISOString() ?? null, active: !!until && until.getTime() > Date.now(), price: PRICE_PAISE() / 100, days: DAYS, payments: configured() ? mode() : 'none' });
+    const list = LIST_PRICE_PAISE();
+    res.json({ proUntil: until?.toISOString() ?? null, active: !!until && until.getTime() > Date.now(), price: PRICE_PAISE() / 100,
+      listPrice: list > PRICE_PAISE() ? list / 100 : null, days: DAYS, payments: configured() ? mode() : 'none' });
   } catch (e) { console.error('[pro status]', e); res.status(500).json({ error: 'Could not check your plan' }); }
 });
 
