@@ -14,7 +14,7 @@ import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
 const KEY_ID = () => (process.env.RAZORPAY_KEY_ID ?? '').trim();
 const KEY_SECRET = () => (process.env.RAZORPAY_KEY_SECRET ?? '').trim();
 const WEBHOOK_SECRET = () => (process.env.RAZORPAY_WEBHOOK_SECRET ?? '').trim();
-const PRICE_PAISE = () => Number(process.env.PRO_PRICE_PAISE) || 99900; // ₹999
+const PRICE_PAISE = () => Number(process.env.PRO_PRICE_PAISE) || 29900; // ₹299 for 30 days (PRO_PRICE_PAISE in Render overrides)
 const DAYS = 30;
 const configured = () => !!KEY_ID() && !!KEY_SECRET();
 const mode = () => (KEY_ID().startsWith('rzp_live_') ? 'live' : KEY_ID().startsWith('rzp_test_') ? 'test' : 'none');
