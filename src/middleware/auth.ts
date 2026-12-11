@@ -24,7 +24,7 @@ declare global {
 // only their own portal API and the sign-in endpoints.
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
 // '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
-const PORTAL_PATHS = ['/portal', '/auth', '/invites'];
+const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push'];
 
 // "Last seen" for the command centre — written at most every 5 minutes per person.
 const seenAt = new Map<number, number>();

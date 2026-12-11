@@ -1,5 +1,6 @@
 import sql from '../db';
 import { notifyUser } from './realtime';
+import { sendPush } from './push';
 
 /**
  * A notification that stays in the doctor's bell until they clear it (new
@@ -15,5 +16,23 @@ export async function addNotification(userId: number, n: {
       INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
       VALUES (${userId}, ${n.type}, ${n.title.slice(0, 200)}, ${n.message.slice(0, 500)}, ${n.entityType ?? ''}, ${n.entityId ?? ''}, ${n.link ?? null})`;
     notifyUser(userId, 'notification', { type: n.type });
+    // And on their phone / computer, even when Vyasa is closed (not for campaigns).
+    const push = pushText(n);
+    if (push) void sendPush(userId, { ...push, link: n.link ?? '/', tag: `${n.type}:${n.entityId ?? ''}` });
   } catch (e) { console.error('[notification]', e); }
+}
+
+/**
+ * What a push alert says. Lock screens are visible to anyone nearby, so alerts
+ * never include a patient's name or problem — the details are inside Vyasa.
+ */
+function pushText(n: { type: string; title: string; message: string }): { title: string; body: string } | null {
+  switch (n.type) {
+    case 'campaign': return null;
+    case 'booking_request': return { title: 'New booking request', body: 'Tap to see it and confirm a time' };
+    case 'payment_reported': return { title: 'A patient says they paid', body: 'Check and confirm to release the prescription' };
+    case 'patient_files': return { title: 'A patient sent reports', body: 'Tap to view them before the visit' };
+    case 'invite': return { title: n.title, body: n.message };
+    default: return { title: 'New update in Vyasa', body: 'Tap to open' };
+  }
 }

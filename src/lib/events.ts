@@ -3,7 +3,7 @@ import sql from '../db';
 // ─── Failures the super admin should see ─────────────────────────────────────
 // Things that went wrong without anyone noticing (an email Brevo refused, an
 // upload that failed, a server error). Shown in CRM → Health. Never throws.
-export type EventKind = 'email_failed' | 'server_error' | 'upload_failed' | 'payment_failed' | 'campaign_failed' | 'job_failed';
+export type EventKind = 'email_failed' | 'server_error' | 'upload_failed' | 'payment_failed' | 'campaign_failed' | 'job_failed' | 'push_failed';
 
 const recent = new Map<string, number>(); // same message within a minute counts once
 export function recordEvent(kind: EventKind, message: string, detail?: Record<string, unknown>): void {
