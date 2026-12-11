@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { createHash } from 'crypto';
 import sql from '../db';
 import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
 import { cleanCode, ensureRefCode } from '../lib/referrals';
@@ -18,7 +19,7 @@ invites.get('/me', async (req: Request, res: Response) => {
   const me = req.user!.userId;
   try {
     const code = await ensureRefCode(me);
-    const [u] = await sql`SELECT role, profile_slug, public_profile_enabled, approval_status FROM users WHERE id = ${me}`;
+    const [u] = await sql`SELECT name, role, degrees, specialty, city, profile_slug, public_profile_enabled, approval_status FROM users WHERE id = ${me}`;
     const [{ opens }] = await sql`SELECT COALESCE(SUM(opens), 0)::int AS opens FROM referral_opens WHERE user_id = ${me}`;
     const joined = await sql`
       SELECT u.id, u.name, u.role, u.approval_status, u.created_at,
@@ -48,6 +49,8 @@ invites.get('/me', async (req: Request, res: Response) => {
       },
       // Patients who joined are never named — joining a health app can be private.
       colleagues: pros.map(p => ({ name: p.name ?? '', role: p.role, status: p.approval_status, joinedAt: p.created_at })),
+      // For the ready-made messages: "Dr X (MBBS, MD · Family Medicine)".
+      me: { name: u.name ?? '', degrees: u.degrees ?? '', specialty: u.specialty ?? '', city: u.city ?? '' },
       canEmail: !portal,
       emailsLeft,
     });
@@ -92,7 +95,7 @@ invitePublic.get('/:code', async (req: Request, res: Response) => {
   const code = cleanCode(req.params.code);
   try {
     const [u] = code.length >= 4 ? await sql`
-      SELECT u.name, u.role, u.specialty, u.city, u.profile_photo_url, u.profile_slug, u.public_profile_enabled, u.approval_status,
+      SELECT u.name, u.role, u.specialty, u.degrees, u.city, u.profile_photo_url, u.profile_slug, u.public_profile_enabled, u.approval_status,
              p.name AS business
       FROM users u LEFT JOIN partners p ON p.user_id = u.id
       WHERE u.ref_code = ${code} AND u.approval_status NOT IN ('rejected', 'suspended')` : [];
@@ -109,6 +112,9 @@ invitePublic.get('/:code', async (req: Request, res: Response) => {
       code, name: shown,
       kind: doctor ? 'doctor' : role === 'patient' || role === 'pharmacy' || role === 'lab' ? role : 'staff',
       specialty: doctor ? (u.specialty ?? '') : '',
+      degrees: doctor ? (u.degrees ?? '') : '',
+      // Changes when anything on the share picture changes, so previews refresh.
+      v: createHash('md5').update([shown, u.degrees, u.specialty, u.city, isPublic ? u.profile_photo_url : ''].map(x => String(x ?? '')).join('|')).digest('hex').slice(0, 10),
       city: role === 'patient' ? '' : (u.city ?? ''),
       photoUrl: isPublic ? (u.profile_photo_url ?? '') : '',
       profileUrl: isPublic && u.profile_slug ? `https://vyasaa.com/dr/${u.profile_slug}` : '',
