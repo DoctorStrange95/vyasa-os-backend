@@ -184,6 +184,6 @@ publicSettings.get('/', async (_req: Request, res: Response) => {
   try {
     const st = await getSettings();
     res.setHeader('Cache-Control', 'public, max-age=60');
-    res.json({ freeUntil: st.freeUntil, proPaymentsEnabled: st.proPaymentsEnabled });
-  } catch { res.json({ freeUntil: DEFAULTS().freeUntil, proPaymentsEnabled: false }); }
+    res.json({ freeUntil: st.freeUntil, proPaymentsEnabled: st.proPaymentsEnabled, doctorCertificateRequired: st.doctorCertificateRequired });
+  } catch { res.json({ freeUntil: DEFAULTS().freeUntil, proPaymentsEnabled: false, doctorCertificateRequired: true }); }
 });
