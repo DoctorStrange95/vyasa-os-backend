@@ -87,6 +87,7 @@ function layout(title: string, body: string): string {
 export function sendMail(to: string, subject: string, html: string, cc: string[] = []): void {
   if (!BREVO_KEY && !transporter) { console.warn(`✉️  skipped (mailer unconfigured): "${subject}" → ${to}`); return; }
   if (!to) { console.warn(`✉️  skipped (no recipient): "${subject}"`); return; }
+  if (/\.invalid$/i.test(to)) return; // clinic pharmacy / lab accounts have no inbox of their own
   console.log(`✉️  sending "${subject}" → ${to}…`);
   const send = BREVO_KEY
     ? sendViaBrevoApi(to, subject, html, cc)
@@ -105,6 +106,7 @@ export function sendMail(to: string, subject: string, html: string, cc: string[]
  * sendMail (fire-and-forget).
  */
 export async function sendMailNow(to: string, subject: string, html: string, headers: Record<string, string> = {}): Promise<void> {
+  if (/\.invalid$/i.test(to)) return;
   if (BREVO_KEY) return sendViaBrevoApi(to, subject, html, [], headers);
   if (transporter) { await transporter.sendMail({ from: FROM, to, subject, html, headers }); return; }
   throw new Error('Email is not set up on the server');

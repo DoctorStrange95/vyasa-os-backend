@@ -282,6 +282,14 @@ async function profileFor(id: number, group: string) {
         ], text: u.bio ? `About: ${u.bio}` : undefined });
       }
     }
+    const own = await sql`
+      SELECT p.user_id, p.kind, p.name, c.name AS clinic_name, pu.approval_status
+      FROM partners p JOIN users pu ON pu.id = p.user_id JOIN clinics c ON c.id = p.clinic_id
+      WHERE p.clinic_id IN (SELECT doctor_clinics(${id}::int)) ORDER BY c.name, p.kind`;
+    if (own.length) sections.push({ title: 'Clinic pharmacy & lab', items: own.map(o => ({
+      label: `${o.kind === 'lab' ? 'Lab' : 'Pharmacy'} · ${o.clinic_name ?? ''}`,
+      value: `${o.name ?? ''} (#${o.user_id}) · ${({ pending: 'Waiting for licence check', approved: 'Approved', rejected: 'Rejected', suspended: 'Blocked' } as Record<string, string>)[String(o.approval_status)] ?? String(o.approval_status ?? '')}`,
+    })) });
     clinics = (await sql`
       SELECT id, name, address, city, state, pincode, phone, fee, schedule, (lat IS NOT NULL) AS pinned, public_enabled
       FROM clinics WHERE id IN (SELECT doctor_clinics(${id}::int)) ORDER BY created_at ASC`).map(c => ({
@@ -291,8 +299,13 @@ async function profileFor(id: number, group: string) {
     }));
   } else if (group === 'pharmacy' || group === 'lab') {
     const [p] = await sql`
-      SELECT kind, name, contact_name, licence_no, nabl_no, gstin, phone, address, city, state, pincode, hours, home_service, (lat IS NOT NULL) AS pinned
-      FROM partners WHERE user_id = ${id}`;
+      SELECT p.kind, p.name, p.contact_name, p.licence_no, p.nabl_no, p.gstin, p.phone, p.address, p.city, p.state, p.pincode, p.hours, p.home_service,
+             (p.lat IS NOT NULL) AS pinned, p.clinic_id, c.name AS clinic_name,
+             o.id AS owner_id, o.name AS owner_name, o.approval_status AS owner_status, COALESCE(o.license_number, o.reg_number) AS owner_reg, o.medical_council AS owner_council,
+             a.name AS added_by_name, a.role AS added_by_role,
+             EXISTS (SELECT 1 FROM doctor_documents d WHERE d.user_id = p.user_id AND d.kind = 'registration') AS has_licence_file
+      FROM partners p LEFT JOIN clinics c ON c.id = p.clinic_id LEFT JOIN users o ON o.id = c.owner_id LEFT JOIN users a ON a.id = p.added_by
+      WHERE p.user_id = ${id}`;
     if (p) sections.push({ title: p.kind === 'lab' ? 'Lab' : 'Pharmacy', items: [
       { label: 'Business name', value: p.name ?? '' },
       { label: 'Contact person', value: p.contact_name ?? '' },
@@ -304,6 +317,14 @@ async function profileFor(id: number, group: string) {
       { label: 'Map pin', value: p.pinned ? 'Set' : 'Not set' },
       { label: 'Hours', value: p.hours ?? '' },
       { label: p.kind === 'lab' ? 'Home sample collection' : 'Home delivery', value: yes(!!p.home_service) },
+    ] });
+    if (p?.clinic_id) sections.push({ title: 'Belongs to a clinic', items: [
+      { label: 'Clinic', value: p.clinic_name ?? '' },
+      { label: 'Clinic owner', value: p.owner_id ? `${p.owner_name ?? ''} (#${p.owner_id})` : '—', warn: true },
+      { label: "Owner's registration", value: [p.owner_reg, p.owner_council].filter(Boolean).join(' · '), warn: true },
+      { label: "Owner's approval", value: ({ pending: 'Waiting', approved: 'Approved', rejected: 'Rejected', suspended: 'Blocked' } as Record<string, string>)[String(p.owner_status)] ?? String(p.owner_status ?? '') },
+      { label: 'Added by', value: p.added_by_name ? `${p.added_by_name} (${String(p.added_by_role ?? '').replace('_', ' ')})` : '—' },
+      { label: 'Licence document', value: p.has_licence_file ? 'Uploaded — open it from Approvals' : 'Not uploaded', warn: true },
     ] });
   }
   return { sections, clinics, photoUrl, publicUrl };

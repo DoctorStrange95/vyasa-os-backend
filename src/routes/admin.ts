@@ -6,6 +6,7 @@ import { nextMrn } from '../lib/mrn';
 import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
 import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail, rejectionEmail, partnerRejectedEmail, escapeHtml } from '../lib/mailer';
 import { creditApproval } from '../lib/referrals';
+import { tellClinicDecision } from './clinicPartners';
 
 const router = Router();
 
@@ -89,6 +90,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
   }
   if (['pharmacy', 'lab'].includes(existing.role as string)) {
     try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
+    if (existing.approval_status !== 'approved') void tellClinicDecision(userId, 'approved');
   }
   if (existing.approval_status !== 'approved') await creditApproval(userId);
   res.json({ ok: true });
@@ -182,6 +184,7 @@ router.post('/users/:id/reject', async (req: Request, res: Response) => {
       : rejectionEmail(escapeHtml(String(u.name).replace(/^\s*(dr\.?\s+)+/i, '')), escapeHtml(reason), new Date());
     sendMail(String(u.email), mail.subject, mail.html);
   }
+  if (['pharmacy', 'lab'].includes(String(u.role))) void tellClinicDecision(Number(req.params.id), 'rejected', reason);
   res.json({ ok: true });
 });
 

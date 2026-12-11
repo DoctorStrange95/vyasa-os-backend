@@ -1165,6 +1165,10 @@ export async function runMigrations() {
     )
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_followup_reminders_doctor ON followup_reminders(doctor_id, sent_at DESC)`;
+  // A clinic's own pharmacy / lab: a full partner account linked to the clinic (one of each per clinic).
+  await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS clinic_id TEXT`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_clinic_kind ON partners(clinic_id, kind) WHERE clinic_id IS NOT NULL`;
+  await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS added_by INTEGER`; // the doctor / clinic admin who opened it
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

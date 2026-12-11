@@ -15,6 +15,7 @@ import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmai
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 import { creditSignup } from '../lib/referrals';
 import { sendPush } from '../lib/push';
+import { alertClinicTeam } from './clinicPartners';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -100,7 +101,7 @@ function cleanProfile(b: Record<string, unknown>, partial = false) {
   return out;
 }
 
-function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown>) {
+export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown>) {
   const name = str(b.name, 160);
   if (name.length < 2) fail(`Enter the ${kind === 'lab' ? 'lab' : 'pharmacy'} name`);
   const contactName = str(b.contactName, 120);
@@ -1072,6 +1073,7 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   for (const { p, id, items } of made) {
     notifyUser(Number(p.user_id), 'partner_order', { id, kind });
     void sendPush(Number(p.user_id), { title: kind === 'lab' ? 'New test booking' : 'New prescription order', body: 'Tap to send your quote', link: '/partner/orders', tag: `order:${id}`, urgent: true });
+    void alertClinicTeam(Number(p.user_id), id); // a clinic's own pharmacy / lab: its staff get it
     try {
       if (p.email) {
         const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: rec.patient.name || 'A patient', count: items.length, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });

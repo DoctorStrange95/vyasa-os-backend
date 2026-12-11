@@ -28,9 +28,20 @@ async function loadApplicants() {
            (SELECT d.uploaded_at FROM doctor_documents d WHERE d.user_id = u.id AND d.kind = 'registration' ORDER BY d.uploaded_at DESC LIMIT 1) AS cert_at,
            (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_name,
            pt.kind AS partner_kind, pt.name AS partner_name, pt.contact_name AS partner_contact, pt.address AS partner_address,
-           pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence
+           pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence,
+           pt.clinic_id AS partner_clinic_id, pc.name AS partner_clinic_name,
+           concat_ws(', ', pc.address, pc.city, pc.pincode) AS partner_clinic_address,
+           po.id AS clinic_owner_id, po.name AS clinic_owner_name, po.approval_status AS clinic_owner_status,
+           COALESCE(po.license_number, po.reg_number) AS clinic_owner_reg, po.medical_council AS clinic_owner_council,
+           pa.id AS added_by_id, pa.name AS added_by_name, pa.role AS added_by_role,
+           (SELECT json_agg(json_build_object('id', cp.user_id, 'kind', cp.kind, 'name', cp.name, 'status', cu.approval_status) ORDER BY cp.kind)
+              FROM partners cp JOIN users cu ON cu.id = cp.user_id
+              WHERE cp.clinic_id IS NOT NULL AND cp.clinic_id IN (SELECT doctor_clinics(u.id))) AS clinic_partners
     FROM users u
     LEFT JOIN partners pt ON pt.user_id = u.id
+    LEFT JOIN clinics pc ON pc.id = pt.clinic_id
+    LEFT JOIN users po ON po.id = pc.owner_id
+    LEFT JOIN users pa ON pa.id = pt.added_by
     WHERE u.role NOT IN ('patient', 'superadmin')
     ORDER BY u.created_at DESC`;
 }
@@ -54,7 +65,16 @@ function toApi(r: Row, sameReg: Map<string, Row[]>) {
     partner: r.partner_kind ? {
       kind: r.partner_kind, name: r.partner_name ?? '', contact: r.partner_contact ?? '', address: r.partner_address ?? '',
       pincode: r.partner_pincode ?? '', gstin: r.partner_gstin ?? '', nabl: r.partner_nabl ?? '', licence: r.partner_licence ?? '',
+      // A clinic's own pharmacy / lab: whose clinic it is and who added it
+      clinic: r.partner_clinic_id ? {
+        id: String(r.partner_clinic_id), name: r.partner_clinic_name ?? '', address: r.partner_clinic_address ?? '',
+        owner: r.clinic_owner_id ? { id: Number(r.clinic_owner_id), name: r.clinic_owner_name ?? '', status: r.clinic_owner_status ?? '',
+          reg: r.clinic_owner_reg ?? '', council: r.clinic_owner_council ?? '' } : null,
+        addedBy: r.added_by_id ? { id: Number(r.added_by_id), name: r.added_by_name ?? '', role: r.added_by_role ?? '' } : null,
+      } : null,
     } : null,
+    // A doctor's clinic pharmacy / lab
+    clinicPartners: Array.isArray(r.clinic_partners) ? r.clinic_partners.map((c: Row) => ({ id: Number(c.id), kind: c.kind, name: c.name ?? '', status: c.status ?? '' })) : [],
   };
 }
 
@@ -103,7 +123,7 @@ router.post('/request-proof', async (req: Request, res: Response) => {
   } catch (e) { console.error('[crm request-proof]', e); res.status(500).json({ error: 'Could not send' }); }
 });
 
-/** A short-lived link to the doctor's registration certificate (private storage). */
+/** A short-lived link to the doctor's registration certificate, or a clinic pharmacy / lab's licence (private storage). */
 router.get('/:id/certificate', async (req: Request, res: Response) => {
   try {
     const [d] = await sql`

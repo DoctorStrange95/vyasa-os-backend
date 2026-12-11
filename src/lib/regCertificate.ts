@@ -33,21 +33,22 @@ export function imageSize(b: Buffer, mime: string): { w: number; h: number } | n
 }
 
 /** Check an uploaded certificate. Returns the file, or a message for the doctor. */
-export function readCertificate(raw: CertUpload | undefined | null): ReadyCert | { error: string } {
+export function readCertificate(raw: CertUpload | undefined | null, what = 'medical registration certificate'): ReadyCert | { error: string } {
+  const short = what.split(' ').pop() ?? 'file';
   const data = typeof raw?.data === 'string' ? raw.data.replace(/^data:[^;]+;base64,/, '') : '';
-  if (!data) return { error: 'Please upload your medical registration certificate' };
+  if (!data) return { error: `Please upload the ${what}` };
   // base64 is 4/3 of the file; refuse early before decoding something huge
-  if (data.length > Math.ceil(MAX_CERT_BYTES * 4 / 3) + 16) return { error: 'The certificate file must be 5 MB or smaller' };
+  if (data.length > Math.ceil(MAX_CERT_BYTES * 4 / 3) + 16) return { error: `The ${short} file must be 5 MB or smaller` };
   const body = Buffer.from(data, 'base64');
-  if (!body.length || body.length > MAX_CERT_BYTES) return { error: 'The certificate file must be 5 MB or smaller' };
+  if (!body.length || body.length > MAX_CERT_BYTES) return { error: `The ${short} file must be 5 MB or smaller` };
   const mime = sniffType(body);
-  if (!mime || !EXT[mime]) return { error: 'Upload the certificate as a PDF, JPG or PNG' };
+  if (!mime || !EXT[mime]) return { error: `Upload the ${short} as a PDF, JPG or PNG` };
   if (mime !== 'application/pdf') {
     const size = imageSize(body, mime);
-    if (size && Math.min(size.w, size.h) < MIN_SIDE) return { error: 'This picture is too small to read — upload a clear photo or scan of the whole certificate' };
+    if (size && Math.min(size.w, size.h) < MIN_SIDE) return { error: `This picture is too small to read — upload a clear photo or scan of the whole ${short}` };
   }
   const given = typeof raw?.name === 'string' ? raw.name.replace(/[^\w.\- ()]/g, '').slice(0, 80) : '';
-  return { body, mime, fileName: given || `registration-certificate.${EXT[mime]}` };
+  return { body, mime, fileName: given || `${what.replace(/\s+/g, '-')}.${EXT[mime]}` };
 }
 
 /** Put the file in private storage (before the account exists, so a failure stops sign-up cleanly). */
