@@ -32,7 +32,7 @@ export function pushPublicKey(): Promise<string> {
   return ready;
 }
 
-export interface PushMessage { title: string; body?: string; link?: string; tag?: string }
+export interface PushMessage { title: string; body?: string; link?: string; tag?: string; urgent?: boolean }
 
 /** Alert every device this person switched on. Never throws. */
 export async function sendPush(userId: number, m: PushMessage): Promise<void> {
@@ -40,7 +40,7 @@ export async function sendPush(userId: number, m: PushMessage): Promise<void> {
     const subs = await sql`SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ${userId}`;
     if (!subs.length) return;
     await pushPublicKey();
-    const payload = JSON.stringify({ title: m.title.slice(0, 80), body: (m.body ?? '').slice(0, 140), link: m.link || '/', tag: m.tag || undefined });
+    const payload = JSON.stringify({ title: m.title.slice(0, 80), body: (m.body ?? '').slice(0, 140), link: m.link || '/', tag: m.tag || undefined, urgent: !!m.urgent });
     await Promise.all(subs.map(async s => {
       try {
         await webpush.sendNotification({ endpoint: String(s.endpoint), keys: { p256dh: String(s.p256dh), auth: String(s.auth) } }, payload, { TTL: 60 * 60 * 24, urgency: 'high' });

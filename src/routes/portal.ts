@@ -719,7 +719,7 @@ async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) 
   for (const d of doctors) {
     // Pops up on the doctor's screen at once, wherever they are in the app.
     notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
-    void sendPush(d.doctor_id, { title: 'A patient near you needs a doctor', body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}` });
+    void sendPush(d.doctor_id, { title: 'A patient near you needs a doctor', body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}`, urgent: true });
     if (!d.email) continue;
     const area = d.km != null ? `about ${d.km < 1 ? '<1' : Math.round(d.km)} km from ${d.clinic_name}` : (city || pincode);
     const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who });
@@ -1070,7 +1070,7 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
       ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb, ${groupId}, ${groupId ? ids.length : null})`));
   for (const { p, id, items } of made) {
     notifyUser(Number(p.user_id), 'partner_order', { id, kind });
-    void sendPush(Number(p.user_id), { title: kind === 'lab' ? 'New test booking' : 'New prescription order', body: 'Tap to send your quote', link: '/partner/orders', tag: `order:${id}` });
+    void sendPush(Number(p.user_id), { title: kind === 'lab' ? 'New test booking' : 'New prescription order', body: 'Tap to send your quote', link: '/partner/orders', tag: `order:${id}`, urgent: true });
     try {
       if (p.email) {
         const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: rec.patient.name || 'A patient', count: items.length, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });

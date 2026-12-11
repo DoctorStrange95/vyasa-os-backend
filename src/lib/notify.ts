@@ -26,10 +26,10 @@ export async function addNotification(userId: number, n: {
  * What a push alert says. Lock screens are visible to anyone nearby, so alerts
  * never include a patient's name or problem — the details are inside Vyasa.
  */
-function pushText(n: { type: string; title: string; message: string }): { title: string; body: string } | null {
+function pushText(n: { type: string; title: string; message: string }): { title: string; body: string; urgent?: boolean } | null {
   switch (n.type) {
     case 'campaign': return null;
-    case 'booking_request': return { title: 'New booking request', body: 'Tap to see it and confirm a time' };
+    case 'booking_request': return { title: 'New booking request', body: 'Tap to see it and confirm a time', urgent: true };
     case 'payment_reported': return { title: 'A patient says they paid', body: 'Check and confirm to release the prescription' };
     case 'patient_files': return { title: 'A patient sent reports', body: 'Tap to view them before the visit' };
     case 'invite': return { title: n.title, body: n.message };
