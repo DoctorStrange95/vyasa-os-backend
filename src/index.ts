@@ -26,6 +26,7 @@ import chatRouter from './routes/chat';
 import adminRouter from './routes/admin';
 import crmRouter from './routes/crm';
 import crmApprovals from './routes/crmApprovals';
+import crmOps, { publicSettings } from './routes/crmOps';
 import { invites, invitePublic } from './routes/invites';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
@@ -48,6 +49,7 @@ import portalRouter from './routes/portal';
 import partnerStockRouter from './routes/partnerStock';
 import careRequestsRouter from './routes/careRequests';
 import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES } from './middleware/auth';
+import { recordEvent } from './lib/events';
 
 const app = express();
 const server = http.createServer(app);
@@ -303,12 +305,14 @@ app.use('/clinics', clinicsRouter);
 app.use('/chat', chatRouter);
 app.use('/admin/crm/campaigns', crmCampaigns);
 app.use('/admin/crm/approvals', crmApprovals);
+app.use('/admin/crm/ops', crmOps);
 app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
 app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);
 app.use('/staff', staffRouter);
 app.use('/public/partner-applications', partnerApplicationLimiter);
 app.use('/public/invite', invitePublic);
+app.use('/public/app-settings', publicSettings);
 app.use('/public/card', shareCards);
 app.use('/public', publicRouter);
 app.use('/invites', invites);
@@ -817,8 +821,9 @@ app.post('/api/drugs', requireAuth, async (req, res) => {
   res.status(201).json({ saved: true });
 });
 
-app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('[unhandled route error]', err);
+  recordEvent('server_error', `${req.method} ${req.path.replace(/\/\d+(?=\/|$)/g, '/:id')}: ${err.message}`.slice(0, 300));
   if (res.headersSent) return;
   // In production, never expose raw error messages (may leak DB schema/internals)
   const message = process.env.NODE_ENV === 'production'

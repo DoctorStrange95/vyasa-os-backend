@@ -1,0 +1,189 @@
+import { Router, Request, Response } from 'express';
+import sql from '../db';
+import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { onlineNow } from '../lib/realtime';
+import { storageReady } from '../lib/storage';
+import { cleanSetting, DEFAULTS, getSettings, saveSetting } from '../lib/settings';
+
+// ─── CRM: Live · Attention · Health · Settings ───────────────────────────────
+// What's happening now, which places need help, what's broken, and every
+// platform setting. Super admin only. No patient names or complaints here.
+const router = Router();
+router.use(requireAuth);
+router.use(requireSuperAdmin);
+
+const GROUP: Record<string, string> = { patient: 'patients', doctor: 'doctors', clinic_admin: 'doctors', pharmacy: 'pharmacies', lab: 'labs', superadmin: 'team' };
+const groupOf = (role: string) => GROUP[role] ?? 'clinic staff';
+const key = (c: unknown) => String(c ?? '').trim().toLowerCase();
+const title = (c: string) => c.replace(/\b\w/g, ch => ch.toUpperCase());
+
+/** Right now: who's online, who's searching for a doctor, what's waiting for an answer. */
+router.get('/live', async (_req: Request, res: Response) => {
+  try {
+    const online = onlineNow();
+    const onlineGroups: Record<string, number> = {};
+    for (const [role, n] of Object.entries(online.byRole)) onlineGroups[groupOf(role)] = (onlineGroups[groupOf(role)] ?? 0) + n;
+
+    const active = await sql`
+      SELECT role,
+        COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '15 minutes')::int AS m15,
+        COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '24 hours')::int AS h24,
+        COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '7 days')::int AS d7
+      FROM users WHERE role <> 'superadmin' GROUP BY role`;
+    const activeGroups: Record<string, { m15: number; h24: number; d7: number }> = {};
+    for (const r of active) {
+      const g = groupOf(String(r.role));
+      const a = activeGroups[g] ?? (activeGroups[g] = { m15: 0, h24: 0, d7: 0 });
+      a.m15 += r.m15; a.h24 += r.h24; a.d7 += r.d7;
+    }
+
+    // Patients searching for a doctor at this moment (no names or complaints).
+    const searching = await sql`
+      SELECT id, specialty, mode, city, created_at, expires_at,
+        (SELECT COUNT(*)::int FROM care_request_targets t WHERE t.request_id = c.id) AS doctors_asked
+      FROM care_requests c WHERE status = 'open' AND expires_at > NOW()
+      ORDER BY created_at ASC LIMIT 50`;
+    const [today] = await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM care_requests WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata') AS requests_today,
+        (SELECT COUNT(*)::int FROM care_requests WHERE status = 'accepted' AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata') AS accepted_today,
+        (SELECT COUNT(*)::int FROM booking_requests WHERE status = 'pending') AS bookings_waiting,
+        (SELECT COUNT(*)::int FROM booking_requests WHERE status = 'pending' AND created_at < NOW() - INTERVAL '2 hours') AS bookings_waiting_long,
+        (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'sent') AS orders_waiting_partner,
+        (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'sent' AND created_at < NOW() - INTERVAL '2 hours') AS orders_waiting_long,
+        (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'quoted') AS orders_waiting_patient,
+        (SELECT COUNT(*)::int FROM users WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND role <> 'superadmin') AS joined_today`;
+
+    res.json({
+      online: { total: online.total, groups: onlineGroups },
+      active: activeGroups,
+      searching: {
+        total: searching.length,
+        byMode: searching.reduce<Record<string, number>>((m, r) => { const k = String(r.mode ?? 'clinic'); m[k] = (m[k] ?? 0) + 1; return m; }, {}),
+        waitingLong: searching.filter(r => Date.now() - new Date(r.created_at).getTime() > 30 * 60_000).length,
+        list: searching.map(r => ({
+          id: Number(r.id), specialty: r.specialty || 'Any doctor', mode: r.mode ?? 'clinic', city: r.city ?? '',
+          since: r.created_at, expiresAt: r.expires_at, doctorsAsked: Number(r.doctors_asked) || 0,
+        })),
+      },
+      today,
+    });
+  } catch (e) { console.error('[crm live]', e); res.status(500).json({ error: 'Could not load live view' }); }
+});
+
+/** Each place: patient demand against doctors, pharmacies and labs there — and what to do about it. */
+router.get('/attention', async (_req: Request, res: Response) => {
+  try {
+    const demand = await sql`
+      SELECT city,
+        COUNT(*)::int AS requests,
+        COUNT(*) FILTER (WHERE status = 'accepted')::int AS answered,
+        COUNT(*) FILTER (WHERE status = 'expired' OR (status = 'open' AND expires_at < NOW()))::int AS unanswered,
+        COUNT(*) FILTER (WHERE status = 'open' AND expires_at > NOW())::int AS searching
+      FROM care_requests WHERE created_at > NOW() - INTERVAL '30 days' AND COALESCE(TRIM(city), '') <> ''
+      GROUP BY city`;
+    const doctors = await sql`
+      SELECT COALESCE(NULLIF(TRIM((SELECT c.city FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(TRIM(c.city), '') <> '' ORDER BY c.created_at ASC LIMIT 1)), ''), u.city) AS city,
+        (u.remote_phone IS TRUE OR u.remote_video IS TRUE) AS remote
+      FROM users u WHERE u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'`;
+    const partners = await sql`
+      SELECT p.city, p.kind, COUNT(*)::int AS n FROM partners p JOIN users u ON u.id = p.user_id
+      WHERE u.approval_status = 'approved' AND COALESCE(TRIM(p.city), '') <> '' GROUP BY p.city, p.kind`;
+    const waiting = await sql`
+      SELECT city, kind, COUNT(*)::int AS n FROM service_waitlist WHERE notified_at IS NULL AND COALESCE(TRIM(city), '') <> '' GROUP BY city, kind`;
+    const patients = await sql`
+      SELECT city, COUNT(*)::int AS n FROM users WHERE role = 'patient' AND COALESCE(TRIM(city), '') <> '' GROUP BY city`;
+
+    type Place = { city: string; requests: number; answered: number; unanswered: number; searching: number; doctors: number; remoteDoctors: number; pharmacies: number; labs: number; waitingPharmacy: number; waitingLab: number; patients: number };
+    const places = new Map<string, Place>();
+    const at = (c: unknown) => {
+      const k = key(c);
+      let p = places.get(k);
+      if (!p) { p = { city: title(k), requests: 0, answered: 0, unanswered: 0, searching: 0, doctors: 0, remoteDoctors: 0, pharmacies: 0, labs: 0, waitingPharmacy: 0, waitingLab: 0, patients: 0 }; places.set(k, p); }
+      return p;
+    };
+    for (const r of demand) { const p = at(r.city); p.requests += r.requests; p.answered += r.answered; p.unanswered += r.unanswered; p.searching += r.searching; }
+    for (const r of doctors) { if (!key(r.city)) continue; const p = at(r.city); p.doctors += 1; if (r.remote) p.remoteDoctors += 1; }
+    for (const r of partners) { const p = at(r.city); if (r.kind === 'lab') p.labs += r.n; else p.pharmacies += r.n; }
+    for (const r of waiting) { const p = at(r.city); if (r.kind === 'lab') p.waitingLab += r.n; else p.waitingPharmacy += r.n; }
+    for (const r of patients) { at(r.city).patients += r.n; }
+
+    const scored = [...places.values()].map(p => {
+      const reasons: string[] = [];
+      let score = 0;
+      if (p.unanswered) { reasons.push(`${p.unanswered} patient request${p.unanswered === 1 ? '' : 's'} went unanswered`); score += p.unanswered * 3; }
+      if (p.searching) { reasons.push(`${p.searching} searching right now`); score += p.searching * 2; }
+      if (p.requests && !p.doctors) { reasons.push('No doctor on Vyasa here'); score += 5; }
+      else if (p.doctors && p.requests / p.doctors >= 5) { reasons.push(`${p.requests} requests for ${p.doctors} doctor${p.doctors === 1 ? '' : 's'}`); score += 3; }
+      if (p.waitingPharmacy && !p.pharmacies) { reasons.push(`${p.waitingPharmacy} waiting for a pharmacy`); score += p.waitingPharmacy * 2; }
+      if (p.waitingLab && !p.labs) { reasons.push(`${p.waitingLab} waiting for a lab`); score += p.waitingLab * 2; }
+      if (p.patients >= 5 && !p.doctors) { reasons.push(`${p.patients} patients, no doctor`); score += 2; }
+      return { ...p, score, reasons };
+    }).sort((a, b) => b.score - a.score || b.requests - a.requests || b.patients - a.patients);
+
+    res.json({ places: scored.slice(0, 200), needHelp: scored.filter(p => p.score > 0).length });
+  } catch (e) { console.error('[crm attention]', e); res.status(500).json({ error: 'Could not load places' }); }
+});
+
+/** What's set up, what's failing, and what's been left waiting. */
+router.get('/health', async (_req: Request, res: Response) => {
+  try {
+    const st = await getSettings();
+    const keyId = (process.env.RAZORPAY_KEY_ID ?? '').trim();
+    const setup = [
+      { key: 'email', label: 'Email sending (Brevo)', ok: !!process.env.BREVO_API_KEY || !!process.env.SMTP_HOST, detail: process.env.BREVO_API_KEY ? 'Brevo connected' : process.env.SMTP_HOST ? 'SMTP connected' : 'Not set — no emails go out' },
+      { key: 'storage', label: 'File storage (reports, certificates)', ok: storageReady(), detail: storageReady() ? 'Cloudflare R2 connected' : 'Not set — uploads fail' },
+      { key: 'payments', label: 'Online payments (Razorpay)', ok: !st.proPaymentsEnabled || (!!keyId && !!process.env.RAZORPAY_KEY_SECRET), detail: !keyId ? (st.proPaymentsEnabled ? 'Pro is on but no keys — payments fail' : 'Not needed yet (Pro is off)') : `${keyId.startsWith('rzp_live_') ? 'Live' : 'Test'} keys${st.proPaymentsEnabled ? '' : ' · Pro is off'}` },
+      { key: 'webhook', label: 'Payment backup (webhook)', ok: !st.proPaymentsEnabled || !!process.env.RAZORPAY_WEBHOOK_SECRET, detail: process.env.RAZORPAY_WEBHOOK_SECRET ? 'Set' : 'Not set (recommended before charging)' },
+    ];
+    const counts = await sql`
+      SELECT kind, COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours')::int AS d1, COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::int AS d7
+      FROM system_events GROUP BY kind`;
+    const latest = await sql`SELECT id, kind, message, detail, created_at FROM system_events ORDER BY created_at DESC LIMIT 40`;
+    const [stuck] = await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM care_requests WHERE (status = 'expired' OR (status = 'open' AND expires_at < NOW())) AND created_at > NOW() - INTERVAL '7 days') AS unanswered_requests_7d,
+        (SELECT COUNT(*)::int FROM booking_requests WHERE status = 'pending' AND created_at < NOW() - INTERVAL '2 hours') AS bookings_waiting_2h,
+        (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'sent' AND created_at < NOW() - INTERVAL '2 hours') AS orders_unanswered_2h,
+        (SELECT COUNT(*)::int FROM users WHERE approval_status = 'pending' AND role NOT IN ('patient', 'superadmin') AND created_at < NOW() - INTERVAL '2 days') AS approvals_waiting_2d,
+        (SELECT COUNT(*)::int FROM crm_campaign_recipients WHERE status = 'failed') AS campaign_emails_failed`;
+    res.json({
+      setup,
+      failures: counts.map(c => ({ kind: c.kind, last24h: c.d1, last7d: c.d7 })),
+      latest: latest.map(e => ({ id: Number(e.id), kind: e.kind, message: e.message, detail: e.detail, at: e.created_at })),
+      waiting: stuck,
+      server: { upSince: new Date(Date.now() - process.uptime() * 1000).toISOString(), memoryMb: Math.round(process.memoryUsage().rss / 1048576) },
+    });
+  } catch (e) { console.error('[crm health]', e); res.status(500).json({ error: 'Could not load health' }); }
+});
+
+/** Every platform setting, with its default and when it was last changed. */
+router.get('/settings', async (_req: Request, res: Response) => {
+  try {
+    const values = await getSettings();
+    const changed = await sql`SELECT s.key, s.updated_at, u.name FROM app_settings s LEFT JOIN users u ON u.id = s.updated_by`;
+    res.json({ values, defaults: DEFAULTS(), changed: Object.fromEntries(changed.map(c => [c.key, { at: c.updated_at, by: c.name ?? '' }])) });
+  } catch (e) { console.error('[crm settings]', e); res.status(500).json({ error: 'Could not load settings' }); }
+});
+
+router.put('/settings/:key', async (req: Request, res: Response) => {
+  const k = String(req.params.key);
+  const checked = cleanSetting(k, req.body?.value);
+  if ('error' in checked) { res.status(400).json({ error: checked.error }); return; }
+  try {
+    await saveSetting(k, checked.value, req.user!.userId);
+    res.json({ values: await getSettings() });
+  } catch (e) { console.error('[crm setting save]', e); res.status(500).json({ error: 'Could not save' }); }
+});
+
+export default router;
+
+/** The few settings every app screen needs (no sign-in): the prelaunch date and whether Pro is on. */
+export const publicSettings = Router();
+publicSettings.get('/', async (_req: Request, res: Response) => {
+  try {
+    const st = await getSettings();
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.json({ freeUntil: st.freeUntil, proPaymentsEnabled: st.proPaymentsEnabled });
+  } catch { res.json({ freeUntil: DEFAULTS().freeUntil, proPaymentsEnabled: false }); }
+});

@@ -7,6 +7,8 @@ import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
 import { creditSignup } from '../lib/referrals';
 import { readCertificate, recordCertificate, storeCertificate, type ReadyCert } from '../lib/regCertificate';
+import { getSettings } from '../lib/settings';
+import { recordEvent } from '../lib/events';
 
 const router = Router();
 
@@ -87,7 +89,7 @@ router.post('/register', async (req: Request, res: Response) => {
   // Doctors signing up on their own must attach their registration certificate.
   // (Doctors invited by a clinic can add it later from the waiting screen.)
   const invited = invitedByUserId != null || !!clinicIds;
-  const certRequired = ['clinic_admin', 'doctor'].includes(effectiveRole) && !invited;
+  const certRequired = ['clinic_admin', 'doctor'].includes(effectiveRole) && !invited && (await getSettings()).doctorCertificateRequired;
   let cert: ReadyCert | null = null;
   let certKey = '';
   if (certRequired || parsed.data.regCertificate) {
@@ -115,6 +117,7 @@ router.post('/register', async (req: Request, res: Response) => {
     try { certKey = await storeCertificate(cert); }
     catch (e) {
       console.error('[register] certificate upload failed', e);
+      recordEvent('upload_failed', 'A doctor could not upload their certificate at sign-up', { reason: e instanceof Error ? e.message.slice(0, 200) : '' });
       res.status(503).json({ error: 'Could not upload your certificate just now — please try again in a minute.' }); return;
     }
   }
@@ -376,6 +379,7 @@ router.post('/registration-certificate', requireAuth, async (req: Request, res: 
     res.status(201).json({ uploaded: true, fileName: checked.fileName, uploadedAt: new Date().toISOString() });
   } catch (e) {
     console.error('[cert upload]', e);
+    recordEvent('upload_failed', 'A doctor could not upload their certificate', { reason: e instanceof Error ? e.message.slice(0, 200) : '' });
     res.status(503).json({ error: 'Could not upload your certificate just now — please try again in a minute.' });
   }
 });

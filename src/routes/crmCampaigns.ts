@@ -5,6 +5,8 @@ import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { loadPeople, filterPeople, type Person } from './crm';
 import { campaignEmail, escapeHtml, sendMailNow } from '../lib/mailer';
 import { notifyUser } from '../lib/realtime';
+import { getSettings } from '../lib/settings';
+import { recordEvent } from '../lib/events';
 
 // Campaigns: a message (email, in-app notification, or both) to a segment of
 // people. Emails go out in the background, at most CRM_DAILY_EMAIL_CAP a day
@@ -20,7 +22,10 @@ export const tracking = Router(); // public: /t/…
 
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const API = () => (process.env.PUBLIC_API_URL || 'https://vyasa-os-backend.onrender.com').replace(/\/$/, '');
-const CAP = () => Math.max(1, Number(process.env.CRM_DAILY_EMAIL_CAP) || 250);
+let capCache = 250;
+/** Campaign emails a day (CRM → Settings). */
+const CAP = () => capCache;
+const refreshCap = async () => { try { capCache = (await getSettings()).campaignDailyCap; } catch { /* keep last */ } };
 
 // Signed per-person token for tracking links (no guessing other people's links).
 const sign = (v: string) => createHmac('sha256', process.env.JWT_SECRET || 'vyasa').update(v).digest('base64url').slice(0, 22);
@@ -101,6 +106,7 @@ campaigns.get('/', async (_req, res) => {
       SELECT COUNT(*)::int AS today FROM crm_campaign_recipients r JOIN crm_campaigns c ON c.id = r.campaign_id
       WHERE r.status = 'sent' AND c.channel IN ('email', 'both') AND (r.sent_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
     const [{ out }] = await sql`SELECT COUNT(*)::int AS out FROM users WHERE marketing_opt_out_at IS NOT NULL`;
+    await refreshCap();
     res.json({ campaigns: list, dailyCap: CAP(), sentToday: today, unsubscribed: out });
   } catch (e) { console.error('[campaigns]', e); res.status(500).json({ error: 'Could not load campaigns' }); }
 });
@@ -209,6 +215,7 @@ let busy = false;
 export async function tick(): Promise<void> {
   if (busy) return;
   busy = true;
+  await refreshCap();
   try {
     // Campaigns whose time has come: in-app notifications go out at once.
     const starting = await sql`UPDATE crm_campaigns SET status = 'sending', started_at = NOW() WHERE status = 'scheduled' AND scheduled_at <= NOW() RETURNING *`;
@@ -264,6 +271,7 @@ export async function tick(): Promise<void> {
                     VALUES (${c.created_by ?? null}, ${uid}, ${r.email}, ${r.name ?? ''}, ${`campaign:${cid}`}, ${subject})`;
         } catch (e) {
           await sql`UPDATE crm_campaign_recipients SET status = 'failed', error = ${e instanceof Error ? e.message.slice(0, 300) : 'failed'} WHERE campaign_id = ${cid} AND user_id = ${uid}`;
+          recordEvent('campaign_failed', `Campaign email failed (campaign ${cid})`, { reason: e instanceof Error ? e.message.slice(0, 200) : 'failed' });
         }
         await new Promise(ok => setTimeout(ok, 120));
       }

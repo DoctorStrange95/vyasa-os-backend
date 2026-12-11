@@ -1122,6 +1122,28 @@ export async function runMigrations() {
     )
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_doctor_documents_user ON doctor_documents(user_id, kind, uploaded_at DESC)`;
+
+  // ─── Command centre: who's active, what failed, platform settings ───
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS system_events (
+      id BIGSERIAL PRIMARY KEY,
+      kind TEXT NOT NULL,
+      message TEXT NOT NULL,
+      detail JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_system_events_time ON system_events(created_at DESC)`;
+  await sql`DELETE FROM system_events WHERE created_at < NOW() - INTERVAL '60 days'`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.

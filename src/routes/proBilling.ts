@@ -2,6 +2,8 @@ import { Router, Request, Response } from 'express';
 import { createHmac, timingSafeEqual } from 'crypto';
 import sql from '../db';
 import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
+import { getSettings } from '../lib/settings';
+import { recordEvent } from '../lib/events';
 
 // ─── Vyasa Pro payments (Razorpay) ───────────────────────────────────────────
 // The server creates every order (so the amount can't be changed in the
@@ -14,9 +16,8 @@ import { requireAuth, PORTAL_ROLES } from '../middleware/auth';
 const KEY_ID = () => (process.env.RAZORPAY_KEY_ID ?? '').trim();
 const KEY_SECRET = () => (process.env.RAZORPAY_KEY_SECRET ?? '').trim();
 const WEBHOOK_SECRET = () => (process.env.RAZORPAY_WEBHOOK_SECRET ?? '').trim();
-const PRICE_PAISE = () => Number(process.env.PRO_PRICE_PAISE) || 49900; // ₹499 a month — what is charged (PRO_PRICE_PAISE in Render overrides)
-/** The usual price, shown struck through while the launch offer runs (PRO_LIST_PRICE_PAISE overrides; 0 = no offer shown). */
-const LIST_PRICE_PAISE = () => (process.env.PRO_LIST_PRICE_PAISE != null ? Number(process.env.PRO_LIST_PRICE_PAISE) : 99900);
+/** Price and offer come from CRM → Settings (₹), stored in paise here. */
+const prices = async () => { const st = await getSettings(); return { price: Math.round(st.proPrice * 100), list: Math.round(st.proListPrice * 100), enabled: st.proPaymentsEnabled }; };
 const DAYS = 30;
 const configured = () => !!KEY_ID() && !!KEY_SECRET();
 const mode = () => (KEY_ID().startsWith('rzp_live_') ? 'live' : KEY_ID().startsWith('rzp_test_') ? 'test' : 'none');
@@ -63,22 +64,24 @@ pro.get('/status', requireAuth, async (req: Request, res: Response) => {
   try {
     const [u] = await sql`SELECT pro_until FROM users WHERE id = ${req.user!.userId}`;
     const until = u?.pro_until ? new Date(u.pro_until) : null;
-    const list = LIST_PRICE_PAISE();
-    res.json({ proUntil: until?.toISOString() ?? null, active: !!until && until.getTime() > Date.now(), price: PRICE_PAISE() / 100,
-      listPrice: list > PRICE_PAISE() ? list / 100 : null, days: DAYS, payments: configured() ? mode() : 'none' });
+    const p = await prices();
+    res.json({ proUntil: until?.toISOString() ?? null, active: !!until && until.getTime() > Date.now(), price: p.price / 100,
+      listPrice: p.list > p.price ? p.list / 100 : null, days: DAYS, payments: configured() && p.enabled ? mode() : 'none' });
   } catch (e) { console.error('[pro status]', e); res.status(500).json({ error: 'Could not check your plan' }); }
 });
 
 /** Start a payment: Razorpay order for the Pro price, created here. */
 pro.post('/order', requireAuth, async (req: Request, res: Response) => {
   if (PORTAL_ROLES.includes(req.user!.role)) { res.status(403).json({ error: 'Not available for this account' }); return; }
+  const p = await prices();
+  if (!p.enabled) { res.status(403).json({ error: 'Vyasa Pro is not available yet — everything is free for now.' }); return; }
   if (!configured()) { res.status(503).json({ error: 'Online payment is being set up — please try again later.' }); return; }
   const me = req.user!.userId;
   try {
     const [u] = await sql`SELECT name, email, phone FROM users WHERE id = ${me}`;
     const order = await razorpay('/orders', {
       method: 'POST',
-      body: { amount: PRICE_PAISE(), currency: 'INR', receipt: `pro_${me}_${Date.now()}`.slice(0, 40), notes: { user_id: String(me), plan: `pro_${DAYS}d` } },
+      body: { amount: p.price, currency: 'INR', receipt: `pro_${me}_${Date.now()}`.slice(0, 40), notes: { user_id: String(me), plan: `pro_${DAYS}d` } },
     });
     await sql`
       INSERT INTO subscription_payments (user_id, razorpay_order_id, amount, currency, days)
@@ -107,7 +110,7 @@ pro.post('/verify', requireAuth, async (req: Request, res: Response) => {
     }
     const proUntil = await creditOrder(orderId, paymentId);
     res.json({ ok: true, proUntil });
-  } catch (e) { console.error('[pro verify]', e); res.status(502).json({ error: 'Could not confirm the payment yet — it will be added automatically once Razorpay confirms it.' }); }
+  } catch (e) { console.error('[pro verify]', e); recordEvent('payment_failed', 'A Pro payment could not be confirmed', { orderId, reason: e instanceof Error ? e.message.slice(0, 200) : '' }); res.status(502).json({ error: 'Could not confirm the payment yet — it will be added automatically once Razorpay confirms it.' }); }
 });
 
 /**

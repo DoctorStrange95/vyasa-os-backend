@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import { recordEvent } from './events';
 
 // Email transport, in order of preference:
 //   1. BREVO_API_KEY — Brevo HTTP API over port 443. REQUIRED on Render free
@@ -92,7 +93,10 @@ export function sendMail(to: string, subject: string, html: string, cc: string[]
     : transporter!.sendMail({ from: FROM, to, cc, subject, html }).then(() => undefined);
   send
     .then(() => console.log(`✉️  sent "${subject}" → ${to}`))
-    .catch(err => console.error(`✉️  FAILED "${subject}" → ${to}:`, err.message));
+    .catch(err => {
+      console.error(`✉️  FAILED "${subject}" → ${to}:`, err.message);
+      recordEvent('email_failed', `Email not sent: "${subject}"`, { to, reason: String(err.message).slice(0, 300) });
+    });
 }
 
 /**
