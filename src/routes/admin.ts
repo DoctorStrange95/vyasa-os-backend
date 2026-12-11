@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { requireAuth, requireSuperAdmin, setBlocked } from '../middleware/auth';
 import sql from '../db';
 import { maybeEncrypt } from '../lib/crypto';
 import { nextMrn } from '../lib/mrn';
@@ -92,6 +92,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
     try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
     if (existing.approval_status !== 'approved') void tellClinicDecision(userId, 'approved');
   }
+  setBlocked(userId, false);
   if (existing.approval_status !== 'approved') await creditApproval(userId);
   res.json({ ok: true });
 });
@@ -190,6 +191,7 @@ router.post('/users/:id/reject', async (req: Request, res: Response) => {
 
 router.post('/users/:id/suspend', async (req: Request, res: Response) => {
   await sql`UPDATE users SET approval_status = 'suspended' WHERE id = ${req.params.id}`;
+  setBlocked(Number(req.params.id), true);
   res.json({ ok: true });
 });
 
@@ -198,12 +200,14 @@ router.post('/users/:id/suspend', async (req: Request, res: Response) => {
 router.post('/users/:id/block', async (req: Request, res: Response) => {
   if (req.user!.role !== 'superadmin') { res.status(403).json({ error: 'Forbidden' }); return; }
   await sql`UPDATE users SET approval_status = 'suspended' WHERE id = ${req.params.id}`;
+  setBlocked(Number(req.params.id), true);
   res.json({ ok: true, status: 'suspended' });
 });
 
 router.post('/users/:id/unblock', async (req: Request, res: Response) => {
   if (req.user!.role !== 'superadmin') { res.status(403).json({ error: 'Forbidden' }); return; }
   await sql`UPDATE users SET approval_status = 'approved' WHERE id = ${req.params.id}`;
+  setBlocked(Number(req.params.id), false);
   res.json({ ok: true, status: 'approved' });
 });
 

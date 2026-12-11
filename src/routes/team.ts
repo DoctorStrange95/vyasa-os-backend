@@ -1,0 +1,222 @@
+import { Router, Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
+import sql from '../db';
+import { requireAuth, setBlocked } from '../middleware/auth';
+import { resolveOrgId } from './org';
+import { auditFromReq } from '../lib/audit';
+
+// ─── My Team: the clinic's own CRM ───────────────────────────────────────────
+// For the doctor who owns a clinic (clinic_admin) and for clinic / hospital
+// managers. One list of everyone who works there — doctors, nurses, reception,
+// pharmacist, lab technician, billing — with who is online, what each did
+// today, and the controls: access on / off, new password, change role, remove,
+// add. Plus the clinic's day at a glance, including its own pharmacy and lab.
+
+const router = Router();
+router.use(requireAuth);
+
+const MANAGERS = ['clinic_admin', 'clinic_manager', 'admin'];
+/** Roles a clinic can give its people (never owner, manager or super admin). */
+const STAFF_ROLES = ['doctor', 'nurse', 'receptionist', 'pharmacist', 'labtech', 'billing', 'admin'];
+const TEAM_ROLES = [...STAFF_ROLES, 'clinic_admin', 'clinic_manager'];
+const OPEN_ORDER = ['sent', 'quoted', 'confirmed', 'ready', 'out_for_delivery', 'sample_collected'];
+
+/** Midnight in India, as an instant, plus today's date (YYYY-MM-DD). */
+function istToday(): { start: string; date: string } {
+  const ist = new Date(Date.now() + 5.5 * 3_600_000);
+  const date = ist.toISOString().slice(0, 10);
+  return { start: new Date(Date.parse(`${date}T00:00:00Z`) - 5.5 * 3_600_000).toISOString(), date };
+}
+
+interface Scope { me: number; clinicIds: string[]; orgId: string; clinics: { id: string; name: string }[] }
+
+/** The clinics this manager runs: ones they own, plus their organisation's. */
+async function scopeOf(req: Request): Promise<Scope | null> {
+  const me = req.user!.userId;
+  if (!MANAGERS.includes(req.user!.role)) return null;
+  const orgId = (await resolveOrgId(me)) ?? '';
+  const clinics = await sql`
+    SELECT id, name FROM clinics
+    WHERE owner_id = ${me}
+       OR (${orgId} <> '' AND owner_id = (SELECT owner_id FROM organizations WHERE id = ${orgId}))
+    ORDER BY created_at ASC`;
+  return { me, orgId, clinicIds: clinics.map(c => String(c.id)), clinics: clinics.map(c => ({ id: String(c.id), name: String(c.name ?? 'Clinic') })) };
+}
+
+/** Everyone in this manager's team (or just one person, when id is given). */
+async function teamRows(s: Scope, id: number | null = null) {
+  const { start } = istToday();
+  return sql`
+    SELECT u.id, u.name, u.email, u.phone, u.role, u.approval_status, u.last_seen_at, u.created_at, u.specialty, u.degrees,
+           u.clinic_id, c.name AS clinic_name, c.owner_id AS clinic_owner,
+           (SELECT MAX(s.logged_in_at) FROM login_sessions s WHERE s.user_id = u.id) AS last_login,
+           (SELECT COUNT(*)::int FROM visits v WHERE v.doctor_id = u.id AND v.created_at >= ${start}) AS consults,
+           (SELECT COUNT(*)::int FROM prescriptions p WHERE p.doctor_id = u.id AND p.created_at >= ${start}) AS rx,
+           (SELECT COUNT(*)::int FROM vitals vt WHERE vt.recorded_by = u.name AND vt.clinic_id = ANY(${s.clinicIds}::text[]) AND vt.time >= ${start}) AS vitals,
+           (SELECT COUNT(*)::int FROM audit_log a WHERE a.actor_id = u.id AND a.action = 'patient.create' AND a.created_at >= ${start}) AS registered,
+           (SELECT COUNT(*)::int FROM audit_log a WHERE a.actor_id = u.id AND a.created_at >= ${start}) AS actions
+    FROM users u LEFT JOIN clinics c ON c.id = u.clinic_id
+    WHERE u.id <> ${s.me} AND u.role = ANY(${TEAM_ROLES}::text[])
+      AND u.approval_status IN ('approved', 'pending', 'suspended')
+      AND (${id}::int IS NULL OR u.id = ${id}::int)
+      AND (u.invited_by_user_id = ${s.me}
+           OR u.clinic_id = ANY(${s.clinicIds}::text[])
+           OR (${s.orgId} <> '' AND u.id IN (SELECT m.user_id FROM org_members m WHERE m.org_id = ${s.orgId})))
+    ORDER BY CASE u.approval_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, u.name`;
+}
+
+type Row = Record<string, any>;
+const toMember = (r: Row, s: Scope) => ({
+  id: Number(r.id), name: r.name ?? '', email: r.email ?? '', phone: r.phone ?? '', role: r.role,
+  status: r.approval_status as 'approved' | 'pending' | 'suspended',
+  specialty: r.specialty ?? '', degrees: r.degrees ?? '', clinicId: r.clinic_id ?? '', clinicName: r.clinic_name ?? '',
+  lastSeen: r.last_seen_at ?? null, lastLogin: r.last_login ?? null, joinedAt: r.created_at,
+  online: !!r.last_seen_at && Date.now() - new Date(r.last_seen_at).getTime() < 10 * 60_000,
+  today: { consults: Number(r.consults) || 0, rx: Number(r.rx) || 0, vitals: Number(r.vitals) || 0, registered: Number(r.registered) || 0, actions: Number(r.actions) || 0 },
+  // Owners and managers are shown but not changed from here; nobody edits themselves.
+  canManage: STAFF_ROLES.includes(r.role) && Number(r.clinic_owner) !== Number(r.id) && Number(r.id) !== s.me,
+});
+
+router.get('/', async (req: Request, res: Response) => {
+  try {
+    const s = await scopeOf(req);
+    if (!s) { res.status(403).json({ error: 'Only the clinic owner or manager can see the team' }); return; }
+    if (!s.clinicIds.length && !s.orgId) { res.json({ needsClinic: true, clinics: [], members: [], summary: null }); return; }
+    const members = (await teamRows(s)).map(r => toMember(r, s));
+    const { start, date } = istToday();
+    const [d] = await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM appointments a WHERE a.clinic_id = ANY(${s.clinicIds}::text[]) AND a.date = ${date} AND COALESCE(a.status, '') NOT IN ('cancelled')) AS appts,
+        (SELECT COUNT(*)::int FROM appointments a WHERE a.clinic_id = ANY(${s.clinicIds}::text[]) AND a.date = ${date} AND a.status = 'checked-in') AS waiting,
+        (SELECT COUNT(*)::int FROM appointments a WHERE a.clinic_id = ANY(${s.clinicIds}::text[]) AND a.date = ${date} AND a.status = 'in-consult') AS in_consult,
+        (SELECT COUNT(*)::int FROM appointments a WHERE a.clinic_id = ANY(${s.clinicIds}::text[]) AND a.date = ${date} AND a.status = 'completed') AS done,
+        (SELECT COALESCE(SUM(a.amount_paid), 0)::int FROM appointments a WHERE a.clinic_id = ANY(${s.clinicIds}::text[]) AND a.date = ${date}) AS collected,
+        (SELECT COUNT(*)::int FROM visits v WHERE v.clinic_id = ANY(${s.clinicIds}::text[]) AND v.created_at >= ${start}) AS consults,
+        (SELECT COUNT(*)::int FROM patients p WHERE p.clinic_id = ANY(${s.clinicIds}::text[]) AND p.created_at >= ${start} AND p.deleted_at IS NULL) AS new_patients,
+        (SELECT COUNT(*)::int FROM booking_requests b WHERE (b.clinic_id = ANY(${s.clinicIds}::text[]) OR b.doctor_id = ${s.me}) AND b.status = 'pending') AS bookings_pending`;
+    const partners = await sql`
+      SELECT p.user_id, p.kind, p.name, u.approval_status,
+        (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = p.user_id AND o.created_at >= ${start}) AS today,
+        (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = p.user_id AND o.status = ANY(${OPEN_ORDER}::text[])) AS open,
+        (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = p.user_id AND o.status = 'sent') AS waiting,
+        (SELECT COALESCE(SUM(o.quote_total), 0)::int FROM partner_orders o WHERE o.partner_id = p.user_id AND o.completed_at >= ${start}) AS sales
+      FROM partners p JOIN users u ON u.id = p.user_id WHERE p.clinic_id = ANY(${s.clinicIds}::text[]) ORDER BY p.kind`;
+    res.json({
+      needsClinic: false, clinics: s.clinics, members,
+      summary: {
+        appointments: Number(d.appts) || 0, waiting: Number(d.waiting) || 0, inConsult: Number(d.in_consult) || 0, done: Number(d.done) || 0,
+        collected: Number(d.collected) || 0, consults: Number(d.consults) || 0, newPatients: Number(d.new_patients) || 0,
+        bookingsPending: Number(d.bookings_pending) || 0,
+        online: members.filter(m => m.online && m.status === 'approved').length,
+        waitingApproval: members.filter(m => m.status === 'pending').length,
+        partners: partners.map(p => ({ id: Number(p.user_id), kind: p.kind, name: p.name ?? '', status: p.approval_status,
+          today: Number(p.today) || 0, open: Number(p.open) || 0, waiting: Number(p.waiting) || 0, sales: Number(p.sales) || 0 })),
+      },
+    });
+  } catch (e) { console.error('[team]', e); res.status(500).json({ error: 'Could not load your team' }); }
+});
+
+/** Look up one team member this manager may change. */
+async function manageable(req: Request, res: Response): Promise<{ s: Scope; m: ReturnType<typeof toMember> } | null> {
+  const s = await scopeOf(req);
+  if (!s) { res.status(403).json({ error: 'Only the clinic owner or manager can do this' }); return null; }
+  const [r] = await teamRows(s, Number(req.params.id));
+  if (!r) { res.status(404).json({ error: 'Not in your team' }); return null; }
+  const m = toMember(r, s);
+  if (!m.canManage) { res.status(403).json({ error: "This person's account is managed by the clinic owner" }); return null; }
+  return { s, m };
+}
+
+/** Turn someone's access off (signed out everywhere at once) or back on. */
+router.post('/:id/access', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    const on = req.body?.on === true;
+    if (t.m.status === 'pending') { res.status(400).json({ error: 'Approve or decline their request first' }); return; }
+    await sql`UPDATE users SET approval_status = ${on ? 'approved' : 'suspended'} WHERE id = ${t.m.id}`;
+    if (!on) await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
+    setBlocked(t.m.id, !on);
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), { access: on ? 'on' : 'off' });
+    res.json({ ok: true, status: on ? 'approved' : 'suspended' });
+  } catch (e) { console.error('[team access]', e); res.status(500).json({ error: 'Could not change access' }); }
+});
+
+/** A new temporary password, shown once to the manager. Signs them out everywhere. */
+router.post('/:id/reset-password', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    const password = randomBytes(6).toString('base64url');
+    await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)} WHERE id = ${t.m.id}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), { passwordReset: true });
+    res.json({ ok: true, tempPassword: password, email: t.m.email });
+  } catch (e) { console.error('[team reset]', e); res.status(500).json({ error: 'Could not reset the password' }); }
+});
+
+/** Change role (staff roles only). They are signed out so the new role takes effect. */
+router.patch('/:id', async (req: Request, res: Response) => {
+  const role = typeof req.body?.role === 'string' ? req.body.role : '';
+  if (!STAFF_ROLES.includes(role)) { res.status(400).json({ error: 'Choose a role' }); return; }
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    if (role === t.m.role) { res.json({ ok: true }); return; }
+    let name = t.m.name;
+    if (role === 'doctor' && !/^dr\.?\s/i.test(name)) name = `Dr. ${name}`;
+    await sql`UPDATE users SET role = ${role}, name = ${name} WHERE id = ${t.m.id}`;
+    if (t.s.orgId) await sql`UPDATE org_members SET role = ${role} WHERE org_id = ${t.s.orgId} AND user_id = ${t.m.id}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), { role: { from: t.m.role, to: role } });
+    res.json({ ok: true });
+  } catch (e) { console.error('[team role]', e); res.status(500).json({ error: 'Could not change the role' }); }
+});
+
+/** Remove from the clinic: they lose access to its patients at once. */
+router.delete('/:id', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    await sql`
+      UPDATE users SET approval_status = 'rejected', rejection_reason = 'Removed by the clinic', org_id = NULL,
+        clinic_id = CASE WHEN clinic_id = ANY(${t.s.clinicIds}::text[]) THEN NULL ELSE clinic_id END
+      WHERE id = ${t.m.id}`;
+    if (t.s.orgId) await sql`DELETE FROM org_members WHERE org_id = ${t.s.orgId} AND user_id = ${t.m.id}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
+    setBlocked(t.m.id, true);
+    auditFromReq(req, 'staff.remove', 'user', String(t.m.id), {});
+    res.json({ ok: true });
+  } catch (e) { console.error('[team remove]', e); res.status(500).json({ error: 'Could not remove them' }); }
+});
+
+/** Add someone directly: their account is ready, with a temporary password shown once. */
+router.post('/', async (req: Request, res: Response) => {
+  const b = req.body ?? {};
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  let name = str(b.name, 120);
+  const email = str(b.email, 160).toLowerCase();
+  const phone = str(b.phone, 20);
+  const role = str(b.role, 20);
+  if (name.length < 2) { res.status(400).json({ error: 'Enter their name' }); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { res.status(400).json({ error: 'Enter a valid email — they sign in with it' }); return; }
+  if (!STAFF_ROLES.includes(role)) { res.status(400).json({ error: 'Choose a role' }); return; }
+  if (role === 'doctor' && !/^dr\.?\s/i.test(name)) name = `Dr. ${name}`;
+  try {
+    const s = await scopeOf(req);
+    if (!s) { res.status(403).json({ error: 'Only the clinic owner or manager can add people' }); return; }
+    const clinicId = s.clinicIds.includes(str(b.clinicId, 80)) ? str(b.clinicId, 80) : s.clinicIds[0];
+    if (!clinicId) { res.status(400).json({ error: 'Add your clinic first (Settings → My Clinics)' }); return; }
+    const [taken] = await sql`SELECT id FROM users WHERE email = ${email}`;
+    if (taken) { res.status(409).json({ error: 'This email already has a Vyasa account. Send them an invite link instead, or use another email.' }); return; }
+    const password = randomBytes(6).toString('base64url');
+    const [u] = await sql`
+      INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id)
+      VALUES (${name}, ${email}, ${await bcrypt.hash(password, 10)}, ${role}, ${phone}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null})
+      RETURNING id`;
+    if (s.orgId) {
+      await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${s.orgId}, ${u.id}, ${role}) ON CONFLICT (org_id, user_id) DO NOTHING`;
+    }
+    auditFromReq(req, 'staff.create', 'user', String(u.id), { role, clinicId });
+    res.status(201).json({ id: Number(u.id), name, email, tempPassword: password });
+  } catch (e) { console.error('[team add]', e); res.status(500).json({ error: 'Could not add them' }); }
+});
+
+export default router;

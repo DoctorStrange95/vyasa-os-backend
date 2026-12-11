@@ -36,6 +36,15 @@ function touchSeen(userId: number) {
   sql`UPDATE users SET last_seen_at = NOW() WHERE id = ${userId}`.catch(() => {});
 }
 
+// People whose access was turned off (by their clinic or the super admin): refused
+// at once, not only when their 15-minute sign-in runs out.
+const blocked = new Set<number>();
+export function setBlocked(userId: number, on: boolean) { if (on) blocked.add(userId); else blocked.delete(userId); }
+export async function loadBlocked(): Promise<void> {
+  try { for (const r of await sql`SELECT id FROM users WHERE approval_status = 'suspended'`) blocked.add(Number(r.id)); }
+  catch (e) { console.error('[blocked users]', e); }
+}
+
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) {
@@ -49,6 +58,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
       res.status(403).json({ error: 'Not available for this account' });
       return;
     }
+    if (blocked.has(payload.userId)) { res.status(401).json({ error: 'Your access has been turned off. Contact your clinic.' }); return; }
     req.user = { ...payload, clinicId: effectiveClinicId(payload) };
     touchSeen(payload.userId);
     next();

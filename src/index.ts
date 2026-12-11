@@ -32,6 +32,7 @@ import { ensureRefCode } from './lib/referrals';
 import pushRouter from './routes/push';
 import clinicPartners from './routes/clinicPartners';
 import syncRouter from './routes/sync';
+import teamRouter from './routes/team';
 import { startFollowUpReminders } from './lib/followups';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
@@ -53,7 +54,7 @@ import billingRouter from './routes/billing';
 import portalRouter from './routes/portal';
 import partnerStockRouter from './routes/partnerStock';
 import careRequestsRouter from './routes/careRequests';
-import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES } from './middleware/auth';
+import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES, loadBlocked } from './middleware/auth';
 import { recordEvent } from './lib/events';
 
 const app = express();
@@ -324,6 +325,7 @@ app.use('/invites', invites);
 app.use('/push', pushRouter);
 app.use('/clinic-partners', clinicPartners);
 app.use('/sync', syncRouter);
+app.use('/team', teamRouter);
 app.post('/pro/webhook', proWebhook);
 app.use('/pro', pro);
 app.use('/org', orgRouter);
@@ -848,6 +850,7 @@ const PORT = Number(process.env.PORT ?? 3001);
 
 async function start() {
   await runMigrations();
+  await loadBlocked();
   startFollowUpReminders();
   void startCampaignWorker().catch(e => console.error('[campaign worker start]', e));
   try {

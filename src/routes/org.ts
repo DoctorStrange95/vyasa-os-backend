@@ -92,7 +92,7 @@ router.post('/register', async (req: Request, res: Response) => {
  * owner, or a doctor whose clinic belongs to the organisation). Those are found
  * too, and the link is repaired so every other query sees it.
  */
-async function resolveOrgId(userId: number): Promise<string | null> {
+export async function resolveOrgId(userId: number): Promise<string | null> {
   const [u] = await sql`SELECT org_id, clinic_id FROM users WHERE id = ${userId}`;
   if (u?.org_id) return u.org_id as string;
   const [m] = await sql`SELECT org_id FROM org_members WHERE user_id = ${userId} ORDER BY joined_at ASC LIMIT 1`;

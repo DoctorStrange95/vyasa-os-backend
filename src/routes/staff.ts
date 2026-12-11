@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { requireAuth } from '../middleware/auth';
+import { requireAuth, setBlocked } from '../middleware/auth';
 import sql from '../db';
 import { auditFromReq } from '../lib/audit';
 
@@ -163,6 +163,7 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
     }
   }
 
+  setBlocked(targetId, false);
   auditFromReq(req, 'staff.approve', 'user', String(targetId), { clinicId: assignClinic });
   res.json({ ok: true, clinicId: assignClinic });
 });
@@ -219,13 +220,21 @@ router.post('/create', async (req: Request, res: Response) => {
 // POST /staff/:id/reject
 router.post('/:id/reject', async (req: Request, res: Response) => {
   const targetId = Number(req.params.id);
-  const reason = (req.body as { reason?: string }).reason ?? 'Not approved by clinic';
+  const reason = String((req.body as { reason?: string }).reason ?? 'Not approved by clinic').slice(0, 300);
 
-  await sql`
+  // Only someone waiting to join THIS doctor's clinic can be declined here.
+  const [mine] = await sql`
     UPDATE users
     SET approval_status = 'rejected', rejection_reason = ${reason}
-    WHERE id = ${targetId}
-  `;
+    WHERE id = ${targetId} AND approval_status = 'pending'
+      AND role NOT IN ('clinic_admin', 'clinic_manager', 'superadmin', 'patient', 'pharmacy', 'lab')
+      AND (invited_by_user_id = ${req.user!.userId}
+           OR clinic_id IN (SELECT id FROM clinics WHERE owner_id = ${req.user!.userId})
+           OR (invited_by_user_id IS NULL AND EXISTS (
+                 SELECT 1 FROM clinics c WHERE c.owner_id = ${req.user!.userId}
+                   AND position(c.id IN COALESCE(invited_clinic_ids, '')) > 0)))
+    RETURNING id`;
+  if (!mine) { res.status(404).json({ error: 'No such request for your clinic' }); return; }
 
   auditFromReq(req, 'staff.reject', 'user', String(targetId), { reason });
   res.json({ ok: true });
