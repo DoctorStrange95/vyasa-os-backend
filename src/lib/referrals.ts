@@ -47,14 +47,14 @@ const display = (name: string, role: string) =>
  * A brand-new account came from an invite link: remember who invited it and
  * tell them. Never throws — sign-up must not fail because of an invite.
  */
-export async function creditSignup(newUserId: number, rawCode: unknown): Promise<void> {
+export async function creditSignup(newUserId: number, rawCode: unknown, rawSource?: unknown): Promise<void> {
   const code = cleanCode(rawCode);
   if (code.length < 4) return;
   try {
     const [ref] = await sql`SELECT id, role FROM users WHERE ref_code = ${code} AND approval_status NOT IN ('rejected', 'suspended')`;
     if (!ref || Number(ref.id) === newUserId) return;
     const [joined] = await sql`
-      UPDATE users SET referred_by = ${ref.id}, referred_at = NOW()
+      UPDATE users SET referred_by = ${ref.id}, referred_at = NOW(), referred_source = ${rawSource === 'rx' ? 'rx' : 'link'}
       WHERE id = ${newUserId} AND referred_by IS NULL AND created_at > NOW() - INTERVAL '1 day'
       RETURNING name, role`;
     if (!joined) return;

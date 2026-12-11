@@ -28,6 +28,7 @@ import crmRouter from './routes/crm';
 import crmApprovals from './routes/crmApprovals';
 import crmOps, { publicSettings } from './routes/crmOps';
 import { invites, invitePublic } from './routes/invites';
+import { ensureRefCode } from './lib/referrals';
 import pushRouter from './routes/push';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
@@ -453,7 +454,9 @@ app.get('/auth/me/public-profile', requireAuth, async (req, res) => {
              video_meet_link, remote_phone, remote_video, upi_id, tele_fee
       FROM users WHERE id = ${userId}
     `;
-    res.json(rows[0] ?? null);
+    // The doctor's invite code goes into the QR on their printed prescriptions.
+    const refCode = rows[0] ? await ensureRefCode(userId).catch(() => '') : '';
+    res.json(rows[0] ? { ...rows[0], ref_code: refCode } : null);
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 

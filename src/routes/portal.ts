@@ -228,7 +228,7 @@ router.post('/signup', handle(async (req, res) => {
     res.status(409).json({ error: 'This email already has a Vyasa account. Sign in instead.' }); return;
   }
 
-  await creditSignup(Number(user.id), b.refCode);
+  await creditSignup(Number(user.id), b.refCode, b.refSource);
 
   if (profile) {
     await sql`
@@ -502,7 +502,7 @@ async function issuersFor(doctorIds: number[]): Promise<Record<string, unknown>>
   const issuers: Record<string, unknown> = {};
   if (!ids.length) return issuers;
   const docs = await sql`
-    SELECT u.id AS uid, u.profile_slug, u.org_id AS user_org, ps.*
+    SELECT u.id AS uid, u.profile_slug, u.ref_code, u.org_id AS user_org, ps.*
     FROM users u LEFT JOIN pad_settings ps ON ps.user_id = u.id
     WHERE u.id = ANY(${ids}::int[])`;
   const orgs = await sql`
@@ -522,7 +522,8 @@ async function issuersFor(doctorIds: number[]): Promise<Record<string, unknown>>
         noteLines: d.note_lines ?? undefined, headings: d.headings ?? undefined,
       },
       eSignUrl: d.e_sign_url ?? '',
-      bookingUrl: d.profile_slug ? `https://vyasaa.com/dr/${d.profile_slug}` : '',
+      // The prescription QR: the doctor's booking page, credited to them (src=rx).
+      bookingUrl: d.profile_slug ? `https://vyasaa.com/dr/${d.profile_slug}${d.ref_code ? `?r=${d.ref_code}&src=rx` : ''}` : '',
       org: org ? {
         id: org.id, name: org.name ?? '', type: org.type ?? 'clinic', address: org.address ?? '', city: org.city ?? '', state: org.state ?? '',
         phone: org.phone ?? '', email: org.email ?? '', gstin: org.gstin ?? '', reg_number: org.reg_number ?? '', logo_url: org.logo_url ?? '',

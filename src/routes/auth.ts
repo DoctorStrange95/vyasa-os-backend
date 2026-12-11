@@ -33,6 +33,7 @@ const RegisterSchema = z.object({
   clinicName: z.string().optional(),
   invitedByUserId: z.number().optional(),
   refCode: z.string().max(20).optional(),
+  refSource: z.string().max(10).optional(),
   // Medical registration certificate (base64), required for doctors who sign up themselves.
   regCertificate: z.object({ name: z.string().max(200).optional(), data: z.string() }).optional(),
 });
@@ -147,7 +148,7 @@ router.post('/register', async (req: Request, res: Response) => {
       RETURNING id, name, email, role, specialty, degrees, phone, clinic_id, approval_status
     `;
     // A brand-new account opened from someone's invite link (a reapplication never counts).
-    await creditSignup(Number(user.id), parsed.data.refCode);
+    await creditSignup(Number(user.id), parsed.data.refCode, parsed.data.refSource);
   }
   if (cert && certKey) await recordCertificate(Number(user.id), certKey, cert).catch(e => console.error('[register] certificate record failed', e));
 

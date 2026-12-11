@@ -23,7 +23,7 @@ invites.get('/me', async (req: Request, res: Response) => {
     const [u] = await sql`SELECT name, role, degrees, specialty, city, profile_slug, public_profile_enabled, approval_status FROM users WHERE id = ${me}`;
     const [{ opens }] = await sql`SELECT COALESCE(SUM(opens), 0)::int AS opens FROM referral_opens WHERE user_id = ${me}`;
     const joined = await sql`
-      SELECT u.id, u.name, u.role, u.approval_status, u.created_at,
+      SELECT u.id, u.name, u.role, u.approval_status, u.created_at, u.referred_source,
              (EXISTS (SELECT 1 FROM booking_requests b WHERE b.account_id = u.id)
               OR EXISTS (SELECT 1 FROM care_requests c WHERE c.account_id = u.id)) AS booked
       FROM users u WHERE u.referred_by = ${me} ORDER BY u.created_at DESC`;
@@ -45,6 +45,7 @@ invites.get('/me', async (req: Request, res: Response) => {
         joined: joined.length,
         patientsJoined: patients.length,
         patientsBooked: patients.filter(p => p.booked).length,
+        patientsFromPrescriptions: patients.filter(p => p.referred_source === 'rx').length,
         colleaguesJoined: pros.length,
         colleaguesApproved: pros.filter(p => p.approval_status === 'approved').length,
       },

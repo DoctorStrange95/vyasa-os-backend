@@ -1068,6 +1068,8 @@ export async function runMigrations() {
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref_code ON users(ref_code) WHERE ref_code IS NOT NULL`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by INTEGER REFERENCES users(id) ON DELETE SET NULL`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_at TIMESTAMPTZ`;
+  // Where the invite came from: 'rx' = the QR on a printed prescription, else a shared link.
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_source TEXT`;
   await sql`CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by) WHERE referred_by IS NOT NULL`;
   // Link opens, counted per inviter per day — no visitor details are kept.
   await sql`
