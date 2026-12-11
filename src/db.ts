@@ -1153,6 +1153,18 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)`;
   await sql`ALTER TABLE crm_campaigns ADD COLUMN IF NOT EXISTS push BOOLEAN NOT NULL DEFAULT false`;
+  // Follow-up reminders sent to patients (one per visit and account).
+  await sql`
+    CREATE TABLE IF NOT EXISTS followup_reminders (
+      visit_id TEXT NOT NULL,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      doctor_id INTEGER,
+      due_date DATE NOT NULL,
+      sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (visit_id, account_id)
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_followup_reminders_doctor ON followup_reminders(doctor_id, sent_at DESC)`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

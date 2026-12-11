@@ -61,6 +61,28 @@ invites.get('/me', async (req: Request, res: Response) => {
   } catch (e) { console.error('[invites me]', e); res.status(500).json({ error: 'Could not load your invites' }); }
 });
 
+/** For the doctor's dashboard: how many of their patients use Vyasa, and what Vyasa brought them. */
+invites.get('/practice', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  if (!DOCTOR_ROLES.includes(req.user!.role)) { res.status(403).json({ error: 'For doctors' }); return; }
+  try {
+    const [r] = await sql`
+      SELECT
+        (SELECT COUNT(DISTINCT v.patient_id)::int FROM visits v WHERE v.doctor_id = ${me} AND v.voided_at IS NULL) AS patients_seen,
+        (SELECT COUNT(DISTINCT pl.patient_id)::int FROM patient_links pl
+           WHERE pl.patient_id IN (SELECT v.patient_id FROM visits v WHERE v.doctor_id = ${me} AND v.voided_at IS NULL)) AS patients_on_vyasa,
+        (SELECT COUNT(*)::int FROM users u WHERE u.referred_by = ${me} AND u.role = 'patient' AND u.referred_source = 'rx') AS from_prescriptions,
+        (SELECT COUNT(*)::int FROM users u WHERE u.referred_by = ${me} AND u.role = 'patient') AS patients_invited,
+        (SELECT COUNT(*)::int FROM booking_requests b WHERE b.doctor_id = ${me} AND b.created_at > NOW() - INTERVAL '30 days') AS booked_online_30d,
+        (SELECT COUNT(*)::int FROM care_requests c WHERE c.accepted_by = ${me} AND c.created_at > NOW() - INTERVAL '30 days') AS accepted_requests_30d,
+        (SELECT COUNT(*)::int FROM followup_reminders f WHERE f.doctor_id = ${me} AND f.sent_at > NOW() - INTERVAL '30 days') AS reminders_30d`;
+    res.json({
+      patientsSeen: r.patients_seen, patientsOnVyasa: r.patients_on_vyasa, fromPrescriptions: r.from_prescriptions,
+      patientsInvited: r.patients_invited, bookedOnline30d: r.booked_online_30d + r.accepted_requests_30d, reminders30d: r.reminders_30d,
+    });
+  } catch (e) { console.error('[invites practice]', e); res.status(500).json({ error: 'Could not load' }); }
+});
+
 /** Vyasa emails one colleague an invitation from you (doctors and clinic teams). */
 invites.post('/email', async (req: Request, res: Response) => {
   const me = req.user!.userId;

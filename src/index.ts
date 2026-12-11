@@ -30,6 +30,7 @@ import crmOps, { publicSettings } from './routes/crmOps';
 import { invites, invitePublic } from './routes/invites';
 import { ensureRefCode } from './lib/referrals';
 import pushRouter from './routes/push';
+import { startFollowUpReminders } from './lib/followups';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
@@ -843,6 +844,7 @@ const PORT = Number(process.env.PORT ?? 3001);
 
 async function start() {
   await runMigrations();
+  startFollowUpReminders();
   void startCampaignWorker().catch(e => console.error('[campaign worker start]', e));
   try {
     const n = await backfillMissingMrns();

@@ -33,6 +33,7 @@ function pushText(n: { type: string; title: string; message: string }): { title:
     case 'payment_reported': return { title: 'A patient says they paid', body: 'Check and confirm to release the prescription' };
     case 'patient_files': return { title: 'A patient sent reports', body: 'Tap to view them before the visit' };
     case 'invite': return { title: n.title, body: n.message };
+    case 'followup_reminder': return { title: 'Your follow-up visit is due', body: 'Tap to book a time with your doctor' };
     default: return { title: 'New update in Vyasa', body: 'Tap to open' };
   }
 }

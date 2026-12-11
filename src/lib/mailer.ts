@@ -155,6 +155,18 @@ export function partnerRejectedEmail(name: string, kind: string, reason: string)
   };
 }
 
+/** To a patient: their follow-up with a doctor is due soon. */
+export function followUpReminderEmail(d: { name: string; forWhom: string; doctor: string; due: string; link: string }): { subject: string; html: string } {
+  return {
+    subject: `Follow-up with ${d.doctor} is due ${d.due}`,
+    html: layout('Time for your follow-up', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.name)},</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">${escapeHtml(d.doctor)} asked ${escapeHtml(d.forWhom)} to come back for a follow-up <b>${escapeHtml(d.due)}</b>.</p>
+      <p style="margin:22px 0"><a href="${d.link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Book follow-up →</a></p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">Feeling better, or already booked? You can ignore this.</p>`),
+  };
+}
+
 /** A doctor's one-time invitation to a colleague. */
 export function colleagueInviteEmail(d: { inviter: string; specialty: string; note: string; link: string }): { subject: string; html: string } {
   const who = escapeHtml(d.inviter);
