@@ -28,6 +28,7 @@ import crmRouter from './routes/crm';
 import crmApprovals from './routes/crmApprovals';
 import { invites, invitePublic } from './routes/invites';
 import shareCards from './routes/shareCards';
+import { pro, proWebhook } from './routes/proBilling';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
@@ -82,7 +83,11 @@ app.use(cors({
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  // Razorpay signs the exact bytes it sends: keep them for the webhook check.
+  verify: (req, _res, buf) => { if ((req as express.Request).originalUrl?.startsWith('/pro/webhook')) (req as express.Request & { rawBody?: Buffer }).rawBody = buf; },
+}));
 
 // Brute-force protection on credential endpoints (per-IP)
 const authLimiter = rateLimit({
@@ -307,6 +312,8 @@ app.use('/public/invite', invitePublic);
 app.use('/public/card', shareCards);
 app.use('/public', publicRouter);
 app.use('/invites', invites);
+app.post('/pro/webhook', proWebhook);
+app.use('/pro', pro);
 app.use('/org', orgRouter);
 app.use('/prescriptions', prescriptionsRouter);
 app.use('/labs', labsRouter);

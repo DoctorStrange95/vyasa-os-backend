@@ -1089,6 +1089,24 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_referral_emails_user ON referral_emails(user_id, sent_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referral_emails_email ON referral_emails(lower(email), sent_at DESC)`;
+
+  // ─── Vyasa Pro: payments made through Razorpay, verified on the server ───
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_until TIMESTAMPTZ`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS subscription_payments (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      razorpay_order_id TEXT NOT NULL UNIQUE,
+      razorpay_payment_id TEXT,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      status TEXT NOT NULL DEFAULT 'created',
+      days INTEGER NOT NULL DEFAULT 30,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      paid_at TIMESTAMPTZ
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_subscription_payments_user ON subscription_payments(user_id, created_at DESC)`;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.
