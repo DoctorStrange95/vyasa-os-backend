@@ -13,6 +13,25 @@ const EXT: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'j
 export interface CertUpload { name?: unknown; data?: unknown }
 export interface ReadyCert { body: Buffer; mime: string; fileName: string }
 
+const MIN_SIDE = 300; // pixels: smaller pictures can't be read
+
+/** Width × height of a PNG or JPEG (null if it can't be read). */
+export function imageSize(b: Buffer, mime: string): { w: number; h: number } | null {
+  if (mime === 'image/png' && b.length >= 24) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+  if (mime === 'image/jpeg') {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i += 1; continue; }
+      const marker = b[i + 1];
+      const len = b.readUInt16BE(i + 2);
+      // SOF0–SOF15 except DHT (C4), JPG (C8), DAC (CC) carry the size
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7) };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
 /** Check an uploaded certificate. Returns the file, or a message for the doctor. */
 export function readCertificate(raw: CertUpload | undefined | null): ReadyCert | { error: string } {
   const data = typeof raw?.data === 'string' ? raw.data.replace(/^data:[^;]+;base64,/, '') : '';
@@ -23,6 +42,10 @@ export function readCertificate(raw: CertUpload | undefined | null): ReadyCert |
   if (!body.length || body.length > MAX_CERT_BYTES) return { error: 'The certificate file must be 5 MB or smaller' };
   const mime = sniffType(body);
   if (!mime || !EXT[mime]) return { error: 'Upload the certificate as a PDF, JPG or PNG' };
+  if (mime !== 'application/pdf') {
+    const size = imageSize(body, mime);
+    if (size && Math.min(size.w, size.h) < MIN_SIDE) return { error: 'This picture is too small to read — upload a clear photo or scan of the whole certificate' };
+  }
   const given = typeof raw?.name === 'string' ? raw.name.replace(/[^\w.\- ()]/g, '').slice(0, 80) : '';
   return { body, mime, fileName: given || `registration-certificate.${EXT[mime]}` };
 }
