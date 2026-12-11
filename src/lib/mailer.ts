@@ -131,7 +131,8 @@ export function certificateRequestEmail(doctorName: string): { subject: string; 
     html: layout('One step to activate your account', `
       <p style="color:#475569;font-size:14px;line-height:1.7">Dear Dr. ${name},</p>
       <p style="color:#475569;font-size:14px;line-height:1.7">Thank you for registering with Vyasa. Your account is waiting for approval.</p>
-      <p style="color:#475569;font-size:14px;line-height:1.7">We could not confirm your medical registration online. Please <strong>reply to this email with a copy of your medical registration certificate</strong> (or your registration number and the council that issued it).</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">We could not confirm your medical registration online. Please <strong>upload your medical registration certificate</strong> — sign in at app.vyasaa.com and you'll see the upload button. A photo or PDF is fine. You can also reply to this email with it attached.</p>
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/login" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Upload certificate →</a></p>
       <p style="color:#475569;font-size:14px;line-height:1.7">We usually approve within a few hours of receiving it. This keeps Vyasa a trusted place for genuine, practising doctors — thank you for understanding.</p>
       <p style="color:#475569;font-size:14px;line-height:1.7;margin-top:18px">Warm regards,<br/>Dr Nilanjan Roy (MD, AIIMS)<br/>Founder, Vyasa</p>`),
   };

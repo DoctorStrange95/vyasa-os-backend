@@ -6,6 +6,7 @@ import { z } from 'zod';
 import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
 import { creditSignup } from '../lib/referrals';
+import { readCertificate, recordCertificate, storeCertificate, type ReadyCert } from '../lib/regCertificate';
 
 const router = Router();
 
@@ -30,6 +31,8 @@ const RegisterSchema = z.object({
   clinicName: z.string().optional(),
   invitedByUserId: z.number().optional(),
   refCode: z.string().max(20).optional(),
+  // Medical registration certificate (base64), required for doctors who sign up themselves.
+  regCertificate: z.object({ name: z.string().max(200).optional(), data: z.string() }).optional(),
 });
 
 const LoginSchema = z.object({
@@ -81,6 +84,20 @@ router.post('/register', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'This kind of account cannot be created here' });
     return;
   }
+  // Doctors signing up on their own must attach their registration certificate.
+  // (Doctors invited by a clinic can add it later from the waiting screen.)
+  const invited = invitedByUserId != null || !!clinicIds;
+  const certRequired = ['clinic_admin', 'doctor'].includes(effectiveRole) && !invited;
+  let cert: ReadyCert | null = null;
+  let certKey = '';
+  if (certRequired || parsed.data.regCertificate) {
+    const checked = readCertificate(parsed.data.regCertificate);
+    if ('error' in checked) {
+      if (certRequired) { res.status(400).json({ error: checked.error }); return; }
+    } else {
+      cert = checked;
+    }
+  }
   const passwordHash = await bcrypt.hash(password, 12);
   const approvalStatus = 'pending';
 
@@ -92,6 +109,14 @@ router.post('/register', async (req: Request, res: Response) => {
   if (existing && existing.approval_status !== 'rejected') {
     res.status(409).json({ error: 'Email already registered' });
     return;
+  }
+
+  if (cert) {
+    try { certKey = await storeCertificate(cert); }
+    catch (e) {
+      console.error('[register] certificate upload failed', e);
+      res.status(503).json({ error: 'Could not upload your certificate just now — please try again in a minute.' }); return;
+    }
   }
 
   let user;
@@ -121,6 +146,7 @@ router.post('/register', async (req: Request, res: Response) => {
     // A brand-new account opened from someone's invite link (a reapplication never counts).
     await creditSignup(Number(user.id), parsed.data.refCode);
   }
+  if (cert && certKey) await recordCertificate(Number(user.id), certKey, cert).catch(e => console.error('[register] certificate record failed', e));
 
   // Auto-create a default clinic for anyone who owns their own practice.
   // Solo doctors previously kept a NULL clinic_id, which became '' in the JWT.
@@ -331,6 +357,28 @@ router.post('/logout', async (req: Request, res: Response) => {
 });
 
 // ─── Record user consent to Privacy Policy & Terms ──────────────────────────
+
+// ─── Registration certificate: see it / add it later (doctors waiting for approval) ───
+router.get('/registration-certificate', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const [d] = await sql`
+      SELECT file_name, uploaded_at FROM doctor_documents
+      WHERE user_id = ${req.user!.userId} AND kind = 'registration' ORDER BY uploaded_at DESC LIMIT 1`;
+    res.json(d ? { uploaded: true, fileName: d.file_name, uploadedAt: d.uploaded_at } : { uploaded: false });
+  } catch (e) { console.error('[cert get]', e); res.status(500).json({ error: 'Could not check your certificate' }); }
+});
+router.post('/registration-certificate', requireAuth, async (req: Request, res: Response) => {
+  const checked = readCertificate(req.body?.regCertificate);
+  if ('error' in checked) { res.status(400).json({ error: checked.error }); return; }
+  try {
+    const key = await storeCertificate(checked);
+    await recordCertificate(req.user!.userId, key, checked);
+    res.status(201).json({ uploaded: true, fileName: checked.fileName, uploadedAt: new Date().toISOString() });
+  } catch (e) {
+    console.error('[cert upload]', e);
+    res.status(503).json({ error: 'Could not upload your certificate just now — please try again in a minute.' });
+  }
+});
 
 router.post('/consent', requireAuth, async (req: Request, res: Response) => {
   const userId = req.user!.userId;

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { certificateRequestEmail, sendReplyableMail, teamEmail } from '../lib/mailer';
+import { fileLink } from '../lib/storage';
 
 // ─── CRM: Approvals ──────────────────────────────────────────────────────────
 // Everyone who signed up to work on Vyasa (doctors, clinic staff, pharmacies,
@@ -24,6 +25,7 @@ async function loadApplicants() {
            (SELECT COUNT(*)::int FROM login_sessions s WHERE s.user_id = u.id) AS logins,
            (SELECT MAX(sent_at) FROM email_logs e WHERE e.recipient_id = u.id AND e.template_name = 'VERIFY_REGISTRATION') AS proof_asked_at,
            (SELECT COUNT(*)::int FROM email_logs e WHERE e.recipient_id = u.id) AS emails,
+           (SELECT d.uploaded_at FROM doctor_documents d WHERE d.user_id = u.id AND d.kind = 'registration' ORDER BY d.uploaded_at DESC LIMIT 1) AS cert_at,
            (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_name,
            pt.kind AS partner_kind, pt.name AS partner_name, pt.contact_name AS partner_contact, pt.address AS partner_address,
            pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence
@@ -48,6 +50,7 @@ function toApi(r: Row, sameReg: Map<string, Row[]>) {
     joinedAt: r.created_at, approvedAt: r.approved_at, rejectedAt: r.rejected_at,
     lastLogin: r.last_login, logins: Number(r.logins) || 0, emails: Number(r.emails) || 0, proofAskedAt: r.proof_asked_at,
     sameRegAs: twins.map(x => ({ id: Number(x.id), name: x.name ?? '' })),
+    certificateAt: r.cert_at ?? null,
     partner: r.partner_kind ? {
       kind: r.partner_kind, name: r.partner_name ?? '', contact: r.partner_contact ?? '', address: r.partner_address ?? '',
       pincode: r.partner_pincode ?? '', gstin: r.partner_gstin ?? '', nabl: r.partner_nabl ?? '', licence: r.partner_licence ?? '',
@@ -98,6 +101,17 @@ router.post('/request-proof', async (req: Request, res: Response) => {
     }
     res.json({ sent, failed });
   } catch (e) { console.error('[crm request-proof]', e); res.status(500).json({ error: 'Could not send' }); }
+});
+
+/** A short-lived link to the doctor's registration certificate (private storage). */
+router.get('/:id/certificate', async (req: Request, res: Response) => {
+  try {
+    const [d] = await sql`
+      SELECT storage_key, file_name, mime FROM doctor_documents
+      WHERE user_id = ${Number(req.params.id)} AND kind = 'registration' ORDER BY uploaded_at DESC LIMIT 1`;
+    if (!d) { res.status(404).json({ error: 'No certificate uploaded yet' }); return; }
+    res.json({ url: await fileLink(String(d.storage_key), String(d.file_name), String(d.mime), 300), fileName: d.file_name });
+  } catch (e) { console.error('[crm certificate]', e); res.status(500).json({ error: 'Could not open the certificate' }); }
 });
 
 /** A written email to one person; replies go to the team inbox. */
