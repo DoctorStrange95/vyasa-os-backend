@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { notifyUser } from '../lib/realtime';
+import { sendPush } from '../lib/push';
 
 // Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
 // staff, pharmacies, labs), ready-made segments, each person's activity
@@ -413,8 +414,19 @@ router.post('/people/:id/notify', async (req: Request, res: Response) => {
       VALUES (${id}, 'campaign', ${title}, ${message}, 'crm', ${String(req.user!.userId)}, ${safeLink(req.body?.link) || null})
       RETURNING id, created_at`;
     notifyUser(id, 'notification', { type: 'campaign' });
-    res.status(201).json({ id: Number(n.id), at: n.created_at });
+    // A personal message from the team also alerts their phone (unless turned off in the sheet).
+    const [{ devices }] = await sql`SELECT COUNT(*)::int AS devices FROM push_subscriptions WHERE user_id = ${id}`;
+    if (req.body?.push !== false && devices) void sendPush(id, { title, body: message.replace(/\s+/g, ' ').slice(0, 140), link: safeLink(req.body?.link) || '/', tag: `crm:${n.id}` });
+    res.status(201).json({ id: Number(n.id), at: n.created_at, alerted: req.body?.push !== false ? devices : 0 });
   } catch (e) { console.error('[crm notify]', e); res.status(500).json({ error: 'Could not send' }); }
+});
+
+/** How many devices this person has phone alerts on (shown before messaging them). */
+router.get('/people/:id/alerts', async (req: Request, res: Response) => {
+  try {
+    const [{ devices }] = await sql`SELECT COUNT(*)::int AS devices FROM push_subscriptions WHERE user_id = ${Number(req.params.id)}`;
+    res.json({ devices });
+  } catch (e) { console.error('[crm alerts]', e); res.status(500).json({ error: 'Could not check' }); }
 });
 
 // ─── Notes, tags, follow-ups ─────────────────────────────────────────────────

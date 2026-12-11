@@ -1150,6 +1150,7 @@ export async function runMigrations() {
     )
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)`;
+  await sql`ALTER TABLE crm_campaigns ADD COLUMN IF NOT EXISTS push BOOLEAN NOT NULL DEFAULT false`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

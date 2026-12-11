@@ -7,6 +7,7 @@ import { campaignEmail, escapeHtml, sendMailNow } from '../lib/mailer';
 import { notifyUser } from '../lib/realtime';
 import { getSettings } from '../lib/settings';
 import { recordEvent } from '../lib/events';
+import { sendPush } from '../lib/push';
 
 // Campaigns: a message (email, in-app notification, or both) to a segment of
 // people. Emails go out in the background, at most CRM_DAILY_EMAIL_CAP a day
@@ -65,7 +66,7 @@ const paragraphs = (t: string) => t.split(/\n{2,}/).map(par =>
 
 function campaignToApi(c: Record<string, any>) {
   return {
-    id: Number(c.id), name: c.name, channel: c.channel, subject: c.subject ?? '', body: c.body ?? '', ctaLabel: c.cta_label ?? '', ctaUrl: c.cta_url ?? '',
+    id: Number(c.id), name: c.name, channel: c.channel, push: !!c.push, subject: c.subject ?? '', body: c.body ?? '', ctaLabel: c.cta_label ?? '', ctaUrl: c.cta_url ?? '',
     audience: c.audience ?? {}, status: c.status, scheduledAt: c.scheduled_at ?? null, createdAt: c.created_at, startedAt: c.started_at ?? null, finishedAt: c.finished_at ?? null,
     stats: {
       recipients: Number(c.recipients ?? 0), sent: Number(c.n_sent ?? 0), failed: Number(c.n_failed ?? 0), queued: Number(c.n_queued ?? 0),
@@ -93,6 +94,7 @@ function fields(b: Record<string, unknown>) {
   return {
     name: str(b.name, 120) || 'Untitled campaign', channel, subject: str(b.subject, 200), body: str(b.body, 5000),
     cta_label: str(b.ctaLabel, 60) || null, cta_url: ctaUrl || null, audience: JSON.stringify(audienceOf(b.audience)),
+    push: b.push === true,
   };
 }
 
@@ -115,7 +117,9 @@ campaigns.post('/audience', async (req, res) => {
   try {
     const channel = str(req.body?.channel, 10) || 'email';
     const { people, skippedOptOut, skippedNoEmail } = await audiencePeople(audienceOf(req.body?.audience), channel);
-    res.json({ count: people.length, skippedOptOut, skippedNoEmail, sample: people.slice(0, 6).map(p => ({ id: p.id, name: p.name, role: p.role, city: p.city })) });
+    const ids = people.map(p => p.id);
+    const [{ n: withAlerts }] = ids.length ? await sql`SELECT COUNT(DISTINCT user_id)::int AS n FROM push_subscriptions WHERE user_id = ANY(${ids}::int[])` : [{ n: 0 }];
+    res.json({ count: people.length, skippedOptOut, skippedNoEmail, withAlerts, sample: people.slice(0, 6).map(p => ({ id: p.id, name: p.name, role: p.role, city: p.city })) });
   } catch (e) { console.error('[campaign audience]', e); res.status(500).json({ error: 'Could not count the audience' }); }
 });
 
@@ -137,8 +141,8 @@ campaigns.post('/', async (req, res) => {
   try {
     const f = fields(req.body ?? {});
     const [c] = await sql`
-      INSERT INTO crm_campaigns (name, channel, subject, body, cta_label, cta_url, audience, created_by)
-      VALUES (${f.name}, ${f.channel}, ${f.subject}, ${f.body}, ${f.cta_label}, ${f.cta_url}, ${f.audience}::jsonb, ${req.user!.userId}) RETURNING id`;
+      INSERT INTO crm_campaigns (name, channel, subject, body, cta_label, cta_url, audience, push, created_by)
+      VALUES (${f.name}, ${f.channel}, ${f.subject}, ${f.body}, ${f.cta_label}, ${f.cta_url}, ${f.audience}::jsonb, ${f.push}, ${req.user!.userId}) RETURNING id`;
     res.status(201).json(campaignToApi((await campaignById(Number(c.id)))!));
   } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Could not save' }); }
 });
@@ -148,7 +152,7 @@ campaigns.put('/:id', async (req, res) => {
     const f = fields(req.body ?? {});
     const [c] = await sql`
       UPDATE crm_campaigns SET name = ${f.name}, channel = ${f.channel}, subject = ${f.subject}, body = ${f.body}, cta_label = ${f.cta_label},
-        cta_url = ${f.cta_url}, audience = ${f.audience}::jsonb
+        cta_url = ${f.cta_url}, audience = ${f.audience}::jsonb, push = ${f.push}
       WHERE id = ${Number(req.params.id)} AND status = 'draft' RETURNING id`;
     if (!c) { res.status(409).json({ error: 'Only a draft can be changed' }); return; }
     res.json(campaignToApi((await campaignById(Number(c.id)))!));
@@ -236,6 +240,22 @@ export async function tick(): Promise<void> {
           FROM unnest(${ids}::int[], ${titles}::text[], ${messages}::text[], ${links}::text[]) AS x(uid, title, message, link)`;
         for (const r of rs) notifyUser(Number(r.user_id), 'notification', { type: 'campaign' });
         if (c.channel === 'inapp') await sql`UPDATE crm_campaign_recipients SET status = 'sent', sent_at = NOW() WHERE campaign_id = ${c.id}`;
+      }
+      // Also as a phone alert, if the campaign asked for it (only reaches people who switched alerts on).
+      if (c.push) {
+        const people = await sql`
+          SELECT DISTINCT r.user_id, u.name, u.city FROM crm_campaign_recipients r JOIN users u ON u.id = r.user_id
+          JOIN push_subscriptions ps ON ps.user_id = r.user_id WHERE r.campaign_id = ${c.id}`;
+        for (let i = 0; i < people.length; i += 25) {
+          await Promise.all(people.slice(i, i + 25).map(r => {
+            const who = { name: String(r.name || ''), city: r.city ? String(r.city) : undefined };
+            const uid = Number(r.user_id);
+            return sendPush(uid, {
+              title: personalise(c.subject || c.name, who).slice(0, 80), body: personalise(String(c.body), who).replace(/\s+/g, ' ').slice(0, 140),
+              link: c.cta_url ? `${API()}/t/c/${tokenFor(Number(c.id), uid)}` : '/', tag: `campaign:${c.id}`,
+            });
+          }));
+        }
       }
     }
     // Emails, within today's cap.
