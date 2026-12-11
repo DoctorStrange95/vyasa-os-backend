@@ -86,7 +86,7 @@ router.post('/request-proof', async (req: Request, res: Response) => {
   const ids = Array.isArray(req.body?.ids) ? (req.body.ids as unknown[]).map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 500) : null;
   try {
     const rows = (await loadApplicants()).filter(r =>
-      r.approval_status === 'pending' && group(r) === 'doctor' && r.email
+      r.approval_status === 'pending' && group(r) === 'doctor' && r.email && !r.cert_at
       && (ids ? ids.includes(Number(r.id)) : !r.proof_asked_at || Date.now() - new Date(r.proof_asked_at).getTime() > 2 * 86_400_000));
     let sent = 0; const failed: string[] = [];
     for (const r of rows) {
