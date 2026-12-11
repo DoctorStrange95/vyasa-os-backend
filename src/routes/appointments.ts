@@ -8,7 +8,7 @@ import { notifyUser } from '../lib/realtime';
 const router = Router();
 router.use(requireAuth);
 
-function istDateStr(offsetDays = 0): string {
+export function istDateStr(offsetDays = 0): string {
   const d = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
   d.setDate(d.getDate() + offsetDays);
   return d.toISOString().slice(0, 10);
