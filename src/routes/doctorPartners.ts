@@ -381,8 +381,13 @@ partnerSide.get('/', wrap(async (req, res) => {
 /** Doctors on Vyasa, to ask to work with: by name, specialty or area — or, with no search, the ones in the same city. */
 partnerSide.get('/doctors', wrap(async (req, res) => {
   const q = str(req.query.q, 80).toLowerCase();
-  const [me] = await sql`SELECT city, pincode FROM partners WHERE user_id = ${req.user!.userId}`;
-  const city = String(me?.city ?? ''), pin = String(me?.pincode ?? '');
+  // Near the shop — or, before it has an address, near the doctors it already works with.
+  const [me] = await sql`
+    SELECT p.city, p.pincode,
+           (SELECT c.city FROM doctor_partners l JOIN clinics c ON c.id IN (SELECT doctor_clinics(l.doctor_id))
+            WHERE l.partner_id = p.user_id AND l.status = 'linked' AND COALESCE(c.city, '') <> '' LIMIT 1) AS doctor_city
+    FROM partners p WHERE p.user_id = ${req.user!.userId}`;
+  const city = String(me?.city || me?.doctor_city || ''), pin = String(me?.pincode ?? '');
   const like = `%${q}%`;
   const rows = await sql`
     SELECT u.id, u.name, u.specialty, u.degrees, u.city, cl.name AS clinic, cl.city AS clinic_city,
