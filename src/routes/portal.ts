@@ -10,7 +10,7 @@ import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
-import { addNotification } from '../lib/notify';
+import { addNotification, notifyClinicDesk } from '../lib/notify';
 import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 import { creditSignup } from '../lib/referrals';
@@ -433,6 +433,10 @@ router.post('/bookings', requireAuth, handle(async (req, res) => {
   } catch (e) { console.error('[portal booking notify]', e); }
   await addNotification(Number(doctor.id), {
     type: 'booking_request', title: `New booking — ${name}`, message: `${date} at ${time}${reason ? ` · ${reason}` : ''}`,
+    entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
+  });
+  await notifyClinicDesk(clinicId, Number(doctor.id), {
+    type: 'booking_request', title: `New booking — ${name}`, message: `${date} at ${time}`,
     entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
   });
   res.status(201).json(bookingToApi({ ...row, doctor_name: doctor.name }));

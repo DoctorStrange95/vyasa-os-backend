@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
-import { addNotification } from '../lib/notify';
+import { addNotification, notifyClinicDesk } from '../lib/notify';
 import { photoUrl } from '../lib/doctorPhoto';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
@@ -358,6 +358,11 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
       type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
       message: `${preferred_date} at ${preferred_time}${reason?.trim() ? ` · ${reason.trim()}` : ''} (from your public page)`,
       entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
+    });
+    // The clinic's front desk confirms bookings too.
+    await notifyClinicDesk(bookClinic, Number(doctorId), {
+      type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
+      message: `${preferred_date} at ${preferred_time} (public page)`, entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
     });
 
     // Notify the doctor by email + WhatsApp (fire-and-forget)

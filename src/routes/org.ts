@@ -11,9 +11,10 @@ const router = Router();
 // Register a new organization (clinic or hospital) with an admin account
 router.post('/register', async (req: Request, res: Response) => {
   const {
-    org_name, org_type, address, city, state, phone, email, gstin,
+    org_name, org_type, address, city, state, pincode, phone, email, gstin,
     admin_name, admin_email, admin_password, admin_phone, admin_specialty,
   } = req.body;
+  const pin = String(pincode ?? '').replace(/\D/g, '').slice(0, 6);
 
   if (!org_name || !org_type || !admin_name || !admin_email || !admin_password) {
     return res.status(400).json({ error: 'Required fields missing' });
@@ -73,8 +74,8 @@ router.post('/register', async (req: Request, res: Response) => {
     `;
     const clinicId = `clinic_${userId}`;
     await sql`
-      INSERT INTO clinics (id, owner_id, name, address, fee, max_patients)
-      VALUES (${clinicId}, ${userId}, ${orgName}, ${address ?? ''}, 200, 30)
+      INSERT INTO clinics (id, owner_id, name, address, city, state, pincode, phone, fee, max_patients)
+      VALUES (${clinicId}, ${userId}, ${orgName}, ${address ?? ''}, ${city ?? ''}, ${state ?? ''}, ${pin}, ${phone ?? ''}, 200, 30)
       ON CONFLICT DO NOTHING
     `;
     await sql`UPDATE users SET clinic_id = ${clinicId} WHERE id = ${userId}`;

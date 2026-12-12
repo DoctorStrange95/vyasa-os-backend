@@ -39,3 +39,23 @@ function pushText(n: { type: string; title: string; message: string }): { title:
     default: return { title: 'New update in Vyasa', body: 'Tap to open' };
   }
 }
+
+/**
+ * A clinic's front desk: reception, managers / admins and the clinic owner —
+ * the people who confirm bookings — except the person already told.
+ */
+export async function notifyClinicDesk(clinicId: string | null | undefined, exceptUserId: number, n: Parameters<typeof addNotification>[1]): Promise<void> {
+  if (!clinicId) return;
+  try {
+    const desk = await sql`
+      SELECT DISTINCT u.id FROM users u
+      WHERE u.id <> ${exceptUserId} AND u.approval_status = 'approved'
+        AND (
+          (u.role IN ('receptionist', 'clinic_manager', 'admin') AND u.clinic_id = ${clinicId})
+          OR u.id = (SELECT owner_id FROM clinics WHERE id = ${clinicId})
+          OR (u.role IN ('clinic_manager', 'admin') AND u.org_id IS NOT NULL
+              AND u.org_id IN (SELECT o.id FROM organizations o JOIN clinics c ON c.owner_id = o.owner_id WHERE c.id = ${clinicId}))
+        )`;
+    for (const d of desk) await addNotification(Number(d.id), n);
+  } catch (e) { console.error('[clinic desk notify]', e); }
+}
