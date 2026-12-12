@@ -104,6 +104,7 @@ router.get('/:id', async (req: Request, res: Response) => {
              COALESCE(u.license_number, u.reg_number) AS reg
       FROM users u
       WHERE (u.clinic_id = ${id} OR u.id = ${c.owner?.id ?? 0}
+             OR (u.approval_status = 'pending' AND u.invited_by_user_id = ${c.owner?.id ?? 0})
              OR (${c.org?.id ?? ''} <> '' AND u.id IN (SELECT m.user_id FROM org_members m WHERE m.org_id = ${c.org?.id ?? ''})))
         AND u.role NOT IN ('patient', 'pharmacy', 'lab', 'superadmin') AND u.approval_status <> 'rejected'
       ORDER BY CASE WHEN u.id = ${c.owner?.id ?? 0} THEN 0 WHEN u.role IN ('doctor', 'clinic_admin') THEN 1 ELSE 2 END, u.name`;
