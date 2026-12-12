@@ -338,7 +338,7 @@ async function profileFor(id: number, group: string) {
 // directory. Medical records (patients, visits, prescriptions) are NOT erased.
 router.delete('/people/:id', async (req: Request, res: Response) => {
   const id = Number(req.params.id);
-  if (req.body?.confirm !== 'DELETE') { res.status(400).json({ error: 'Type DELETE to confirm' }); return; }
+  if (req.body?.confirm !== 'DELETE' && req.query.confirm !== 'DELETE') { res.status(400).json({ error: 'Type DELETE to confirm' }); return; }
   try {
     const [u] = await sql`SELECT id, name, role, approval_status FROM users WHERE id = ${id}`;
     if (!u) { res.status(404).json({ error: 'Not found' }); return; }
