@@ -8,6 +8,7 @@ import { makeTokens, logLoginSession } from './auth';
 import { newPartnerSignupEmail, sendMail, teamEmail } from '../lib/mailer';
 import { addNotification } from '../lib/notify';
 import { notifyUser } from '../lib/realtime';
+import { myClinics, actorLevel, MANAGER_ROLES, USE_ROLES } from '../lib/partnerStaff';
 import { readCertificate, storeCertificate, recordCertificate } from '../lib/regCertificate';
 
 // ─── A clinic's own pharmacy and lab ─────────────────────────────────────────
@@ -22,20 +23,7 @@ import { readCertificate, storeCertificate, recordCertificate } from '../lib/reg
 const router = Router();
 router.use(requireAuth);
 
-const ADMIN_ROLES = ['clinic_admin', 'clinic_manager'];
-const USE_ROLES: Record<'pharmacy' | 'lab', string[]> = {
-  pharmacy: ['clinic_admin', 'clinic_manager', 'doctor', 'pharmacist'],
-  lab: ['clinic_admin', 'clinic_manager', 'doctor', 'labtech'],
-};
-
-/** The clinics this person works in. */
-async function myClinics(userId: number): Promise<string[]> {
-  const rows = await sql`
-    SELECT doctor_clinics(${userId}::int) AS id
-    UNION SELECT clinic_id FROM users WHERE id = ${userId} AND COALESCE(clinic_id, '') <> ''
-    UNION SELECT id FROM clinics WHERE owner_id = ${userId}`;
-  return [...new Set(rows.map(r => String(r.id)).filter(Boolean))];
-}
+const ADMIN_ROLES = MANAGER_ROLES;
 
 /** Clinics where this person may open a pharmacy / lab: ones they own, or run as clinic admin / manager. */
 async function clinicsICanAddTo(userId: number, role: string): Promise<string[]> {
@@ -165,11 +153,15 @@ router.post('/:id/switch', async (req: Request, res: Response) => {
     if (!p || !(await myClinics(me)).includes(String(p.clinic_id)) || !USE_ROLES[p.kind as 'pharmacy' | 'lab'].includes(req.user!.role)) {
       res.status(403).json({ error: 'Not your clinic' }); return;
     }
-    const payload: AuthPayload = { userId: Number(p.user_id), email: String(p.email), role: String(p.kind), clinicId: '', name: String(p.name), approvalStatus: String(p.approval_status) };
+    const level = await actorLevel(me, Number(p.user_id));
+    if (!level) { res.status(403).json({ error: 'Not your clinic' }); return; }
+    const actorName = String(req.user!.name ?? '');
+    const payload: AuthPayload = { userId: Number(p.user_id), email: String(p.email), role: String(p.kind), clinicId: '', name: String(p.name), approvalStatus: String(p.approval_status),
+      actorId: me, actorName, actorLevel: level };
     const { accessToken, refreshToken } = makeTokens(payload);
-    await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${p.user_id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+    await sql`INSERT INTO refresh_tokens (user_id, token, expires_at, actor_id, actor_name) VALUES (${p.user_id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()}, ${me}, ${actorName})`;
     logLoginSession(req, { id: Number(p.user_id), name: `${p.name} (by ${req.user!.name})`, email: String(p.email), role: String(p.kind) }).catch(() => {});
-    res.json({ accessToken, refreshToken, user: { id: Number(p.user_id), name: p.name, email: p.email, role: p.kind, clinicId: '', approvalStatus: p.approval_status } });
+    res.json({ accessToken, refreshToken, actingAs: { name: actorName, level }, user: { id: Number(p.user_id), name: p.name, email: p.email, role: p.kind, clinicId: '', approvalStatus: p.approval_status } });
   } catch (e) { console.error('[clinic partner switch]', e); res.status(500).json({ error: 'Could not open it' }); }
 });
 

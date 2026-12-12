@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import sql from '../db';
+import { managerOnly, logActivity, type ActorLevel } from '../lib/partnerStaff';
 
 export interface AuthPayload {
   userId: number;
@@ -9,6 +10,10 @@ export interface AuthPayload {
   clinicId: string;
   name: string;
   approvalStatus?: string;
+  /** Working in a clinic's own pharmacy / lab: who really is signed in, and their level there. */
+  actorId?: number;
+  actorName?: string;
+  actorLevel?: ActorLevel;
 }
 
 declare global {
@@ -54,13 +59,18 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const token = header.slice(7);
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
-    if (blocked.has(payload.userId)) { res.status(401).json({ error: 'Your access has been turned off. Contact your clinic.' }); return; }
+    if (blocked.has(payload.userId) || (payload.actorId && blocked.has(payload.actorId))) { res.status(401).json({ error: 'Your access has been turned off. Contact your clinic.' }); return; }
     // The full address, so routes defined straight on the app (e.g. /auth/me/change-password) count too.
     const url = `${req.baseUrl || ''}${req.path || ''}`;
     if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => url === p || url.startsWith(`${p}/`))) {
       res.status(403).json({ error: 'Not available for this account' });
       return;
     }
+    if (payload.actorLevel === 'staff' && managerOnly(req.method, url)) {
+      res.status(403).json({ error: 'Only the clinic owner or manager can do this' });
+      return;
+    }
+    if (payload.actorId && req.method !== 'GET') logActivity(req, res, payload.userId, payload.actorId, payload.actorName ?? '');
     req.user = { ...payload, clinicId: effectiveClinicId(payload) };
     touchSeen(payload.userId);
     next();

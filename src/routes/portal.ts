@@ -291,7 +291,9 @@ router.get('/me', requireAuth, handle(async (req, res) => {
   }
   if (role === 'pharmacy' || role === 'lab') {
     const [p] = await sql`SELECT * FROM partners WHERE user_id = ${userId}`;
-    res.json({ account, partner: p ? partnerToApi(p) : null }); return;
+    // Opened from a clinic account: who is working, and whether they're staff (day-to-day work only) or a manager.
+    const actingAs = req.user!.actorId ? { name: req.user!.actorName ?? '', level: req.user!.actorLevel ?? 'staff' } : null;
+    res.json({ account, partner: p ? partnerToApi(p) : null, actingAs }); return;
   }
   res.status(403).json({ error: 'Not a patient, pharmacy or lab account' });
 }));
@@ -1258,6 +1260,14 @@ router.get('/orders/:id/report', requireAuth, handle(async (req, res) => {
 }));
 
 // The pharmacy's / lab's side
+/** Who did what in a clinic's pharmacy / lab (clinic owner / manager only — see partnerStaff). */
+router.get('/partner/activity', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const rows = await sql`
+    SELECT actor_name, what, at FROM partner_activity WHERE partner_id = ${req.user!.userId} ORDER BY at DESC LIMIT 60`;
+  res.json(rows.map(r => ({ who: r.actor_name ?? '', what: r.what, at: r.at })));
+}));
+
 router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   if (!partnerOnly(req, res)) return;
   const rows = await sql`

@@ -8,6 +8,7 @@ import { requireAuth, AuthPayload } from '../middleware/auth';
 import { creditSignup } from '../lib/referrals';
 import { readCertificate, recordCertificate, storeCertificate, type ReadyCert } from '../lib/regCertificate';
 import { getSettings } from '../lib/settings';
+import { actorLevel } from '../lib/partnerStaff';
 import { recordEvent } from '../lib/events';
 
 const router = Router();
@@ -326,7 +327,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
   }
 
   const [row] = await sql`
-    SELECT rt.user_id, rt.expires_at, u.name, u.email, u.role, u.clinic_id, u.specialty, u.degrees
+    SELECT rt.user_id, rt.expires_at, rt.actor_id, rt.actor_name, u.name, u.email, u.role, u.clinic_id, u.specialty, u.degrees
     FROM refresh_tokens rt
     JOIN users u ON u.id = rt.user_id
     WHERE rt.token = ${refreshToken} AND rt.expires_at > NOW()
@@ -344,6 +345,16 @@ router.post('/refresh', async (req: Request, res: Response) => {
     clinicId: (row.clinic_id as string) ?? '',
     name: row.name as string,
   };
+  // Opened from a clinic account: still allowed in, and at what level (it may have changed).
+  if (row.actor_id != null) {
+    const level = await actorLevel(Number(row.actor_id), Number(row.user_id));
+    if (!level) {
+      await sql`DELETE FROM refresh_tokens WHERE token = ${refreshToken}`;
+      res.status(401).json({ error: 'You no longer work in this clinic\'s pharmacy / lab' });
+      return;
+    }
+    Object.assign(payload, { actorId: Number(row.actor_id), actorName: String(row.actor_name ?? ''), actorLevel: level });
+  }
 
   const accessToken = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: '15m' });
 

@@ -1212,6 +1212,19 @@ export async function runMigrations() {
     )`;
   // Accounts opened from such a link have no password of their own yet.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set BOOLEAN DEFAULT true`;
+  // Clinic staff working in the clinic's own pharmacy / lab: who opened it, and who did what there.
+  await sql`ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS actor_id INTEGER`;
+  await sql`ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS actor_name TEXT`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS partner_activity (
+      id SERIAL PRIMARY KEY,
+      partner_id INTEGER NOT NULL,
+      actor_id INTEGER,
+      actor_name TEXT,
+      what TEXT NOT NULL,
+      at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS partner_activity_partner_idx ON partner_activity (partner_id, at DESC)`;
   // A booking a pharmacy / lab made for a patient with a doctor it works with.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS booked_by_partner INTEGER`;
   // A prescription the patient uploaded (photo / PDF) instead of a Vyasa prescription: kept in private storage.
