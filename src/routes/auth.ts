@@ -277,6 +277,12 @@ router.post('/login', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Invalid email or password' });
     return;
   }
+  // A clinic's own pharmacy / lab is opened from a person's own login (so we know who is working,
+  // and whether they're staff or the owner / manager) — never signed into directly.
+  if (user.role === 'pharmacy' || user.role === 'lab') {
+    const [own] = await sql`SELECT 1 FROM partners WHERE user_id = ${user.id} AND clinic_id IS NOT NULL`;
+    if (own) { res.status(403).json({ error: "This is your clinic's own pharmacy / lab. Sign in with your own Vyasa account and open it from My Clinic → Pharmacy & Lab." }); return; }
+  }
 
   // ✅ Check approval status - only approved users can login
   const approvalStatus = user.approval_status as string;
@@ -346,6 +352,15 @@ router.post('/refresh', async (req: Request, res: Response) => {
     name: row.name as string,
   };
   // Opened from a clinic account: still allowed in, and at what level (it may have changed).
+  // A clinic pharmacy / lab session without a person behind it (from before this check) ends.
+  if (row.actor_id == null && (row.role === 'pharmacy' || row.role === 'lab')) {
+    const [own] = await sql`SELECT 1 FROM partners WHERE user_id = ${row.user_id} AND clinic_id IS NOT NULL`;
+    if (own) {
+      await sql`DELETE FROM refresh_tokens WHERE token = ${refreshToken}`;
+      res.status(401).json({ error: "Open your clinic's pharmacy / lab again from your own account" });
+      return;
+    }
+  }
   if (row.actor_id != null) {
     const level = await actorLevel(Number(row.actor_id), Number(row.user_id));
     if (!level) {
