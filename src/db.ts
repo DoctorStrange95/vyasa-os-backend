@@ -1225,6 +1225,9 @@ export async function runMigrations() {
       at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS partner_activity_partner_idx ON partner_activity (partner_id, at DESC)`;
+  // Home delivery / sample collection: the spot the patient pinned on a map.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS delivery_lat DOUBLE PRECISION`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS delivery_lng DOUBLE PRECISION`;
   // One-time clean-up: a doctor's Rx pad cached on a shared device was saved into the accounts of
   // staff who signed in there next (their profile then showed the doctor's degrees, registration
   // number — and the pad kept the doctor's e-signature). Staff have no pad: remove those copies, and

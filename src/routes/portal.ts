@@ -898,11 +898,23 @@ export async function orderById(id: string) {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
            o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
-           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
+           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.id = ${id}`;
   return o ?? null;
+}
+
+/** The map pin for a home delivery / collection, if the patient gave one. */
+function cleanPin(v: unknown): { lat: number; lng: number } | null {
+  const p = v as { lat?: unknown; lng?: unknown } | null;
+  const lat = Number(p?.lat), lng = Number(p?.lng);
+  if (!p || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) return null;
+  return { lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6 };
+}
+async function savePin(ids: string[], v: unknown, atHome: boolean) {
+  const pin = atHome ? cleanPin(v) : null;
+  if (pin && ids.length) await sql`UPDATE partner_orders SET delivery_lat = ${pin.lat}, delivery_lng = ${pin.lng} WHERE id = ANY(${ids}::text[])`;
 }
 
 export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') {
@@ -917,6 +929,8 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     source: o.source === 'doctor' ? 'doctor' : o.source === 'upload' ? 'upload' : o.source === 'self' ? 'self' : o.source === 'written' ? 'written' : 'patient',
     // A prescription the patient uploaded (opened through a short-lived link).
     hasUpload: !!o.has_upload, uploadName: o.upload_name ?? '',
+    // Home delivery / collection: the spot the patient pinned on the map (shared like the address).
+    pin: o.delivery_lat != null && o.delivery_lng != null ? { lat: Number(o.delivery_lat), lng: Number(o.delivery_lng) } : null,
     // How and when the patient agreed to the doctor sending it.
     consent: o.source === 'doctor' && o.consent_at ? { at: o.consent_at, how: o.consent_how ?? 'in_clinic' } : null,
     // Compare quotes: orders sent together share a group. quoteItems: has / hasn't, per line.
@@ -1119,6 +1133,7 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
       }
     } catch (e) { console.error('[order email]', e); }
   }
+  await savePin(made.map(m => m.id), b.pin, atHome);
   const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
   res.status(201).json(many ? { orders: out } : out[0]);
 }));
@@ -1214,6 +1229,7 @@ router.post('/orders/tests', requireAuth, handle(async (req, res) => {
       }
     } catch (e) { console.error('[test booking email]', e); }
   }
+  await savePin(made.map(m => m.id), b.pin, atHome);
   const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
   res.status(201).json(written ? { orders: out } : out[0]);
 }));
@@ -1286,6 +1302,7 @@ router.post('/orders/upload', requireAuth, handle(async (req, res) => {
       }
     } catch (e) { console.error('[upload order email]', e); }
   }
+  await savePin(made.map(m => m.id), b.pin, atHome);
   const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
   res.status(201).json({ orders: out });
 }));
@@ -1305,7 +1322,7 @@ router.get('/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.account_id = ${req.user!.userId}
@@ -1368,7 +1385,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.partner_id = ${req.user!.userId}
