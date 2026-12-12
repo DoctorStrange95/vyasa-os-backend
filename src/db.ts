@@ -1214,6 +1214,10 @@ export async function runMigrations() {
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set BOOLEAN DEFAULT true`;
   // A booking a pharmacy / lab made for a patient with a doctor it works with.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS booked_by_partner INTEGER`;
+  // A prescription the patient uploaded (photo / PDF) instead of a Vyasa prescription: kept in private storage.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS upload_key TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS upload_mime TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS upload_name TEXT`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

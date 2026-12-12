@@ -16,6 +16,7 @@ import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch'
 import { creditSignup } from '../lib/referrals';
 import { sendPush } from '../lib/push';
 import { alertClinicTeam } from './clinicPartners';
+import { fileLink, putFile, sniffType, storageReady } from '../lib/storage';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -895,7 +896,7 @@ export async function orderById(id: string) {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
            o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
-           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
+           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.id = ${id}`;
@@ -911,7 +912,9 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     quoteTotal: o.quote_total == null ? null : Number(o.quote_total), partnerNote: o.partner_note ?? '', slot: o.slot ?? '',
     hasReport: !!o.has_report, reportName: o.report_name ?? '',
     // Sent by the doctor (the patient agreed in the clinic): no quote to confirm, the doctor follows each step.
-    source: o.source === 'doctor' ? 'doctor' : 'patient',
+    source: o.source === 'doctor' ? 'doctor' : o.source === 'upload' ? 'upload' : 'patient',
+    // A prescription the patient uploaded (opened through a short-lived link).
+    hasUpload: !!o.has_upload, uploadName: o.upload_name ?? '',
     // How and when the patient agreed to the doctor sending it.
     consent: o.source === 'doctor' && o.consent_at ? { at: o.consent_at, how: o.consent_how ?? 'in_clinic' } : null,
     // Compare quotes: orders sent together share a group. quoteItems: has / hasn't, per line.
@@ -1118,12 +1121,94 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   res.status(201).json(many ? { orders: out } : out[0]);
 }));
 
+// ─── A prescription the patient uploads (photo / PDF) ────────────────────────
+// For prescriptions from outside Vyasa: send the picture to up to 3 nearby
+// pharmacies (medicines) or labs (tests). They read it and reply with a price;
+// the patient compares and confirms, as with any order. The file is kept in
+// private storage and opened only through short-lived links, by the patient
+// and the businesses it was sent to.
+const UPLOAD_MAX = 8 * 1024 * 1024;
+const UPLOAD_EXT: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+
+router.post('/orders/upload', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  const kind = b.kind === 'lab' ? 'lab' : b.kind === 'pharmacy' ? 'pharmacy' : fail('Choose a pharmacy or a lab');
+  const raw = typeof b.file?.data === 'string' ? b.file.data.replace(/^data:[^;]+;base64,/, '') : '';
+  if (!raw) fail('Add a photo or PDF of the prescription');
+  if (raw.length > Math.ceil(UPLOAD_MAX * 4 / 3) + 16) fail('The file must be 8 MB or smaller');
+  const body = Buffer.from(raw, 'base64');
+  const mime = String(sniffType(body) ?? '');
+  if (!UPLOAD_EXT[mime]) fail('Upload the prescription as a photo (JPG / PNG) or a PDF');
+  const ids = [...new Set((Array.isArray(b.partnerIds) ? b.partnerIds : []).map((x: unknown) => Number(x)).filter((n: number) => Number.isInteger(n) && n > 0))] as number[];
+  if (!ids.length) fail(`Choose a ${kind}`);
+  if (ids.length > 3) fail(`Choose up to 3 ${kind === 'pharmacy' ? 'pharmacies' : 'labs'}`);
+  const partners = await sql`
+    SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')`;
+  if (partners.length !== ids.length) fail(`One of those ${kind === 'pharmacy' ? 'pharmacies' : 'labs'} is not available on Vyasa any more — choose again`);
+  const fulfilment = str(b.fulfilment, 20);
+  if (!FULFIL[kind].includes(fulfilment)) fail('Choose how you want it');
+  const atHome = fulfilment === 'delivery' || fulfilment === 'home_collection';
+  const noHome = partners.find(p => !p.home_service);
+  if (atHome && noHome) fail(`${noHome.name} does not offer ${FULFIL_LABEL[fulfilment]}`);
+  const address = str(b.address, 300);
+  if (atHome && address.length < 8) fail('Enter the full address');
+  const phone = digits(b.phone).slice(-10);
+  if (phone.length !== 10) fail('Enter a 10-digit mobile number');
+  // Whose prescription: one of the family profiles, else the account holder.
+  const [prof] = b.profileId ? await sql`SELECT * FROM patient_profiles WHERE id = ${str(b.profileId, 60)} AND account_id = ${me}` : [];
+  const [acct] = await sql`SELECT name FROM users WHERE id = ${me}`;
+  const pp = prof ? profileToApi(prof) : null;
+  if (!storageReady()) fail('Uploading is not available right now — please try again later');
+  const key = `rx-uploads/${new Date().toISOString().slice(0, 7)}/${randomUUID()}.${UPLOAD_EXT[mime]}`;
+  await putFile(key, body, mime);
+  const fileName = (typeof b.file?.name === 'string' ? b.file.name.replace(/[^\w.\- ()]/g, '').slice(0, 80) : '') || `prescription.${UPLOAD_EXT[mime]}`;
+  const groupId = ids.length > 1 ? `pg-${randomUUID()}` : null;
+  const visitRef = `upload-${randomUUID()}`;
+  const made = partners.map(p => ({ p, id: `po-${randomUUID()}` }));
+  await sql.transaction(made.map(({ p, id }) => sql`
+    INSERT INTO partner_orders (id, kind, account_id, profile_id, partner_id, visit_id, patient_name, patient_age, patient_sex, phone, address, fulfilment, note,
+      items, rx, group_id, group_size, source, upload_key, upload_mime, upload_name)
+    VALUES (${id}, ${kind}, ${me}, ${prof?.id ?? null}, ${Number(p.user_id)}, ${visitRef}, ${maybeEncrypt(pp?.name || String(acct?.name ?? '') || null)},
+      ${pp?.age == null ? null : Number(pp.age) || null}, ${pp?.sex || null}, ${maybeEncrypt(phone)}, ${maybeEncrypt(address || null)}, ${fulfilment},
+      ${str(b.note, 300) || null}, '[]'::jsonb, NULL, ${groupId}, ${groupId ? ids.length : null}, 'upload', ${key}, ${mime}, ${fileName})`));
+  for (const { p, id } of made) {
+    notifyUser(Number(p.user_id), 'partner_order', { id, kind });
+    void sendPush(Number(p.user_id), { title: kind === 'lab' ? 'New test booking (prescription photo)' : 'New prescription order (photo)', body: 'Tap to read it and send your quote', link: '/partner/orders', tag: `order:${id}`, urgent: true });
+    await addNotification(Number(p.user_id), {
+      type: 'partner_order', title: kind === 'lab' ? 'New test booking — prescription photo' : 'New prescription order — prescription photo',
+      message: `${FULFIL_LABEL[fulfilment]}${ids.length > 1 ? ` · comparing ${ids.length} quotes` : ''}`, entityType: 'partner_order', entityId: id, link: '/partner/orders',
+    });
+    void alertClinicTeam(Number(p.user_id), id);
+    try {
+      if (p.email) {
+        const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: pp?.name || String(acct?.name ?? 'A patient'), count: 1, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });
+        sendMail(p.email as string, m.subject, m.html);
+      }
+    } catch (e) { console.error('[upload order email]', e); }
+  }
+  const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
+  res.status(201).json({ orders: out });
+}));
+
+/** A short-lived link to the uploaded prescription — for the patient who sent it, or the business it was sent to. */
+async function uploadLink(req: Request, res: Response, who: 'patient' | 'partner') {
+  const [o] = await sql`SELECT upload_key, upload_name, upload_mime, account_id, partner_id FROM partner_orders WHERE id = ${String(req.params.id)}`;
+  const mine = o && (who === 'patient' ? Number(o.account_id) === req.user!.userId : Number(o.partner_id) === req.user!.userId);
+  if (!mine || !o.upload_key) { res.status(404).json({ error: 'No prescription file for this order' }); return; }
+  res.json({ url: await fileLink(String(o.upload_key), String(o.upload_name ?? 'prescription'), String(o.upload_mime ?? 'application/octet-stream'), 300) });
+}
+router.get('/orders/:id/upload', requireAuth, handle(async (req, res) => { if (!patientOnly(req, res)) return; await uploadLink(req, res, 'patient'); }));
+router.get('/partner/orders/:id/upload', requireAuth, handle(async (req, res) => { if (!partnerOnly(req, res)) return; await uploadLink(req, res, 'partner'); }));
+
 router.get('/orders', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.account_id = ${req.user!.userId}
@@ -1178,7 +1263,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.partner_id = ${req.user!.userId}
@@ -1224,8 +1309,8 @@ router.post('/partner/orders/:id/respond', requireAuth, handle(async (req, res) 
   const slot = o.kind === 'lab' ? str(req.body?.slot, 80) : '';
   // What they have: one true/false per line (all available if not given).
   const lines = Array.isArray(o.items) ? o.items.length : 0;
-  const has = Array.isArray(req.body?.available) && req.body.available.length === lines
-    ? (req.body.available as unknown[]).map(x => x !== false) : null;
+  const has = lines > 0 && Array.isArray(req.body?.available) && req.body.available.length === lines
+    ? (req.body.available as unknown[]).map(x => x !== false) : null; // an uploaded prescription has no lines
   if (has && !has.some(Boolean)) fail('Nothing available? Use “Can’t take it” instead');
   await sql`
     UPDATE partner_orders SET status = 'quoted', quote_total = ${total}, partner_note = ${note || null}, slot = ${slot || null},
