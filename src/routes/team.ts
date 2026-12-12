@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import sql from '../db';
 import { requireAuth, setBlocked } from '../middleware/auth';
-import { resolveOrgId } from './org';
+import { ensureProfileSlug, resolveOrgId } from './org';
 import { auditFromReq } from '../lib/audit';
 
 // ─── My Team: the clinic's own CRM ───────────────────────────────────────────
@@ -166,6 +166,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
     await sql`UPDATE users SET role = ${role}, name = ${name} WHERE id = ${t.m.id}`;
     if (t.s.orgId) await sql`UPDATE org_members SET role = ${role} WHERE org_id = ${t.s.orgId} AND user_id = ${t.m.id}`;
     await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
+    if (role === 'doctor') await ensureProfileSlug(t.m.id);
     auditFromReq(req, 'settings.update', 'user', String(t.m.id), { role: { from: t.m.role, to: role } });
     res.json({ ok: true });
   } catch (e) { console.error('[team role]', e); res.status(500).json({ error: 'Could not change the role' }); }
@@ -214,6 +215,8 @@ router.post('/', async (req: Request, res: Response) => {
     if (s.orgId) {
       await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${s.orgId}, ${u.id}, ${role}) ON CONFLICT (org_id, user_id) DO NOTHING`;
     }
+    // A doctor gets a public page (vyasaa.com/dr/…) and shows in the doctor list with this clinic's name.
+    if (role === 'doctor') await ensureProfileSlug(Number(u.id));
     auditFromReq(req, 'staff.create', 'user', String(u.id), { role, clinicId });
     res.status(201).json({ id: Number(u.id), name, email, tempPassword: password });
   } catch (e) { console.error('[team add]', e); res.status(500).json({ error: 'Could not add them' }); }

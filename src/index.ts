@@ -33,6 +33,7 @@ import pushRouter from './routes/push';
 import clinicPartners from './routes/clinicPartners';
 import syncRouter from './routes/sync';
 import teamRouter from './routes/team';
+import crmClinics from './routes/crmClinics';
 import { startFollowUpReminders } from './lib/followups';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
@@ -312,6 +313,7 @@ app.use('/chat', chatRouter);
 app.use('/admin/crm/campaigns', crmCampaigns);
 app.use('/admin/crm/approvals', crmApprovals);
 app.use('/admin/crm/ops', crmOps);
+app.use('/admin/crm/clinics', crmClinics);
 app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
 app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);

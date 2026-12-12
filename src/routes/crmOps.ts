@@ -145,7 +145,7 @@ router.get('/health', async (_req: Request, res: Response) => {
         (SELECT COUNT(*)::int FROM care_requests WHERE (status = 'expired' OR (status = 'open' AND expires_at < NOW())) AND created_at > NOW() - INTERVAL '7 days') AS unanswered_requests_7d,
         (SELECT COUNT(*)::int FROM booking_requests WHERE status = 'pending' AND created_at < NOW() - INTERVAL '2 hours') AS bookings_waiting_2h,
         (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'sent' AND created_at < NOW() - INTERVAL '2 hours') AS orders_unanswered_2h,
-        (SELECT COUNT(*)::int FROM users WHERE approval_status = 'pending' AND role NOT IN ('patient', 'superadmin') AND created_at < NOW() - INTERVAL '2 days') AS approvals_waiting_2d,
+        (SELECT COUNT(*)::int FROM users WHERE approval_status = 'pending' AND role IN ('clinic_admin', 'clinic_manager', 'pharmacy', 'lab') AND created_at < NOW() - INTERVAL '2 days') AS approvals_waiting_2d,
         (SELECT COUNT(*)::int FROM crm_campaign_recipients WHERE status = 'failed') AS campaign_emails_failed`;
     res.json({
       setup,

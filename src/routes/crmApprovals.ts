@@ -29,6 +29,10 @@ async function loadApplicants() {
            (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_name,
            pt.kind AS partner_kind, pt.name AS partner_name, pt.contact_name AS partner_contact, pt.address AS partner_address,
            pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence,
+           -- Staff and doctors joining a clinic are approved by that clinic, not the super admin.
+           (u.role NOT IN ('clinic_admin', 'clinic_manager', 'pharmacy', 'lab')) AS clinic_decides,
+           COALESCE(NULLIF(u.invited_clinic_name, ''), (SELECT c.name FROM clinics c WHERE c.id = u.clinic_id)) AS joining_clinic,
+           (SELECT i.name FROM users i WHERE i.id = u.invited_by_user_id) AS invited_by_name,
            pt.clinic_id AS partner_clinic_id, pc.name AS partner_clinic_name,
            concat_ws(', ', pc.address, pc.city, pc.pincode) AS partner_clinic_address,
            po.id AS clinic_owner_id, po.name AS clinic_owner_name, po.approval_status AS clinic_owner_status,
@@ -62,6 +66,7 @@ function toApi(r: Row, sameReg: Map<string, Row[]>) {
     lastLogin: r.last_login, logins: Number(r.logins) || 0, emails: Number(r.emails) || 0, proofAskedAt: r.proof_asked_at,
     sameRegAs: twins.map(x => ({ id: Number(x.id), name: x.name ?? '' })),
     certificateAt: r.cert_at ?? null,
+    clinicDecides: !!r.clinic_decides, joiningClinic: r.joining_clinic ?? '', invitedByName: r.invited_by_name ?? '',
     partner: r.partner_kind ? {
       kind: r.partner_kind, name: r.partner_name ?? '', contact: r.partner_contact ?? '', address: r.partner_address ?? '',
       pincode: r.partner_pincode ?? '', gstin: r.partner_gstin ?? '', nabl: r.partner_nabl ?? '', licence: r.partner_licence ?? '',
@@ -93,7 +98,8 @@ router.get('/', async (_req: Request, res: Response) => {
 /** Waiting count for the menu badge. */
 router.get('/count', async (_req: Request, res: Response) => {
   try {
-    const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM users WHERE approval_status = 'pending' AND role NOT IN ('patient', 'superadmin')`;
+    // Only what the super admin decides: doctors' own practices, clinics' managers, pharmacies and labs.
+    const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM users WHERE approval_status = 'pending' AND role IN ('clinic_admin', 'clinic_manager', 'pharmacy', 'lab')`;
     res.json({ pending: n });
   } catch (e) { console.error('[crm approvals count]', e); res.status(500).json({ error: 'Could not count' }); }
 });
@@ -106,7 +112,7 @@ router.post('/request-proof', async (req: Request, res: Response) => {
   const ids = Array.isArray(req.body?.ids) ? (req.body.ids as unknown[]).map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 500) : null;
   try {
     const rows = (await loadApplicants()).filter(r =>
-      r.approval_status === 'pending' && group(r) === 'doctor' && r.email && !r.cert_at
+      r.approval_status === 'pending' && group(r) === 'doctor' && !r.clinic_decides && r.email && !r.cert_at
       && (ids ? ids.includes(Number(r.id)) : !r.proof_asked_at || Date.now() - new Date(r.proof_asked_at).getTime() > 2 * 86_400_000));
     let sent = 0; const failed: string[] = [];
     for (const r of rows) {

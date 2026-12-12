@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth, setBlocked } from '../middleware/auth';
 import sql from '../db';
 import { auditFromReq } from '../lib/audit';
+import { ensureProfileSlug } from './org';
 
 const router = Router();
 router.use(requireAuth);
@@ -164,6 +165,7 @@ router.post('/:id/approve', async (req: Request, res: Response) => {
   }
 
   setBlocked(targetId, false);
+  await ensureProfileSlug(targetId); // doctors joining a clinic get their public page
   auditFromReq(req, 'staff.approve', 'user', String(targetId), { clinicId: assignClinic });
   res.json({ ok: true, clinicId: assignClinic });
 });

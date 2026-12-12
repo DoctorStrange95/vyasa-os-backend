@@ -91,12 +91,15 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              u.advance_payment, u.advance_amount, u.payment_qr_url, u.remote_phone, u.remote_video,
              p.doctor_name, p.email, p.timings,
              -- A doctor in a clinic is listed with the clinic's own details.
-             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             -- The clinic they work at, shown openly: organisation, else the clinic they belong to (once it is set up), else their pad.
+             COALESCE(NULLIF(o.name, ''), CASE WHEN cl.owner_id IS DISTINCT FROM u.id OR COALESCE(cl.address, '') <> '' THEN NULLIF(cl.name, '') END, p.clinic_name) AS clinic_name,
+             (cl.owner_id IS DISTINCT FROM u.id AND cl.id IS NOT NULL) AS works_at_clinic,
              COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
              COALESCE(NULLIF(o.phone, ''), p.phone) AS phone
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
       LEFT JOIN organizations o ON o.id = u.org_id
+      LEFT JOIN clinics cl ON cl.id = u.clinic_id
       WHERE u.profile_slug = ${slug}
         AND u.public_profile_enabled = true
         AND u.approval_status = 'approved'
@@ -409,7 +412,9 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
              u.years_experience, u.consultation_fee, u.accepting_patients, u.city, u.state,
              u.bio, u.is_featured,
              p.doctor_name, p.timings,
-             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             -- The clinic they work at, shown openly: organisation, else the clinic they belong to (once it is set up), else their pad.
+             COALESCE(NULLIF(o.name, ''), CASE WHEN cl.owner_id IS DISTINCT FROM u.id OR COALESCE(cl.address, '') <> '' THEN NULLIF(cl.name, '') END, p.clinic_name) AS clinic_name,
+             (cl.owner_id IS DISTINCT FROM u.id AND cl.id IS NOT NULL) AS works_at_clinic,
              COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
              COALESCE(NULLIF(o.phone, ''), p.phone) AS phone,
              EXISTS (
@@ -436,6 +441,7 @@ router.get('/doctors/featured', async (req: Request, res: Response) => {
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
       LEFT JOIN organizations o ON o.id = u.org_id
+      LEFT JOIN clinics cl ON cl.id = u.clinic_id
       LEFT JOIN (
         SELECT doctor_id, COUNT(*) AS total_bookings
         FROM booking_requests GROUP BY doctor_id
@@ -496,7 +502,9 @@ router.get('/doctors', async (req: Request, res: Response) => {
              COALESCE(NULLIF(u.city, ''), o.city) AS city, COALESCE(NULLIF(u.state, ''), o.state) AS state,
              u.bio, u.is_featured,
              p.doctor_name, p.timings,
-             COALESCE(NULLIF(o.name, ''), p.clinic_name) AS clinic_name,
+             -- The clinic they work at, shown openly: organisation, else the clinic they belong to (once it is set up), else their pad.
+             COALESCE(NULLIF(o.name, ''), CASE WHEN cl.owner_id IS DISTINCT FROM u.id OR COALESCE(cl.address, '') <> '' THEN NULLIF(cl.name, '') END, p.clinic_name) AS clinic_name,
+             (cl.owner_id IS DISTINCT FROM u.id AND cl.id IS NOT NULL) AS works_at_clinic,
              COALESCE(NULLIF(CONCAT_WS(', ', NULLIF(o.address, ''), NULLIF(o.city, ''), NULLIF(o.state, '')), ''), p.address) AS address,
              COALESCE(NULLIF(o.phone, ''), p.phone) AS phone,
              EXISTS (
@@ -507,6 +515,7 @@ router.get('/doctors', async (req: Request, res: Response) => {
       FROM users u
       LEFT JOIN pad_settings p ON p.user_id = u.id
       LEFT JOIN organizations o ON o.id = u.org_id
+      LEFT JOIN clinics cl ON cl.id = u.clinic_id
       WHERE u.public_profile_enabled = true
         AND u.approval_status = 'approved'
         AND u.profile_slug IS NOT NULL

@@ -120,7 +120,7 @@ async function mainClinicId(ownerId: number | null | undefined): Promise<string 
 }
 
 /** A doctor's public profile address, e.g. vyasaa.com/dr/rakhi-sen. */
-async function ensureProfileSlug(userId: number): Promise<void> {
+export async function ensureProfileSlug(userId: number): Promise<void> {
   const [u] = await sql`SELECT name, role, profile_slug FROM users WHERE id = ${userId}`;
   if (!u || u.profile_slug || !['doctor', 'clinic_admin'].includes(u.role as string)) return;
   const base = String(u.name).toLowerCase().replace(/^dr\.?\s+/i, '').replace(/[^a-z0-9\s]/g, '').trim().replace(/\s+/g, '-').slice(0, 80) || `doctor-${userId}`;
