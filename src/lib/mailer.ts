@@ -517,3 +517,15 @@ export function partnerOrderUpdateEmail(d: { patientName: string; partnerName: s
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/patient" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See my orders →</a></p>`),
   };
 }
+
+/** A doctor invites their pharmacy / lab to receive prescriptions on Vyasa. */
+export function partnerInviteEmail(d: { partnerName: string; kind: 'pharmacy' | 'lab'; doctorName: string; clinicName: string; link: string; existing: boolean }): { subject: string; html: string } {
+  const what = d.kind === 'lab' ? 'test orders' : 'prescriptions';
+  const subject = `${d.doctorName} wants to send ${what} to ${d.partnerName} on Vyasa`;
+  const body = `
+    <p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 12px">${escapeHtml(d.doctorName)}${d.clinicName ? ` (${escapeHtml(d.clinicName)})` : ''} would like to send ${what} for their patients straight to <b>${escapeHtml(d.partnerName)}</b> through Vyasa.</p>
+    <p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 12px">You open each ${d.kind === 'lab' ? 'test order' : 'prescription'} exactly as the doctor wrote it, ${d.kind === 'lab' ? 'mark the sample collected and upload the report' : 'and mark the medicines ready, delivered or dispensed'} — the doctor sees every step.</p>
+    <p style="margin:18px 0"><a href="${d.link}" style="background:#0d9488;color:#fff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:700;font-size:14px">${d.existing ? 'Open Vyasa to accept' : `Join as ${d.kind === 'lab' ? 'a lab' : 'a pharmacy'} — 2 minutes`}</a></p>
+    <p style="color:#94a3b8;font-size:12px;line-height:1.6;margin:0">${d.existing ? 'Sign in with your pharmacy / lab account and accept the request on your dashboard.' : `You'll need your ${d.kind === 'lab' ? 'lab licence / registration' : 'drug licence'} number and a photo of it. Patients only reach you after Vyasa checks the licence.`} Free to use.</p>`;
+  return { subject, html: layout(escapeHtml(subject), body) };
+}

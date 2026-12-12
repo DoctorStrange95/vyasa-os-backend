@@ -7,6 +7,7 @@ import { buildInsights, type InsightRow } from '../lib/clinicalInsights';
 import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, clinicSetupNudgeEmail, rejectionEmail, partnerRejectedEmail, escapeHtml } from '../lib/mailer';
 import { creditApproval } from '../lib/referrals';
 import { tellClinicDecision } from './clinicPartners';
+import { tellLinkedDoctors } from './doctorPartners';
 
 const router = Router();
 
@@ -91,6 +92,7 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
   if (['pharmacy', 'lab'].includes(existing.role as string)) {
     try { await tellWaitlist(userId, existing.role as 'pharmacy' | 'lab'); } catch (e) { console.error('[waitlist]', e); }
     if (existing.approval_status !== 'approved') void tellClinicDecision(userId, 'approved');
+    if (existing.approval_status !== 'approved') void tellLinkedDoctors(userId);
   }
   setBlocked(userId, false);
   if (existing.approval_status !== 'approved') await creditApproval(userId);

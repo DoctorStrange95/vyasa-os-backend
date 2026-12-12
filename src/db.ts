@@ -1169,6 +1169,28 @@ export async function runMigrations() {
   await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS clinic_id TEXT`;
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_clinic_kind ON partners(clinic_id, kind) WHERE clinic_id IS NOT NULL`;
   await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS added_by INTEGER`; // the doctor / clinic admin who opened it
+  // A doctor's partner pharmacies / labs: invited by name, phone and email; linked once they accept or join.
+  await sql`
+    CREATE TABLE IF NOT EXISTS doctor_partners (
+      id SERIAL PRIMARY KEY,
+      doctor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('pharmacy', 'lab')),
+      name TEXT NOT NULL,
+      phone TEXT,
+      email TEXT,
+      partner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'invited',  -- invited | requested | linked | declined | removed
+      token TEXT UNIQUE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      linked_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_doctor_partners_doctor ON doctor_partners(doctor_id)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_doctor_partners_partner ON doctor_partners(partner_id)`;
+  // Orders a doctor sends for a patient (who may have no Vyasa account): source 'doctor', sent_by the doctor.
+  await sql`ALTER TABLE partner_orders ALTER COLUMN account_id DROP NOT NULL`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'patient'`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS sent_by INTEGER`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
