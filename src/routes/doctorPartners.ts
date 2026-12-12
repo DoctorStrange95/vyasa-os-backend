@@ -176,12 +176,12 @@ doctorSide.post('/connect', wrap(async (req, res) => {
     await sql`
       INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status)
       VALUES (${doc}, ${p.kind}, ${p.name}, ${digits(p.phone).slice(-10)}, ${p.email ?? ''}, ${p.user_id}, 'requested')`;
-    const m = partnerInviteEmail({ partnerName: p.name, kind: p.kind, doctorName: me.name, clinicName: me.clinic, link: `${APP}/partner`, existing: true });
+    const m = partnerInviteEmail({ partnerName: p.name, kind: p.kind, doctorName: me.name, clinicName: me.clinic, link: `${APP}/partner/doctors`, existing: true });
     if (p.email && !/\.invalid$/i.test(String(p.email))) sendMail(String(p.email), m.subject, m.html);
   }
   await addNotification(Number(p.user_id), {
     type: 'partner_link', title: prev?.status === 'asked' ? `${me.name} accepted — you're linked` : `${me.name} wants to send you ${p.kind === 'lab' ? 'test orders' : 'prescriptions'}`,
-    message: prev?.status === 'asked' ? 'Their prescriptions will reach you here' : 'Accept on your dashboard', entityType: 'doctor_partner', entityId: String(p.user_id), link: '/partner',
+    message: prev?.status === 'asked' ? 'Their prescriptions will reach you here' : 'Open Doctors in your Vyasa menu to accept', entityType: 'doctor_partner', entityId: String(p.user_id), link: '/partner/doctors',
   });
   res.status(201).json({ ok: true, linked: prev?.status === 'asked' });
 }));
@@ -205,10 +205,10 @@ doctorSide.post('/', wrap(async (req, res) => {
   const me = await doctorInfo(doc);
   let partnerId: number, status: string, link: string;
   if (existing) {
-    partnerId = Number(existing.id); status = 'requested'; link = `${APP}/partner`;
+    partnerId = Number(existing.id); status = 'requested'; link = `${APP}/partner/doctors`;
     await addNotification(partnerId, {
       type: 'partner_link', title: `${me.name} wants to send you ${kind === 'lab' ? 'test orders' : 'prescriptions'}`,
-      message: 'Accept on your dashboard to start receiving them', entityType: 'doctor_partner', entityId: String(partnerId), link: '/partner',
+      message: 'Open Doctors in your Vyasa menu to accept', entityType: 'doctor_partner', entityId: String(partnerId), link: '/partner/doctors',
     });
   } else {
     partnerId = await openPartnerAccount(kind, name, phone, email);
@@ -230,7 +230,7 @@ doctorSide.post('/:id/resend', wrap(async (req, res) => {
   const [l] = (await linksOf(doc)).filter(x => Number(x.id) === Number(req.params.id));
   if (!l || !['invited', 'requested', 'linked'].includes(l.status)) { res.status(404).json({ error: 'Nothing to resend' }); return; }
   const me = await doctorInfo(doc);
-  let link = `${APP}/partner`, existing = true;
+  let link = `${APP}/partner/doctors`, existing = true;
   if (l.status === 'invited') { // from before login links: open their account now
     const pid = await openPartnerAccount(l.kind, l.name, digits(l.phone).slice(-10), String(l.email ?? '').toLowerCase());
     await sql`UPDATE doctor_partners SET partner_id = ${pid}, status = 'linked', token = NULL, linked_at = NOW() WHERE id = ${l.id}`;
@@ -255,7 +255,7 @@ doctorSide.post('/:id/:answer(accept|decline)', wrap(async (req, res) => {
   const me = await doctorInfo(doc);
   await addNotification(Number(l.partner_id), {
     type: 'partner_link', title: accept ? `${me.name} accepted — you're linked` : `${me.name} declined`, message: accept ? 'Their prescriptions will reach you here' : '',
-    entityType: 'doctor_partner', entityId: String(req.params.id), link: '/partner',
+    entityType: 'doctor_partner', entityId: String(req.params.id), link: '/partner/doctors',
   });
   res.json({ ok: true });
 }));
