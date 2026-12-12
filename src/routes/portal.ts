@@ -893,7 +893,7 @@ export async function orderById(id: string) {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.patient_record_id, o.clinic_id, o.doctor_id, o.doctor_name,
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
            o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
-           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by,
+           o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.id = ${id}`;
@@ -910,6 +910,8 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     hasReport: !!o.has_report, reportName: o.report_name ?? '',
     // Sent by the doctor (the patient agreed in the clinic): no quote to confirm, the doctor follows each step.
     source: o.source === 'doctor' ? 'doctor' : 'patient',
+    // How and when the patient agreed to the doctor sending it.
+    consent: o.source === 'doctor' && o.consent_at ? { at: o.consent_at, how: o.consent_how ?? 'in_clinic' } : null,
     // Compare quotes: orders sent together share a group. quoteItems: has / hasn't, per line.
     groupId: o.group_id ?? null, groupSize: o.group_size == null ? 1 : Number(o.group_size),
     quoteItems: Array.isArray(o.quote_items) ? o.quote_items.map((x: unknown) => x === true) : null,
@@ -1119,7 +1121,7 @@ router.get('/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.account_id = ${req.user!.userId}
@@ -1174,7 +1176,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
-           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by,
+           (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.partner_id = ${req.user!.userId}

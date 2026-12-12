@@ -1191,6 +1191,9 @@ export async function runMigrations() {
   await sql`ALTER TABLE partner_orders ALTER COLUMN account_id DROP NOT NULL`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'patient'`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS sent_by INTEGER`;
+  // The patient's agreement to a doctor's send: when, and how (in the clinic / on a phone or video call). sent_by recorded it.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS consent_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS consent_how TEXT`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

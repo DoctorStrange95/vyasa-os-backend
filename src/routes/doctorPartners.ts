@@ -157,12 +157,17 @@ doctorSide.delete('/:id', wrap(async (req, res) => {
 /** What was sent from one prescription, for the visit screen. */
 doctorSide.get('/visit/:visitId', wrap(async (req, res) => {
   const rows = await sql`
-    SELECT o.id, o.kind, o.status, (o.report_data_url IS NOT NULL) AS has_report, o.updated_at, p.name AS partner_name
+    SELECT o.id, o.kind, o.status, (o.report_data_url IS NOT NULL) AS has_report, o.updated_at, o.consent_at, o.consent_how,
+           p.name AS partner_name, p.address AS partner_address, p.city AS partner_city, p.phone AS partner_phone
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.visit_id = ${String(req.params.visitId)} AND o.source = 'doctor'
       AND (o.clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)) OR o.doctor_id = ${req.user!.userId} OR o.sent_by = ${req.user!.userId})
     ORDER BY o.created_at DESC`;
-  res.json(rows.map(o => ({ id: o.id, kind: o.kind, status: o.status, hasReport: !!o.has_report, partnerName: o.partner_name ?? '', updatedAt: o.updated_at })));
+  res.json(rows.map(o => ({
+    id: o.id, kind: o.kind, status: o.status, hasReport: !!o.has_report, partnerName: o.partner_name ?? '', updatedAt: o.updated_at,
+    partnerPlace: [o.partner_address, o.partner_city].filter(Boolean).join(', '), partnerPhone: o.partner_phone ?? '',
+    consentAt: o.consent_at ?? null, consentHow: o.consent_how ?? null,
+  })));
 }));
 
 /** Send a prescription's medicines (pharmacy) or tests (lab) to a linked partner — with the patient's agreement. */
@@ -213,15 +218,17 @@ doctorSide.post('/send', wrap(async (req, res) => {
   const rx = kind === 'pharmacy' ? { visit: rec, issuer: (await issuersFor([Number(v.doctor_id)]))[String(v.doctor_id)] ?? null } : null;
   // If the patient has a Vyasa account linked to this record, they follow it in My orders too.
   const [acct] = await sql`SELECT account_id FROM patient_links WHERE patient_id = ${v.patient_id} ORDER BY created_at ASC LIMIT 1`;
+  // How the patient agreed — from the consultation itself, so the doctor answers nothing extra.
+  const consentHow = rec.consultationType === 'video' ? 'video_call' : rec.consultationType === 'phone' ? 'phone_call' : 'in_clinic';
   const id = `po-${randomUUID()}`;
   await sql`
     INSERT INTO partner_orders (id, kind, account_id, profile_id, partner_id, visit_id, patient_record_id, clinic_id, doctor_id, doctor_name,
-      visit_date, patient_name, patient_age, patient_sex, phone, address, fulfilment, note, items, rx, source, sent_by)
+      visit_date, patient_name, patient_age, patient_sex, phone, address, fulfilment, note, items, rx, source, sent_by, consent_at, consent_how)
     VALUES (${id}, ${kind}, ${acct?.account_id ?? null}, NULL, ${Number(l.partner_id)}, ${v.id}, ${v.patient_id}, ${v.clinic_id ?? null},
       ${v.doctor_id ?? null}, ${v.doctor_name ?? null}, ${v.date ?? null}, ${maybeEncrypt(rec.patient.name || null)},
       ${rec.patient.age == null ? null : Number(rec.patient.age) || null}, ${rec.patient.gender || null},
       ${maybeEncrypt(phone)}, ${maybeEncrypt(address || null)}, ${fulfilment}, ${str(req.body?.note, 300) || null},
-      ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb, 'doctor', ${me})`;
+      ${JSON.stringify(items)}::jsonb, ${rx ? JSON.stringify(rx) : null}::jsonb, 'doctor', ${me}, NOW(), ${consentHow})`;
   const pid = Number(l.partner_id);
   notifyUser(pid, 'partner_order', { id, kind });
   void sendPush(pid, { title: kind === 'lab' ? `Test order from ${v.doctor_name ?? 'a doctor'}` : `Prescription from ${v.doctor_name ?? 'a doctor'}`, body: 'Tap to open it', link: '/partner/orders', tag: `order:${id}`, urgent: true });
