@@ -69,6 +69,8 @@ function linkToApi(l: Row) {
     partnerId: l.partner_id == null ? null : Number(l.partner_id), partnerStatus: l.partner_status ?? null,
     // Opened their dashboard yet? (else: send the login link again)
     opened: !!l.partner_seen || l.password_set !== false,
+    // Signed in with a password of their own yet (else a new login link helps).
+    passwordSet: l.password_set !== false,
     address: l.p_address ? [l.p_address, l.p_city].filter(Boolean).join(', ') : '', homeService: !!l.p_home,
     inviteLink: l.token && l.status === 'invited' ? `${APP}/partner-invite/${l.token}` : '',
     createdAt: l.created_at, linkedAt: l.linked_at ?? null,
@@ -131,31 +133,36 @@ doctorSide.get('/', wrap(async (req, res) => {
   });
 }));
 
-/** Pharmacies / labs on Vyasa: by name, area, pincode or phone — or, with no search, the ones near the doctor's clinic. */
+/** Pharmacies / labs on Vyasa: nearest the doctor's clinic first (pincode, city, area, state, then anywhere) — or by name, area, pincode or phone. */
 doctorSide.get('/search', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
   const kind = req.query.kind === 'lab' ? 'lab' : 'pharmacy';
   const q = str(req.query.q, 80).toLowerCase();
   const me = await doctorInfo(doc);
+  const [st] = await sql`SELECT COALESCE((SELECT c.state FROM clinics c WHERE c.id IN (SELECT doctor_clinics(${doc}::int)) AND COALESCE(c.address, '') <> '' LIMIT 1), state, '') AS state FROM users WHERE id = ${doc}`;
+  const city = me.city.toLowerCase(), pin = me.pincode, state = String(st?.state ?? '').toLowerCase();
   const like = `%${q}%`;
   const rows = await sql`
-    SELECT p.user_id, p.name, p.address, p.city, p.pincode, p.home_service, u.approval_status,
-           (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = ${doc} AND l.partner_id = p.user_id AND l.status <> 'removed' LIMIT 1) AS link_status
-    FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
-      AND (
-        (${q} <> '' AND (lower(p.name) LIKE ${like} OR lower(COALESCE(p.city, '')) LIKE ${like} OR COALESCE(p.pincode, '') LIKE ${like}
-                         OR right(COALESCE(p.phone, ''), 10) LIKE ${like} OR lower(COALESCE(p.address, '')) LIKE ${like}))
-        OR (${q} = '' AND ((${me.city} <> '' AND lower(COALESCE(p.city, '')) = lower(${me.city}))
-                          OR (${me.pincode} <> '' AND left(COALESCE(p.pincode, ''), 3) = left(${me.pincode}, 3))))
-      )
-    ORDER BY (u.approval_status = 'approved') DESC, (COALESCE(p.pincode, '') = ${me.pincode}) DESC, p.name
-    LIMIT 20`;
+    SELECT * FROM (
+      SELECT p.user_id, p.name, p.address, p.city, p.pincode, p.home_service, u.approval_status,
+             (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = ${doc} AND l.partner_id = p.user_id AND l.status <> 'removed' LIMIT 1) AS link_status,
+             CASE WHEN ${pin} <> '' AND COALESCE(p.pincode, '') = ${pin} THEN 0
+                  WHEN ${city} <> '' AND lower(COALESCE(p.city, '')) = ${city} THEN 1
+                  WHEN ${pin} <> '' AND left(COALESCE(p.pincode, ''), 3) = left(${pin}, 3) THEN 2
+                  WHEN ${state} <> '' AND lower(COALESCE(p.state, '')) = ${state} THEN 3 ELSE 4 END AS dist
+      FROM partners p JOIN users u ON u.id = p.user_id
+      WHERE p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
+        AND (${q} = '' OR lower(p.name) LIKE ${like} OR lower(COALESCE(p.city, '')) LIKE ${like} OR COALESCE(p.pincode, '') LIKE ${like}
+             OR right(COALESCE(p.phone, ''), 10) LIKE ${like} OR lower(COALESCE(p.address, '')) LIKE ${like})
+    ) x
+    ORDER BY x.dist, (x.approval_status = 'approved') DESC, x.name
+    LIMIT 25`;
+  const first = rows[0] ? Number(rows[0].dist) : 4;
   res.json({
-    near: q ? '' : (me.city || me.pincode),
+    near: q ? '' : first <= 1 ? (me.city || me.pincode) : first === 2 ? 'your area' : first === 3 ? (st?.state || 'your state') : 'all of Vyasa',
     results: rows.map(r => ({
       id: Number(r.user_id), name: r.name ?? '', place: [r.address, r.city, r.pincode].filter(Boolean).join(', '), homeService: !!r.home_service,
-      verified: r.approval_status === 'approved', linkStatus: r.link_status ?? null,
+      verified: r.approval_status === 'approved', linkStatus: r.link_status ?? null, nearby: Number(r.dist) <= 2,
     })),
   });
 }));
@@ -379,35 +386,37 @@ partnerSide.get('/', wrap(async (req, res) => {
   })));
 }));
 
-/** Doctors on Vyasa, to ask to work with: by name, specialty or area — or, with no search, the ones in the same city. */
+/** Doctors on Vyasa, to ask to work with: nearest first — same city, then the pincode area, then the state, then anywhere. */
 partnerSide.get('/doctors', wrap(async (req, res) => {
   const q = str(req.query.q, 80).toLowerCase();
   // Near the shop — or, before it has an address, near the doctors it already works with.
   const [me] = await sql`
-    SELECT p.city, p.pincode,
+    SELECT p.city, p.pincode, p.state,
            (SELECT c.city FROM doctor_partners l JOIN clinics c ON c.id IN (SELECT doctor_clinics(l.doctor_id))
             WHERE l.partner_id = p.user_id AND l.status = 'linked' AND COALESCE(c.city, '') <> '' LIMIT 1) AS doctor_city
     FROM partners p WHERE p.user_id = ${req.user!.userId}`;
-  const city = String(me?.city || me?.doctor_city || ''), pin = String(me?.pincode ?? '');
+  const city = String(me?.city || me?.doctor_city || '').toLowerCase(), pin = String(me?.pincode ?? ''), state = String(me?.state ?? '').toLowerCase();
   const like = `%${q}%`;
   const rows = await sql`
-    SELECT u.id, u.name, u.specialty, u.degrees, u.city, cl.name AS clinic, cl.city AS clinic_city,
-           (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = u.id AND l.partner_id = ${req.user!.userId} AND l.status <> 'removed' LIMIT 1) AS link_status
-    FROM users u
-    LEFT JOIN LATERAL (SELECT c.name, c.city, c.pincode FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) cl ON TRUE
-    WHERE u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved' AND u.public_profile_enabled IS NOT FALSE
-      AND (
-        (${q} <> '' AND (lower(u.name) LIKE ${like} OR lower(COALESCE(u.specialty, '')) LIKE ${like} OR lower(COALESCE(cl.name, '')) LIKE ${like}
-                         OR lower(COALESCE(cl.city, u.city, '')) LIKE ${like}))
-        OR (${q} = '' AND ((${city} <> '' AND lower(COALESCE(cl.city, u.city, '')) = lower(${city}))
-                          OR (${pin} <> '' AND left(COALESCE(cl.pincode, ''), 3) = left(${pin}, 3))))
-      )
-    ORDER BY u.name LIMIT 20`;
+    SELECT * FROM (
+      SELECT u.id, u.name, u.specialty, u.degrees, u.city, cl.name AS clinic, cl.city AS clinic_city,
+             (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = u.id AND l.partner_id = ${req.user!.userId} AND l.status <> 'removed' LIMIT 1) AS link_status,
+             CASE WHEN ${city} <> '' AND lower(COALESCE(cl.city, u.city, '')) = ${city} THEN 0
+                  WHEN ${pin} <> '' AND left(COALESCE(cl.pincode, ''), 3) = left(${pin}, 3) THEN 1
+                  WHEN ${state} <> '' AND lower(COALESCE(cl.state, u.state, '')) = ${state} THEN 2 ELSE 3 END AS dist
+      FROM users u
+      LEFT JOIN LATERAL (SELECT c.name, c.city, c.pincode, c.state FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) cl ON TRUE
+      WHERE u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved' AND u.public_profile_enabled IS NOT FALSE
+        AND (${q} = '' OR lower(u.name) LIKE ${like} OR lower(COALESCE(u.specialty, '')) LIKE ${like} OR lower(COALESCE(cl.name, '')) LIKE ${like}
+             OR lower(COALESCE(cl.city, u.city, '')) LIKE ${like})
+    ) d
+    ORDER BY d.dist, d.name LIMIT 25`;
+  const first = rows[0] ? Number(rows[0].dist) : 3;
   res.json({
-    near: q ? '' : city,
+    near: q ? '' : first === 0 ? (me?.city || me?.doctor_city || '') : first === 2 ? (me?.state || '') : first === 3 ? 'all of Vyasa' : 'your area',
     results: rows.map(r => ({
       id: Number(r.id), name: r.name ?? '', specialty: r.specialty ?? '', degrees: r.degrees ?? '', clinic: r.clinic ?? '',
-      city: r.clinic_city || r.city || '', linkStatus: r.link_status ?? null,
+      city: r.clinic_city || r.city || '', linkStatus: r.link_status ?? null, nearby: Number(r.dist) <= 1,
     })),
   });
 }));

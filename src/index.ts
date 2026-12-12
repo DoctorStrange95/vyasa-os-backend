@@ -487,7 +487,7 @@ app.patch('/auth/me/change-password', requireAuth, async (req, res) => {
     const match = await bcrypt.compare(currentPassword, rows[0].password_hash as string);
     if (!match) return res.status(401).json({ error: 'Current password is incorrect' });
     const newHash = await bcrypt.hash(newPassword, 10);
-    await sql`UPDATE users SET password_hash = ${newHash} WHERE id = ${userId}`;
+    await sql`UPDATE users SET password_hash = ${newHash}, password_set = true WHERE id = ${userId}`;
     res.json({ ok: true });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });

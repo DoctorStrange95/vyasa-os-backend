@@ -147,7 +147,7 @@ router.post('/:id/reset-password', async (req: Request, res: Response) => {
   try {
     const t = await manageable(req, res); if (!t) return;
     const password = randomBytes(6).toString('base64url');
-    await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)} WHERE id = ${t.m.id}`;
+    await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)}, password_set = false WHERE id = ${t.m.id}`; // asked to change it at sign-in
     await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
     auditFromReq(req, 'settings.update', 'user', String(t.m.id), { passwordReset: true });
     res.json({ ok: true, tempPassword: password, email: t.m.email });
@@ -209,8 +209,8 @@ router.post('/', async (req: Request, res: Response) => {
     if (taken) { res.status(409).json({ error: 'This email already has a Vyasa account. Send them an invite link instead, or use another email.' }); return; }
     const password = randomBytes(6).toString('base64url');
     const [u] = await sql`
-      INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id)
-      VALUES (${name}, ${email}, ${await bcrypt.hash(password, 10)}, ${role}, ${phone}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null})
+      INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id, password_set)
+      VALUES (${name}, ${email}, ${await bcrypt.hash(password, 10)}, ${role}, ${phone}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null}, false)
       RETURNING id`;
     if (s.orgId) {
       await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${s.orgId}, ${u.id}, ${role}) ON CONFLICT (org_id, user_id) DO NOTHING`;

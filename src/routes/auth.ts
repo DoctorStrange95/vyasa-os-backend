@@ -397,7 +397,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
   const [user] = await sql`
     SELECT u.id, u.name, u.email, u.role, u.specialty, u.degrees, u.phone, u.department,
            COALESCE(u.reg_number, u.license_number) AS reg_number,
-           u.clinic_id, u.approval_status AS "approvalStatus",
+           u.clinic_id, u.approval_status AS "approvalStatus", (u.password_set IS NOT FALSE) AS "passwordSet",
            ps.doctor_name, ps.degrees AS pad_degrees, ps.specialty AS pad_specialty,
            COALESCE(ps.reg_number, u.license_number) AS pad_reg,
            ps.address, ps.phone AS pad_phone, ps.timings, ps.clinic_name, ps.footer_note,
@@ -411,6 +411,27 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     return;
   }
   res.json(user);
+});
+
+/** Where this staff member works: their clinic and the doctor / organisation who runs it (for the profile). */
+router.get('/me/workplace', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const [w] = await sql`
+      SELECT c.id, c.name, c.address, c.city, c.pincode, c.phone, c.timings,
+             o.name AS owner_name, o.role AS owner_role, o.specialty AS owner_specialty, o.phone AS owner_phone,
+             g.name AS org_name
+      FROM users u
+      JOIN clinics c ON c.id = u.clinic_id
+      LEFT JOIN users o ON o.id = c.owner_id
+      LEFT JOIN organizations g ON g.owner_id = c.owner_id
+      WHERE u.id = ${req.user!.userId}`;
+    if (!w) { res.json(null); return; }
+    res.json({
+      clinicId: w.id, name: w.org_name || w.name || 'Clinic', address: [w.address, w.city, w.pincode].filter(Boolean).join(', '),
+      phone: w.phone ?? '', timings: w.timings ?? '',
+      runBy: w.owner_name ? { name: w.owner_name, role: w.owner_role, specialty: w.owner_specialty ?? '', phone: w.owner_phone ?? '' } : null,
+    });
+  } catch (e) { console.error('[workplace]', e); res.status(500).json({ error: 'Could not load' }); }
 });
 
 // ─── Update profile ───────────────────────────────────────────────────────────
