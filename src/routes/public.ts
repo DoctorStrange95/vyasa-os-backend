@@ -304,16 +304,24 @@ router.get('/doctor/:slug/slots', async (req: Request, res: Response) => {
 
 // ─── POST /public/doctor/:slug/book ──────────────────────────────────────────
 router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
-  const { slug } = req.params;
-  const { patient_name, patient_phone, patient_email, patient_age, patient_gender, reason, preferred_date, preferred_time, clinic_id, consultation_type } = req.body;
+  const r = await bookWithDoctor(String(req.params.slug), req.body ?? {});
+  res.status(r.status).json(r.body);
+});
+
+/**
+ * Book a visit with a doctor: the public page, or a pharmacy / lab the doctor
+ * works with booking for a patient (via — shown to the doctor and front desk).
+ */
+export async function bookWithDoctor(slug: string, b: Record<string, any>, via?: { partnerId: number; partnerName: string }): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { patient_name, patient_phone, patient_email, patient_age, patient_gender, reason, preferred_date, preferred_time, clinic_id, consultation_type } = b;
   // The public page offers in-person or video; it was never saved, so video bookings arrived as visits.
   const consultType = consultation_type === 'video' ? 'video' : 'offline';
 
   if (!patient_name?.trim() || !patient_phone?.trim()) {
-    res.status(400).json({ error: 'Name and phone are required' }); return;
+    return { status: 400, body: { error: 'Name and phone are required' } };
   }
   if (!preferred_date || !preferred_time) {
-    res.status(400).json({ error: 'Please select an appointment date and time' }); return;
+    return { status: 400, body: { error: 'Please select an appointment date and time' } };
   }
 
   try {
@@ -321,7 +329,7 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
       SELECT id FROM users WHERE profile_slug = ${slug}
         AND public_profile_enabled = true AND accepting_patients = true
     `;
-    if (!doctors.length) { res.status(404).json({ error: 'Doctor not found' }); return; }
+    if (!doctors.length) { return { status: 404, body: { error: 'Doctor not found' } }; }
     const doctorId = doctors[0].id as number;
 
     // Idempotency: check if exact slot already booked
@@ -333,8 +341,7 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
         AND status IN ('pending', 'confirmed')
     `;
     if (existing.length) {
-      res.status(409).json({ error: 'This slot was just booked by someone else. Please choose another time.' });
-      return;
+      return { status: 409, body: { error: 'This slot was just booked by someone else. Please choose another time.' } };
     }
 
     // Validate the chosen chamber belongs to this doctor (ignore if not)
@@ -349,23 +356,23 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
     const genderVal = ['M', 'F', 'Other'].includes(patient_gender as string) ? (patient_gender as string) : 'M';
     const [row] = await sql`
       INSERT INTO booking_requests
-        (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender, reason, preferred_date, preferred_time, consultation_type)
+        (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender, reason, preferred_date, preferred_time, consultation_type, booked_by_partner)
       VALUES
         (${doctorId}, ${bookClinic}, ${patient_name.trim()}, ${patient_phone.replace(/\D/g, '').slice(-10)},
          ${(patient_email as string | undefined)?.trim() || ''},
-         ${patient_age ? Number(patient_age) : null}, ${genderVal}, ${reason?.trim() || ''},
-         ${preferred_date}, ${preferred_time}, ${consultType})
+         ${patient_age ? Number(patient_age) : null}, ${genderVal}, ${(via ? `Booked by ${via.partnerName}` + (reason?.trim() ? ` · ${reason.trim()}` : '') : reason?.trim() || '')},
+         ${preferred_date}, ${preferred_time}, ${consultType}, ${via?.partnerId ?? null})
       RETURNING id, status, created_at
     `;
     await addNotification(Number(doctorId), {
       type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
-      message: `${preferred_date} at ${preferred_time}${reason?.trim() ? ` · ${reason.trim()}` : ''} (from your public page)`,
+      message: `${preferred_date} at ${preferred_time}${reason?.trim() ? ` · ${reason.trim()}` : ''} (${via ? `booked by ${via.partnerName}` : 'from your public page'})`,
       entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
     });
     // The clinic's front desk confirms bookings too.
     await notifyClinicDesk(bookClinic, Number(doctorId), {
       type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
-      message: `${preferred_date} at ${preferred_time} (public page)`, entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
+      message: `${preferred_date} at ${preferred_time} (${via ? `booked by ${via.partnerName}` : 'public page'})`, entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
     });
 
     // Notify the doctor by email + WhatsApp (fire-and-forget)
@@ -395,11 +402,11 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
       }
     } catch (e) { console.error('[booking notify]', e); }
 
-    res.status(201).json({ ok: true, id: row.id, status: row.status });
+    return { status: 201, body: { ok: true, id: row.id, status: row.status } };
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    return { status: 500, body: { error: e.message } };
   }
-});
+}
 
 // ─── GET /public/doctors/featured — homepage carousel ─────────────────────────
 router.get('/doctors/featured', async (req: Request, res: Response) => {

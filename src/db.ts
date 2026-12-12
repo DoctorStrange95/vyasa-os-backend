@@ -1205,6 +1205,8 @@ export async function runMigrations() {
     )`;
   // Accounts opened from such a link have no password of their own yet.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set BOOLEAN DEFAULT true`;
+  // A booking a pharmacy / lab made for a patient with a doctor it works with.
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS booked_by_partner INTEGER`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,

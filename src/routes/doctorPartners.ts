@@ -12,6 +12,7 @@ import { splitTests, matchTests } from '../lib/partnerMatch';
 import { readCertificate, storeCertificate, recordCertificate } from '../lib/regCertificate';
 import { cleanPartner, FULFIL, FULFIL_LABEL, ORDER_OPEN, issuersFor, orderById, orderToApi, recordVisit } from './portal';
 import { makeTokens } from './auth';
+import { bookWithDoctor } from './public';
 
 // ─── A doctor's partner pharmacies and labs ──────────────────────────────────
 // The doctor adds the pharmacy / lab they already work with (name, phone,
@@ -445,6 +446,51 @@ partnerSide.post('/:id/:action(accept|decline)', wrap(async (req, res) => {
     message: accept ? 'Use “Send to pharmacy / lab” on a prescription' : '', entityType: 'doctor_partner', entityId: String(req.params.id), link: '/app/partners',
   });
   res.json({ ok: true });
+}));
+
+/** A linked doctor, as the pharmacy / lab needs them: who they are, where and when they see patients, fees — and whether they can be booked. */
+async function linkedDoctor(req: Request, id: number) {
+  const [l] = await sql`SELECT doctor_id FROM doctor_partners WHERE id = ${id} AND partner_id = ${req.user!.userId} AND status = 'linked'`;
+  return l ? Number(l.doctor_id) : null;
+}
+
+partnerSide.get('/:id/doctor', wrap(async (req, res) => {
+  const docId = await linkedDoctor(req, Number(req.params.id));
+  if (!docId) { res.status(404).json({ error: 'Not a doctor you work with' }); return; }
+  const [u] = await sql`
+    SELECT id, name, specialty, degrees, phone, email, years_experience, languages, profile_slug, public_profile_enabled, accepting_patients,
+           consultation_fee, tele_fee, remote_phone, remote_video, bio,
+           CASE WHEN profile_photo_url LIKE 'data:%' THEN left(md5(profile_photo_url), 10) END AS photo_v,
+           CASE WHEN profile_photo_url LIKE 'data:%' THEN NULL ELSE profile_photo_url END AS photo_url
+    FROM users WHERE id = ${docId}`;
+  const clinics = await sql`
+    SELECT id, name, address, city, pincode, phone, fee, schedule, timings FROM clinics
+    WHERE id IN (SELECT doctor_clinics(${docId}::int)) AND COALESCE(address, '') <> '' ORDER BY created_at ASC`;
+  const bookable = !!u.profile_slug && u.public_profile_enabled !== false && u.accepting_patients !== false;
+  res.json({
+    id: Number(u.id), name: u.name ?? '', specialty: u.specialty ?? '', degrees: u.degrees ?? '', phone: u.phone ?? '', email: u.email ?? '',
+    experience: u.years_experience ?? null, languages: u.languages ?? '', bio: u.bio ?? '',
+    photoUrl: u.photo_url || (u.photo_v && u.public_profile_enabled !== false ? `https://vyasa-os-backend.onrender.com/public/doctor-photo/${u.id}?v=${u.photo_v}` : ''),
+    fee: u.consultation_fee == null ? null : Number(u.consultation_fee), teleFee: u.tele_fee == null ? null : Number(u.tele_fee),
+    video: !!u.remote_video, phoneConsult: !!u.remote_phone,
+    slug: bookable ? u.profile_slug : '', publicUrl: u.profile_slug ? `https://vyasaa.com/dr/${u.profile_slug}` : '', bookable,
+    clinics: clinics.map(c => ({
+      id: String(c.id), name: c.name ?? '', address: [c.address, c.city, c.pincode].filter(Boolean).join(', '), phone: c.phone ?? '',
+      fee: c.fee == null ? null : Number(c.fee), timings: c.timings ?? '',
+      days: (Array.isArray(c.schedule) ? c.schedule : []).filter((d: Row) => d?.open).map((d: Row) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][Number(d.day)] ?? '').filter(Boolean),
+    })),
+  });
+}));
+
+/** Book a visit with a linked doctor for a patient at the counter — the doctor and their front desk see who booked it. */
+partnerSide.post('/:id/book', wrap(async (req, res) => {
+  const docId = await linkedDoctor(req, Number(req.params.id));
+  if (!docId) { res.status(404).json({ error: 'Not a doctor you work with' }); return; }
+  const [d] = await sql`SELECT profile_slug FROM users WHERE id = ${docId}`;
+  const [p] = await sql`SELECT name FROM partners WHERE user_id = ${req.user!.userId}`;
+  if (!d?.profile_slug) bad('This doctor does not take bookings on Vyasa yet');
+  const r = await bookWithDoctor(String(d.profile_slug), req.body ?? {}, { partnerId: req.user!.userId, partnerName: String(p?.name ?? 'a pharmacy') });
+  res.status(r.status).json(r.body);
 }));
 
 /** Finish setting up: a password (opened from a login link), and the licence for the Verified badge. */
