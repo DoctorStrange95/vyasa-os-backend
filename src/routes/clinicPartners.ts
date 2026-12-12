@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { randomUUID } from 'crypto';
 import sql from '../db';
-import { requireAuth, AuthPayload } from '../middleware/auth';
+import { requireAuth, AuthPayload, setBlocked } from '../middleware/auth';
 import { cleanPartner } from './portal';
 import { makeTokens, logLoginSession } from './auth';
 import { newPartnerSignupEmail, sendMail, teamEmail } from '../lib/mailer';
@@ -126,6 +126,33 @@ router.post('/', async (req: Request, res: Response) => {
     }
     res.status(201).json({ id: Number(u.id) });
   } catch (e) { console.error('[clinic partner create]', e); res.status(500).json({ error: 'Could not open it' }); }
+});
+
+/**
+ * Delete (close) the clinic's own pharmacy / lab. Not while orders are open.
+ * Anyone working in it is signed out; doctors' links end; patients stop
+ * seeing it. Past orders stay on record. The clinic can open a new one.
+ */
+router.delete('/:id', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  try {
+    const [p] = await sql`SELECT p.user_id, p.kind, p.name, p.clinic_id FROM partners p WHERE p.user_id = ${Number(req.params.id)} AND p.clinic_id IS NOT NULL`;
+    if (!p || !(await clinicsICanAddTo(me, req.user!.role)).includes(String(p.clinic_id))) {
+      res.status(403).json({ error: 'Only the doctor who owns this clinic or its clinic admin can delete it' }); return;
+    }
+    const [{ n }] = await sql`
+      SELECT COUNT(*)::int AS n FROM partner_orders
+      WHERE partner_id = ${p.user_id} AND status IN ('sent', 'quoted', 'confirmed', 'ready', 'out_for_delivery', 'sample_collected')`;
+    if (n > 0) {
+      res.status(409).json({ error: `${p.name} has ${n} open order${n === 1 ? '' : 's'} — finish or decline ${n === 1 ? 'it' : 'them'} first` }); return;
+    }
+    await sql`UPDATE partners SET clinic_id = NULL, updated_at = NOW() WHERE user_id = ${p.user_id}`;
+    await sql`UPDATE users SET approval_status = 'suspended', rejection_reason = 'Closed by the clinic' WHERE id = ${p.user_id}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${p.user_id}`;
+    await sql`UPDATE doctor_partners SET status = 'removed', updated_at = NOW() WHERE partner_id = ${p.user_id} AND status <> 'removed'`;
+    setBlocked(Number(p.user_id), true);
+    res.json({ ok: true });
+  } catch (e) { console.error('[clinic partner delete]', e); res.status(500).json({ error: 'Could not delete it' }); }
 });
 
 /** Switch into the clinic pharmacy / lab (a normal pharmacy/lab session). */
