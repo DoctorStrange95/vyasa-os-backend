@@ -1187,6 +1187,13 @@ export async function runMigrations() {
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_doctor_partners_doctor ON doctor_partners(doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_doctor_partners_partner ON doctor_partners(partner_id)`;
+  // A clinic's own pharmacy / lab is linked with the clinic's owner from the start (once, for ones opened before links existed).
+  await sql`
+    INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status, linked_at)
+    SELECT c.owner_id, p.kind, p.name, right(COALESCE(p.phone, ''), 10), u.email, p.user_id, 'linked', NOW()
+    FROM partners p JOIN clinics c ON c.id = p.clinic_id JOIN users u ON u.id = p.user_id
+    WHERE p.clinic_id IS NOT NULL AND c.owner_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM doctor_partners l WHERE l.doctor_id = c.owner_id AND l.partner_id = p.user_id AND l.status <> 'removed')`;
   // Orders a doctor sends for a patient (who may have no Vyasa account): source 'doctor', sent_by the doctor.
   await sql`ALTER TABLE partner_orders ALTER COLUMN account_id DROP NOT NULL`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'patient'`;

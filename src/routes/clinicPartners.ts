@@ -112,6 +112,12 @@ router.post('/', async (req: Request, res: Response) => {
               ${partner.phone}, ${partner.address}, ${partner.city}, ${partner.state}, ${partner.pincode}, ${partner.lat}, ${partner.lng},
               ${partner.hours}, ${partner.home_service}, ${partner.radius_km}, '[]'::jsonb, ${clinicId}, ${me})`;
     await recordCertificate(Number(u.id), docKey, doc);
+    // Linked with the clinic's owner (and whoever opened it, if a doctor) at once — no request to accept.
+    await sql`
+      INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status, linked_at)
+      SELECT d.id, ${kind}, ${partner.name}, ${partner.phone}, ${email}, ${u.id}, 'linked', NOW()
+      FROM users d
+      WHERE d.id IN (SELECT owner_id FROM clinics WHERE id = ${clinicId}) OR (d.id = ${me} AND d.role IN ('doctor', 'clinic_admin'))`;
     const [sa] = await sql`SELECT email FROM users WHERE role = 'superadmin' LIMIT 1`;
     if (sa?.email) {
       const m = newPartnerSignupEmail({ kind, name: `${partner.name} — ${c.name ?? 'clinic'}'s own ${kind}`, contactName: partner.contact_name, email: `added by ${owner?.name ?? 'the clinic'}`, phone: partner.phone,

@@ -71,6 +71,8 @@ function linkToApi(l: Row) {
     opened: !!l.partner_seen || l.password_set !== false,
     // Signed in with a password of their own yet (else a new login link helps).
     passwordSet: l.password_set !== false,
+    // The clinic's own pharmacy / lab.
+    ownClinic: !!l.own_clinic,
     address: l.p_address ? [l.p_address, l.p_city].filter(Boolean).join(', ') : '', homeService: !!l.p_home,
     inviteLink: l.token && l.status === 'invited' ? `${APP}/partner-invite/${l.token}` : '',
     createdAt: l.created_at, linkedAt: l.linked_at ?? null,
@@ -108,9 +110,10 @@ async function ownerDoctor(req: Request): Promise<number> {
 async function linksOf(doc: number) {
   return sql`
     SELECT l.*, u.approval_status AS partner_status, u.password_set, u.last_seen_at AS partner_seen,
-           p.name AS p_name, p.address AS p_address, p.city AS p_city, p.home_service AS p_home
+           p.name AS p_name, p.address AS p_address, p.city AS p_city, p.home_service AS p_home,
+           (p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int))) AS own_clinic
     FROM doctor_partners l LEFT JOIN users u ON u.id = l.partner_id LEFT JOIN partners p ON p.user_id = l.partner_id
-    WHERE l.doctor_id = ${doc} AND l.status <> 'removed' ORDER BY (l.status = 'asked') DESC, l.created_at DESC`;
+    WHERE l.doctor_id = ${doc} AND l.status <> 'removed' ORDER BY (l.status = 'asked') DESC, own_clinic DESC, l.created_at DESC`;
 }
 
 doctorSide.get('/', wrap(async (req, res) => {
@@ -146,7 +149,9 @@ doctorSide.get('/search', wrap(async (req, res) => {
     SELECT * FROM (
       SELECT p.user_id, p.name, p.address, p.city, p.pincode, p.home_service, u.approval_status,
              (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = ${doc} AND l.partner_id = p.user_id AND l.status <> 'removed' LIMIT 1) AS link_status,
-             CASE WHEN ${pin} <> '' AND COALESCE(p.pincode, '') = ${pin} THEN 0
+             (p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int))) AS own_clinic,
+             CASE WHEN p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int)) THEN -1
+                  WHEN ${pin} <> '' AND COALESCE(p.pincode, '') = ${pin} THEN 0
                   WHEN ${city} <> '' AND lower(COALESCE(p.city, '')) = ${city} THEN 1
                   WHEN ${pin} <> '' AND left(COALESCE(p.pincode, ''), 3) = left(${pin}, 3) THEN 2
                   WHEN ${state} <> '' AND lower(COALESCE(p.state, '')) = ${state} THEN 3 ELSE 4 END AS dist
@@ -162,7 +167,7 @@ doctorSide.get('/search', wrap(async (req, res) => {
     near: q ? '' : first <= 1 ? (me.city || me.pincode) : first === 2 ? 'your area' : first === 3 ? (st?.state || 'your state') : 'all of Vyasa',
     results: rows.map(r => ({
       id: Number(r.user_id), name: r.name ?? '', place: [r.address, r.city, r.pincode].filter(Boolean).join(', '), homeService: !!r.home_service,
-      verified: r.approval_status === 'approved', linkStatus: r.link_status ?? null, nearby: Number(r.dist) <= 2,
+      verified: r.approval_status === 'approved', linkStatus: r.link_status ?? (r.own_clinic ? 'linked' : null), nearby: Number(r.dist) <= 2, ownClinic: !!r.own_clinic,
     })),
   });
 }));
@@ -171,13 +176,23 @@ doctorSide.get('/search', wrap(async (req, res) => {
 doctorSide.post('/connect', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
   const [p] = await sql`
-    SELECT p.user_id, p.kind, p.name, p.phone, u.email FROM partners p JOIN users u ON u.id = p.user_id
+    SELECT p.user_id, p.kind, p.name, p.phone, u.email,
+           (p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int))) AS own_clinic
+    FROM partners p JOIN users u ON u.id = p.user_id
     WHERE p.user_id = ${Number(req.body?.partnerId)} AND u.approval_status IN ('approved', 'pending')`;
   if (!p) bad('That pharmacy / lab is not on Vyasa any more');
   const [prev] = await sql`SELECT id, status FROM doctor_partners WHERE doctor_id = ${doc} AND partner_id = ${p.user_id} AND status <> 'removed' LIMIT 1`;
   if (prev && prev.status === 'linked') bad(`You're already linked with ${p.name}`);
   if (prev && prev.status === 'requested') bad(`Already asked — waiting for ${p.name} to accept`);
   const me = await doctorInfo(doc);
+  // Your own clinic's pharmacy / lab: linked at once, nothing to accept.
+  if (p.own_clinic) {
+    if (prev) await sql`UPDATE doctor_partners SET status = 'linked', linked_at = NOW(), updated_at = NOW() WHERE id = ${prev.id}`;
+    else await sql`
+      INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status, linked_at)
+      VALUES (${doc}, ${p.kind}, ${p.name}, ${digits(p.phone).slice(-10)}, ${p.email ?? ''}, ${p.user_id}, 'linked', NOW())`;
+    res.status(201).json({ ok: true, linked: true }); return;
+  }
   if (prev && prev.status === 'asked') {
     await sql`UPDATE doctor_partners SET status = 'linked', linked_at = NOW(), updated_at = NOW() WHERE id = ${prev.id}`;
   } else {
