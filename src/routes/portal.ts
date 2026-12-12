@@ -1184,7 +1184,7 @@ router.post('/orders/upload', requireAuth, handle(async (req, res) => {
     void alertClinicTeam(Number(p.user_id), id);
     try {
       if (p.email) {
-        const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: pp?.name || String(acct?.name ?? 'A patient'), count: 1, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });
+        const m = newPartnerOrderEmail({ partnerName: p.name, kind, patientName: pp?.name || String(acct?.name ?? 'A patient'), count: 0, fulfilment: FULFIL_LABEL[fulfilment], comparing: ids.length });
         sendMail(p.email as string, m.subject, m.html);
       }
     } catch (e) { console.error('[upload order email]', e); }

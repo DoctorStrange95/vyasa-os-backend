@@ -497,7 +497,7 @@ export function prescriptionReleasedEmail(d: { patientName: string; doctorName: 
 
 /** A patient sent a prescription (pharmacy) or tests (lab) to this business. */
 export function newPartnerOrderEmail(d: { partnerName: string; kind: 'pharmacy' | 'lab'; patientName: string; count: number; fulfilment: string; comparing?: number }): { subject: string; html: string } {
-  const what = d.kind === 'pharmacy' ? `${d.count} medicine${d.count === 1 ? '' : 's'}` : `${d.count} test${d.count === 1 ? '' : 's'}`;
+  const what = d.count === 0 ? 'a photo of their prescription' : d.kind === 'pharmacy' ? `${d.count} medicine${d.count === 1 ? '' : 's'}` : `${d.count} test${d.count === 1 ? '' : 's'}`;
   return {
     subject: `New ${d.kind === 'pharmacy' ? 'prescription' : 'test booking'} from ${d.patientName} — ${what}`,
     html: layout(d.kind === 'pharmacy' ? 'New prescription order' : 'New test booking', `
