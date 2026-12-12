@@ -429,7 +429,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
            ps.address, ps.phone AS pad_phone, ps.timings, ps.clinic_name, ps.footer_note,
            ps.quote, ps.show_quote, ps.show_timings, ps.show_email, ps.theme, ps.custom_fields
     FROM users u
-    LEFT JOIN pad_settings ps ON ps.user_id = u.id
+    LEFT JOIN pad_settings ps ON ps.user_id = u.id AND u.role IN ('doctor', 'clinic_admin', 'clinic_manager')
     WHERE u.id = ${req.user!.userId}
   `;
   if (!user) {

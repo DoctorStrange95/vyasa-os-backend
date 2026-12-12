@@ -1225,6 +1225,23 @@ export async function runMigrations() {
       at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS partner_activity_partner_idx ON partner_activity (partner_id, at DESC)`;
+  // One-time clean-up: a doctor's Rx pad cached on a shared device was saved into the accounts of
+  // staff who signed in there next (their profile then showed the doctor's degrees, registration
+  // number — and the pad kept the doctor's e-signature). Staff have no pad: remove those copies, and
+  // the degree / registration copied from them into the staff profile. Their own entries stay.
+  await sql`
+    UPDATE users u SET degrees = NULL
+    WHERE u.role NOT IN ('doctor', 'clinic_admin', 'clinic_manager', 'superadmin')
+      AND COALESCE(u.degrees, '') <> ''
+      AND u.degrees = (SELECT ps.degrees FROM pad_settings ps WHERE ps.user_id = u.id)`;
+  await sql`
+    UPDATE users u SET reg_number = NULL
+    WHERE u.role NOT IN ('doctor', 'clinic_admin', 'clinic_manager', 'superadmin')
+      AND COALESCE(u.reg_number, '') <> ''
+      AND u.reg_number = (SELECT ps.reg_number FROM pad_settings ps WHERE ps.user_id = u.id)`;
+  await sql`
+    DELETE FROM pad_settings
+    WHERE user_id IN (SELECT id FROM users WHERE role NOT IN ('doctor', 'clinic_admin', 'clinic_manager', 'superadmin'))`;
   // A booking a pharmacy / lab made for a patient with a doctor it works with.
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS booked_by_partner INTEGER`;
   // A prescription the patient uploaded (photo / PDF) instead of a Vyasa prescription: kept in private storage.

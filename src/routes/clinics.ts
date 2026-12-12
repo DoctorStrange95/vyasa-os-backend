@@ -124,7 +124,12 @@ router.delete('/:id', async (req: Request, res: Response) => {
 
 // ─── Get pad settings ─────────────────────────────────────────────────────────
 
+// Only doctors (and the clinic's letterhead editors) have an Rx pad. Nurses, pharmacists, lab techs and
+// other staff never do — a pad cached on a shared device must not land in, or show up on, their account.
+const PAD_ROLES = ['doctor', 'clinic_admin', 'clinic_manager'];
+
 router.get('/pad', async (req: Request, res: Response) => {
+  if (!PAD_ROLES.includes(req.user!.role)) { res.json({}); return; }
   const [row] = await sql`SELECT * FROM pad_settings WHERE user_id = ${req.user!.userId}`;
   if (!row) {
     res.json({});
@@ -175,6 +180,7 @@ router.patch('/pad/consult-layout', async (req: Request, res: Response) => {
 // ─── Save pad settings ────────────────────────────────────────────────────────
 
 router.put('/pad', async (req: Request, res: Response) => {
+  if (!PAD_ROLES.includes(req.user!.role)) { res.status(403).json({ error: 'Only doctors have an Rx pad' }); return; }
   const d = req.body;
   const userId = req.user!.userId;
   // Only plain text, bounded, so a prescription cannot be bloated or broken.
