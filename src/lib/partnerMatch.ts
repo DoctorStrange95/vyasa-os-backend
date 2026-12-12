@@ -6,6 +6,8 @@ export interface NearbyPartner {
   tests: { id?: string; name: string; price: number; tat?: string }[];
   /** Vyasa has checked the licence (else: shown as Unverified). */
   verified: boolean;
+  /** Nobody was near: this is one of the nearest elsewhere on Vyasa. */
+  far: boolean;
 }
 
 /**
@@ -40,11 +42,30 @@ export async function findNearbyPartners(q: {
       )
     ORDER BY (u.approval_status = 'approved') DESC, m.km ASC NULLS LAST, p.name
     LIMIT 30`;
+  // Still a small network: rather than "nobody near you", offer the nearest ones elsewhere (clearly marked).
+  const far = rows.length === 0;
+  if (far) {
+    rows.push(...await sql`
+      SELECT p.*, m.km, (u.approval_status = 'approved') AS verified
+      FROM partners p
+      JOIN users u ON u.id = p.user_id
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN ${q.lat}::float8 IS NOT NULL AND ${q.lng}::float8 IS NOT NULL AND p.lat IS NOT NULL AND p.lng IS NOT NULL
+          THEN 6371 * acos(LEAST(1, GREATEST(-1,
+                 cos(radians(${q.lat}::float8)) * cos(radians(p.lat)) * cos(radians(p.lng) - radians(${q.lng}::float8))
+               + sin(radians(${q.lat}::float8)) * sin(radians(p.lat)))))
+        END AS km
+      ) m
+      WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
+        AND COALESCE(p.address, '') <> ''
+      ORDER BY m.km ASC NULLS LAST, (u.approval_status = 'approved') DESC, p.name
+      LIMIT 10`);
+  }
   return rows.map(r => ({
     userId: Number(r.user_id), name: r.name ?? '', phone: r.phone ?? '', address: r.address ?? '', city: r.city ?? '',
     pincode: r.pincode ?? '', hours: r.hours ?? '', homeService: !!r.home_service,
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), km: r.km == null ? null : Number(r.km),
-    tests: Array.isArray(r.tests) ? r.tests : [], verified: !!r.verified,
+    tests: Array.isArray(r.tests) ? r.tests : [], verified: !!r.verified, far,
   }));
 }
 

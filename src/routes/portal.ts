@@ -914,7 +914,7 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     quoteTotal: o.quote_total == null ? null : Number(o.quote_total), partnerNote: o.partner_note ?? '', slot: o.slot ?? '',
     hasReport: !!o.has_report, reportName: o.report_name ?? '',
     // Sent by the doctor (the patient agreed in the clinic): no quote to confirm, the doctor follows each step.
-    source: o.source === 'doctor' ? 'doctor' : o.source === 'upload' ? 'upload' : 'patient',
+    source: o.source === 'doctor' ? 'doctor' : o.source === 'upload' ? 'upload' : o.source === 'self' ? 'self' : 'patient',
     // A prescription the patient uploaded (opened through a short-lived link).
     hasUpload: !!o.has_upload, uploadName: o.upload_name ?? '',
     // How and when the patient agreed to the doctor sending it.
@@ -1038,7 +1038,7 @@ router.get('/partners/nearby', requireAuth, handle(async (req, res) => {
     partners: found.map(p => {
       const matches = kind === 'lab' ? matchTests(tests, p.tests) : [];
       return {
-        id: p.userId, name: p.name, phone: p.phone, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService, verified: p.verified,
+        id: p.userId, name: p.name, phone: p.phone, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService, verified: p.verified, far: p.far,
         km: p.km == null ? null : Math.round(p.km * 10) / 10,
         matches, knownTotal: matches.reduce((t, m) => t + (m.price ?? 0), 0), missing: matches.filter(m => m.price == null).length,
       };
@@ -1121,6 +1121,81 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   }
   const out = await Promise.all(made.map(async m => orderToApi((await orderById(m.id))!, 'patient')));
   res.status(201).json(many ? { orders: out } : out[0]);
+}));
+
+// ─── Tests the patient chooses from a lab's list (no prescription needed) ────
+// Nearby labs with their test menus and prices; the patient ticks the tests at
+// one lab and books. Prices come from the lab's own list on the server; the lab
+// confirms the total, as with any order.
+router.get('/labs', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const num = (v: unknown) => { const n = Number(v); return v !== undefined && v !== '' && Number.isFinite(n) ? n : null; };
+  let lat = num(req.query.lat), lng = num(req.query.lng);
+  if (lat == null || lng == null || Math.abs(lat) > 90 || Math.abs(lng) > 180) { lat = null; lng = null; }
+  const [u] = await sql`SELECT city FROM users WHERE id = ${req.user!.userId}`;
+  const city = str(req.query.city, 80) || (u?.city as string | null) || '';
+  const pincode = digits(req.query.pincode).slice(0, 6);
+  const q = str(req.query.q, 60).toLowerCase();
+  const found = await findNearbyPartners({ kind: 'lab', lat, lng, city, pincode });
+  const labs = found
+    .map(p => ({
+      id: p.userId, name: p.name, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService, verified: p.verified, far: p.far,
+      km: p.km == null ? null : Math.round(p.km * 10) / 10,
+      tests: p.tests.filter(t => t && typeof t.name === 'string' && t.name.trim()).map(t => ({ name: t.name, price: Number(t.price) || 0, tat: t.tat ?? '' })),
+    }))
+    .filter(l => !q || l.name.toLowerCase().includes(q) || l.tests.some(t => t.name.toLowerCase().includes(q)));
+  res.json({ place: lat != null ? '' : (city || pincode), labs });
+}));
+
+router.post('/orders/tests', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  const [p] = await sql`
+    SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
+    WHERE p.user_id = ${Number(b.partnerId) || 0} AND p.kind = 'lab' AND u.role = 'lab' AND u.approval_status IN ('approved', 'pending')`;
+  if (!p) { res.status(404).json({ error: 'That lab is not available on Vyasa any more — choose another' }); return; }
+  const menu: { name: string; price: number }[] = Array.isArray(p.tests) ? p.tests : [];
+  const wanted = [...new Set((Array.isArray(b.tests) ? b.tests : []).map((t: unknown) => String(t ?? '').trim()).filter(Boolean))] as string[];
+  if (!wanted.length) fail('Choose at least one test');
+  if (wanted.length > 30) fail('Choose up to 30 tests');
+  const items = wanted.map(name => {
+    const t = menu.find(m => String(m.name).trim().toLowerCase() === name.toLowerCase());
+    if (!t) fail(`${p.name} doesn't list "${name}" any more — choose again`);
+    return { name: t!.name, labTest: t!.name, price: Number(t!.price) || 0 };
+  });
+  const fulfilment = str(b.fulfilment, 20);
+  if (!FULFIL.lab.includes(fulfilment)) fail('Choose how you want it');
+  const atHome = fulfilment === 'home_collection';
+  if (atHome && !p.home_service) fail(`${p.name} does not offer ${FULFIL_LABEL[fulfilment]}`);
+  const address = str(b.address, 300);
+  if (atHome && address.length < 8) fail('Enter the full address');
+  const phone = digits(b.phone).slice(-10);
+  if (phone.length !== 10) fail('Enter a 10-digit mobile number');
+  const [prof] = b.profileId ? await sql`SELECT * FROM patient_profiles WHERE id = ${str(b.profileId, 60)} AND account_id = ${me}` : [];
+  const [acct] = await sql`SELECT name FROM users WHERE id = ${me}`;
+  const pp = prof ? profileToApi(prof) : null;
+  const id = `po-${randomUUID()}`;
+  await sql`
+    INSERT INTO partner_orders (id, kind, account_id, profile_id, partner_id, visit_id, patient_name, patient_age, patient_sex, phone, address,
+      fulfilment, note, items, rx, source)
+    VALUES (${id}, 'lab', ${me}, ${prof?.id ?? null}, ${Number(p.user_id)}, ${`self-${randomUUID()}`}, ${maybeEncrypt(pp?.name || String(acct?.name ?? '') || null)},
+      ${pp?.age == null ? null : Number(pp.age) || null}, ${pp?.sex || null}, ${maybeEncrypt(phone)}, ${maybeEncrypt(address || null)}, ${fulfilment},
+      ${str(b.note, 300) || null}, ${JSON.stringify(items)}::jsonb, NULL, 'self')`;
+  notifyUser(Number(p.user_id), 'partner_order', { id, kind: 'lab' });
+  void sendPush(Number(p.user_id), { title: 'New test booking', body: 'A patient chose tests from your list — tap to confirm', link: '/partner/orders', tag: `order:${id}`, urgent: true });
+  await addNotification(Number(p.user_id), {
+    type: 'partner_order', title: 'New test booking', message: `${items.length} test${items.length === 1 ? '' : 's'} from your list · ${FULFIL_LABEL[fulfilment]}`,
+    entityType: 'partner_order', entityId: id, link: '/partner/orders',
+  });
+  void alertClinicTeam(Number(p.user_id), id);
+  try {
+    if (p.email) {
+      const m = newPartnerOrderEmail({ partnerName: p.name, kind: 'lab', patientName: pp?.name || String(acct?.name ?? 'A patient'), count: items.length, fulfilment: FULFIL_LABEL[fulfilment] });
+      sendMail(p.email as string, m.subject, m.html);
+    }
+  } catch (e) { console.error('[test booking email]', e); }
+  res.status(201).json(await orderToApi((await orderById(id))!, 'patient'));
 }));
 
 // ─── A prescription the patient uploads (photo / PDF) ────────────────────────
