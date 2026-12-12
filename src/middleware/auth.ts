@@ -54,7 +54,9 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const token = header.slice(7);
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as AuthPayload;
-    if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => req.baseUrl === p || req.baseUrl.startsWith(`${p}/`))) {
+    // The full address, so routes defined straight on the app (e.g. /auth/me/change-password) count too.
+    const url = `${req.baseUrl || ''}${req.path || ''}`;
+    if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => url === p || url.startsWith(`${p}/`))) {
       res.status(403).json({ error: 'Not available for this account' });
       return;
     }
