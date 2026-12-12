@@ -109,7 +109,7 @@ export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown
   const phone = digits(b.phone);
   if (phone.length < 10 || phone.length > 13) fail('Enter a valid phone number');
   const licenceNo = str(b.licenceNo, 80);
-  if (kind === 'pharmacy' && licenceNo.length < 3) fail('Enter the drug licence number');
+  // The licence is not required to start (shown as Unverified until added and checked) — a clinic's own pharmacy still needs it.
   const address = str(b.address, 300);
   if (address.length < 5) fail('Enter the address');
   const city = str(b.city, 80);
@@ -279,9 +279,11 @@ router.post('/reset-password', handle(async (req, res) => {
 // ─── Signed-in account ───────────────────────────────────────────────────────
 router.get('/me', requireAuth, handle(async (req, res) => {
   const { userId, role } = req.user!;
-  const [u] = await sql`SELECT id, name, email, role, phone, approval_status FROM users WHERE id = ${userId}`;
+  const [u] = await sql`SELECT id, name, email, role, phone, approval_status, password_set FROM users WHERE id = ${userId}`;
   if (!u) { res.status(404).json({ error: 'Account not found' }); return; }
-  const account = { id: u.id, name: u.name, email: u.email, role: u.role, phone: u.phone ?? '', approvalStatus: u.approval_status };
+  const account = { id: u.id, name: u.name, email: u.email, role: u.role, phone: u.phone ?? '', approvalStatus: u.approval_status,
+    // Opened from a doctor's login link: no password chosen yet.
+    passwordSet: u.password_set !== false };
   if (role === 'patient') {
     const rows = await sql`SELECT * FROM patient_profiles WHERE account_id = ${userId} ORDER BY (relation = 'self') DESC, created_at ASC`;
     res.json({ account, profiles: rows.map(profileToApi) }); return;
@@ -1031,7 +1033,7 @@ router.get('/partners/nearby', requireAuth, handle(async (req, res) => {
     partners: found.map(p => {
       const matches = kind === 'lab' ? matchTests(tests, p.tests) : [];
       return {
-        id: p.userId, name: p.name, phone: p.phone, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService,
+        id: p.userId, name: p.name, phone: p.phone, address: p.address, city: p.city, hours: p.hours, homeService: p.homeService, verified: p.verified,
         km: p.km == null ? null : Math.round(p.km * 10) / 10,
         matches, knownTotal: matches.reduce((t, m) => t + (m.price ?? 0), 0), missing: matches.filter(m => m.price == null).length,
       };
@@ -1057,7 +1059,7 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   if (ids.length > 3) fail(`Choose up to 3 ${kind === 'pharmacy' ? 'pharmacies' : 'labs'}`);
   const partners = await sql`
     SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status = 'approved'`;
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')`;
   if (partners.length !== ids.length) {
     res.status(404).json({ error: ids.length > 1 ? `One of those ${kind === 'pharmacy' ? 'pharmacies' : 'labs'} is not available on Vyasa any more — choose again` : `That ${kind} is not available on Vyasa` });
     return;

@@ -4,6 +4,8 @@ export interface NearbyPartner {
   userId: number; name: string; phone: string; address: string; city: string; pincode: string;
   hours: string; homeService: boolean; radiusKm: number | null; km: number | null;
   tests: { id?: string; name: string; price: number; tat?: string }[];
+  /** Vyasa has checked the licence (else: shown as Unverified). */
+  verified: boolean;
 }
 
 /**
@@ -17,7 +19,7 @@ export async function findNearbyPartners(q: {
   const city = q.city.trim().toLowerCase();
   const pin = /^\d{6}$/.test(q.pincode) ? q.pincode : '';
   const rows = await sql`
-    SELECT p.*, m.km
+    SELECT p.*, m.km, (u.approval_status = 'approved') AS verified
     FROM partners p
     JOIN users u ON u.id = p.user_id
     CROSS JOIN LATERAL (
@@ -27,7 +29,8 @@ export async function findNearbyPartners(q: {
              + sin(radians(${q.lat}::float8)) * sin(radians(p.lat)))))
       END AS km
     ) m
-    WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status = 'approved'
+    -- Waiting for licence check still works (shown as Unverified, after the verified ones); rejected / blocked never.
+    WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
       AND (
         (m.km IS NOT NULL AND m.km <= GREATEST(COALESCE(p.radius_km, 0)::float8, 25))
         OR (m.km IS NULL AND (
@@ -35,13 +38,13 @@ export async function findNearbyPartners(q: {
            OR (${pin} <> '' AND COALESCE(p.pincode, '') <> '' AND LEFT(p.pincode, 3) = LEFT(${pin}, 3))
         ))
       )
-    ORDER BY m.km ASC NULLS LAST, p.name
+    ORDER BY (u.approval_status = 'approved') DESC, m.km ASC NULLS LAST, p.name
     LIMIT 30`;
   return rows.map(r => ({
     userId: Number(r.user_id), name: r.name ?? '', phone: r.phone ?? '', address: r.address ?? '', city: r.city ?? '',
     pincode: r.pincode ?? '', hours: r.hours ?? '', homeService: !!r.home_service,
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), km: r.km == null ? null : Number(r.km),
-    tests: Array.isArray(r.tests) ? r.tests : [],
+    tests: Array.isArray(r.tests) ? r.tests : [], verified: !!r.verified,
   }));
 }
 

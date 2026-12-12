@@ -25,6 +25,7 @@ import { makeTokens } from './auth';
 
 const APP = 'https://app.vyasaa.com';
 const DOCTOR_ROLES = ['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'nurse'];
+const LIVE = ['approved', 'pending']; // waiting for licence check still works — shown as Unverified
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const digits = (v: unknown) => String(v ?? '').replace(/\D/g, '');
 type Row = Record<string, any>;
@@ -39,13 +40,34 @@ const wrap = (fn: (req: Request, res: Response) => Promise<void>) => async (req:
   }
 };
 
+/** A single-use link that signs the pharmacy / lab straight into its dashboard (14 days). */
+export async function issueLoginLink(userId: number): Promise<string> {
+  const token = randomBytes(24).toString('base64url');
+  await sql`INSERT INTO login_links (token, user_id, expires_at) VALUES (${token}, ${userId}, ${new Date(Date.now() + 14 * 86_400_000).toISOString()})`;
+  return `${APP}/go/${token}`;
+}
+
+/** A doctor's invite opens the pharmacy / lab account at once (Unverified, no password yet), so prescriptions can wait for it. */
+async function openPartnerAccount(kind: 'pharmacy' | 'lab', name: string, phone: string, email: string): Promise<number> {
+  const [u] = await sql`
+    INSERT INTO users (name, email, password_hash, role, phone, approval_status, public_profile_enabled, accepting_patients, show_in_directory, password_set)
+    VALUES (${name}, ${email}, ${await bcrypt.hash(randomBytes(18).toString('base64url'), 10)}, ${kind}, ${phone}, 'pending', false, false, false, false)
+    RETURNING id`;
+  await sql`
+    INSERT INTO partners (user_id, kind, name, contact_name, phone, address, tests)
+    VALUES (${u.id}, ${kind}, ${name}, ${name}, ${phone}, '', '[]'::jsonb)`;
+  return Number(u.id);
+}
+
 function linkToApi(l: Row) {
+  const live = l.status === 'linked' && LIVE.includes(String(l.partner_status));
   return {
-    id: Number(l.id), kind: l.kind, name: l.name ?? '', phone: l.phone ?? '', email: l.email ?? '',
-    status: l.status as 'invited' | 'requested' | 'linked' | 'declined',
-    // Linked, but prescriptions wait until Vyasa has checked the licence.
-    live: l.status === 'linked' && l.partner_status === 'approved',
+    id: Number(l.id), kind: l.kind, name: l.p_name || l.name || '', phone: l.phone ?? '', email: l.email ?? '',
+    status: l.status as 'invited' | 'requested' | 'asked' | 'linked' | 'declined',
+    live, verified: l.partner_status === 'approved',
     partnerId: l.partner_id == null ? null : Number(l.partner_id), partnerStatus: l.partner_status ?? null,
+    // Opened their dashboard yet? (else: send the login link again)
+    opened: !!l.partner_seen || l.password_set !== false,
     address: l.p_address ? [l.p_address, l.p_city].filter(Boolean).join(', ') : '', homeService: !!l.p_home,
     inviteLink: l.token && l.status === 'invited' ? `${APP}/partner-invite/${l.token}` : '',
     createdAt: l.created_at, linkedAt: l.linked_at ?? null,
@@ -54,10 +76,15 @@ function linkToApi(l: Row) {
 
 async function doctorInfo(id: number) {
   const [d] = await sql`
-    SELECT u.name, (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) AS clinic
+    SELECT u.name, u.specialty, (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) AS clinic,
+           (SELECT c.city FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) AS city,
+           (SELECT c.pincode FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) AS pincode, u.city AS u_city
     FROM users u WHERE u.id = ${id}`;
-  return { name: String(d?.name ?? 'Your doctor'), clinic: String(d?.clinic ?? '') };
+  return { name: String(d?.name ?? 'Your doctor'), clinic: String(d?.clinic ?? ''), city: String(d?.city || d?.u_city || ''), pincode: String(d?.pincode ?? ''), specialty: String(d?.specialty ?? '') };
 }
+
+const inviteText = (me: { name: string; clinic: string }, name: string, kind: string, link: string, existing: boolean) =>
+  `Hello ${name}, this is ${me.name}${me.clinic ? ` (${me.clinic})` : ''}. I'll send my patients' ${kind === 'lab' ? 'test orders' : 'prescriptions'} to you through Vyasa — you open each one exactly as I wrote it and mark it ${kind === 'lab' ? 'done with the report' : 'dispensed or delivered'}. ${existing ? 'Please accept my request in your Vyasa app' : 'Tap to open your dashboard (free, no sign-up needed)'}: ${link}`;
 
 // ─── For doctors ─────────────────────────────────────────────────────────────
 export const doctorSide = Router();
@@ -75,12 +102,17 @@ async function ownerDoctor(req: Request): Promise<number> {
   return Number(u?.doc) || req.user!.userId;
 }
 
+async function linksOf(doc: number) {
+  return sql`
+    SELECT l.*, u.approval_status AS partner_status, u.password_set, u.last_seen_at AS partner_seen,
+           p.name AS p_name, p.address AS p_address, p.city AS p_city, p.home_service AS p_home
+    FROM doctor_partners l LEFT JOIN users u ON u.id = l.partner_id LEFT JOIN partners p ON p.user_id = l.partner_id
+    WHERE l.doctor_id = ${doc} AND l.status <> 'removed' ORDER BY (l.status = 'asked') DESC, l.created_at DESC`;
+}
+
 doctorSide.get('/', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
-  const links = await sql`
-    SELECT l.*, u.approval_status AS partner_status, p.address AS p_address, p.city AS p_city, p.home_service AS p_home
-    FROM doctor_partners l LEFT JOIN users u ON u.id = l.partner_id LEFT JOIN partners p ON p.user_id = l.partner_id
-    WHERE l.doctor_id = ${doc} AND l.status <> 'removed' ORDER BY l.created_at DESC`;
+  const links = await linksOf(doc);
   const orders = await sql`
     SELECT o.id, o.kind, o.status, o.visit_id, o.visit_date, o.patient_name, o.fulfilment, o.items, o.quote_total, o.partner_note, o.slot,
            (o.report_data_url IS NOT NULL) AS has_report, o.created_at, o.updated_at, o.completed_at, p.name AS partner_name
@@ -98,7 +130,63 @@ doctorSide.get('/', wrap(async (req, res) => {
   });
 }));
 
-/** Add a pharmacy / lab by name, phone and email. */
+/** Pharmacies / labs on Vyasa: by name, area, pincode or phone — or, with no search, the ones near the doctor's clinic. */
+doctorSide.get('/search', wrap(async (req, res) => {
+  const doc = await ownerDoctor(req);
+  const kind = req.query.kind === 'lab' ? 'lab' : 'pharmacy';
+  const q = str(req.query.q, 80).toLowerCase();
+  const me = await doctorInfo(doc);
+  const like = `%${q}%`;
+  const rows = await sql`
+    SELECT p.user_id, p.name, p.address, p.city, p.pincode, p.home_service, u.approval_status,
+           (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = ${doc} AND l.partner_id = p.user_id AND l.status <> 'removed' LIMIT 1) AS link_status
+    FROM partners p JOIN users u ON u.id = p.user_id
+    WHERE p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
+      AND (
+        (${q} <> '' AND (lower(p.name) LIKE ${like} OR lower(COALESCE(p.city, '')) LIKE ${like} OR COALESCE(p.pincode, '') LIKE ${like}
+                         OR right(COALESCE(p.phone, ''), 10) LIKE ${like} OR lower(COALESCE(p.address, '')) LIKE ${like}))
+        OR (${q} = '' AND ((${me.city} <> '' AND lower(COALESCE(p.city, '')) = lower(${me.city}))
+                          OR (${me.pincode} <> '' AND left(COALESCE(p.pincode, ''), 3) = left(${me.pincode}, 3))))
+      )
+    ORDER BY (u.approval_status = 'approved') DESC, (COALESCE(p.pincode, '') = ${me.pincode}) DESC, p.name
+    LIMIT 20`;
+  res.json({
+    near: q ? '' : (me.city || me.pincode),
+    results: rows.map(r => ({
+      id: Number(r.user_id), name: r.name ?? '', place: [r.address, r.city, r.pincode].filter(Boolean).join(', '), homeService: !!r.home_service,
+      verified: r.approval_status === 'approved', linkStatus: r.link_status ?? null,
+    })),
+  });
+}));
+
+/** Connect with a pharmacy / lab already on Vyasa (found by search): they accept. If they had asked first, it's linked at once. */
+doctorSide.post('/connect', wrap(async (req, res) => {
+  const doc = await ownerDoctor(req);
+  const [p] = await sql`
+    SELECT p.user_id, p.kind, p.name, p.phone, u.email FROM partners p JOIN users u ON u.id = p.user_id
+    WHERE p.user_id = ${Number(req.body?.partnerId)} AND u.approval_status IN ('approved', 'pending')`;
+  if (!p) bad('That pharmacy / lab is not on Vyasa any more');
+  const [prev] = await sql`SELECT id, status FROM doctor_partners WHERE doctor_id = ${doc} AND partner_id = ${p.user_id} AND status <> 'removed' LIMIT 1`;
+  if (prev && prev.status === 'linked') bad(`You're already linked with ${p.name}`);
+  if (prev && prev.status === 'requested') bad(`Already asked — waiting for ${p.name} to accept`);
+  const me = await doctorInfo(doc);
+  if (prev && prev.status === 'asked') {
+    await sql`UPDATE doctor_partners SET status = 'linked', linked_at = NOW(), updated_at = NOW() WHERE id = ${prev.id}`;
+  } else {
+    await sql`
+      INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status)
+      VALUES (${doc}, ${p.kind}, ${p.name}, ${digits(p.phone).slice(-10)}, ${p.email ?? ''}, ${p.user_id}, 'requested')`;
+    const m = partnerInviteEmail({ partnerName: p.name, kind: p.kind, doctorName: me.name, clinicName: me.clinic, link: `${APP}/partner`, existing: true });
+    if (p.email && !/\.invalid$/i.test(String(p.email))) sendMail(String(p.email), m.subject, m.html);
+  }
+  await addNotification(Number(p.user_id), {
+    type: 'partner_link', title: prev?.status === 'asked' ? `${me.name} accepted — you're linked` : `${me.name} wants to send you ${p.kind === 'lab' ? 'test orders' : 'prescriptions'}`,
+    message: prev?.status === 'asked' ? 'Their prescriptions will reach you here' : 'Accept on your dashboard', entityType: 'doctor_partner', entityId: String(p.user_id), link: '/partner',
+  });
+  res.status(201).json({ ok: true, linked: prev?.status === 'asked' });
+}));
+
+/** Add a pharmacy / lab that isn't on Vyasa yet (or isn't found): name, mobile, email. Their account opens at once; the link signs them in. */
 doctorSide.post('/', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
   const kind = req.body?.kind === 'lab' ? 'lab' : req.body?.kind === 'pharmacy' ? 'pharmacy' : bad('Choose pharmacy or lab');
@@ -106,45 +194,69 @@ doctorSide.post('/', wrap(async (req, res) => {
   const email = str(req.body?.email, 160).toLowerCase();
   const phone = digits(req.body?.phone).slice(-10);
   if (name.length < 2) bad(`Enter the ${kind}'s name`);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) bad('Enter their email — the invite goes there');
   if (phone.length !== 10) bad('Enter their 10-digit mobile number');
-  const [dup] = await sql`SELECT id FROM doctor_partners WHERE doctor_id = ${doc} AND kind = ${kind} AND lower(email) = ${email} AND status <> 'removed'`;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) bad('Enter their email — their login link goes there too');
+  const [dup] = await sql`SELECT id FROM doctor_partners WHERE doctor_id = ${doc} AND kind = ${kind} AND (lower(email) = ${email} OR phone = ${phone}) AND status <> 'removed'`;
   if (dup) bad(`You've already added this ${kind}`);
-  // Already on Vyasa? Then it's a request they accept.
   const [existing] = await sql`
     SELECT u.id, u.role FROM users u LEFT JOIN partners p ON p.user_id = u.id
-    WHERE u.role = ${kind} AND (lower(u.email) = ${email} OR (p.phone IS NOT NULL AND right(p.phone, 10) = ${phone})) LIMIT 1`;
+    WHERE lower(u.email) = ${email} OR (u.role = ${kind} AND p.phone IS NOT NULL AND right(p.phone, 10) = ${phone}) LIMIT 1`;
+  if (existing && existing.role !== kind) bad(`This email belongs to another kind of Vyasa account — use the ${kind}'s own email`);
   const me = await doctorInfo(doc);
-  const token = existing ? null : randomBytes(18).toString('base64url');
+  let partnerId: number, status: string, link: string;
+  if (existing) {
+    partnerId = Number(existing.id); status = 'requested'; link = `${APP}/partner`;
+    await addNotification(partnerId, {
+      type: 'partner_link', title: `${me.name} wants to send you ${kind === 'lab' ? 'test orders' : 'prescriptions'}`,
+      message: 'Accept on your dashboard to start receiving them', entityType: 'doctor_partner', entityId: String(partnerId), link: '/partner',
+    });
+  } else {
+    partnerId = await openPartnerAccount(kind, name, phone, email);
+    status = 'linked'; link = await issueLoginLink(partnerId);
+  }
   const [l] = await sql`
-    INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status, token)
-    VALUES (${doc}, ${kind}, ${name}, ${phone}, ${email}, ${existing ? Number(existing.id) : null}, ${existing ? 'requested' : 'invited'}, ${token})
-    RETURNING *`;
-  const link = existing ? `${APP}/partner` : `${APP}/partner-invite/${token}`;
+    INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status, linked_at)
+    VALUES (${doc}, ${kind}, ${name}, ${phone}, ${email}, ${partnerId}, ${status}, ${status === 'linked' ? new Date().toISOString() : null})
+    RETURNING id`;
   const m = partnerInviteEmail({ partnerName: name, kind, doctorName: me.name, clinicName: me.clinic, link, existing: !!existing });
   sendMail(email, m.subject, m.html);
-  if (existing) {
-    await addNotification(Number(existing.id), {
-      type: 'partner_link', title: `${me.name} wants to send you ${kind === 'lab' ? 'test orders' : 'prescriptions'}`,
-      message: 'Accept on your dashboard to start receiving them', entityType: 'doctor_partner', entityId: String(l.id), link: '/partner',
-    });
-  }
-  res.status(201).json({
-    link: linkToApi(l),
-    // Ready to send on WhatsApp too.
-    whatsapp: `Hello ${name}, this is ${me.name}${me.clinic ? ` (${me.clinic})` : ''}. I'd like to send my patients' ${kind === 'lab' ? 'test orders' : 'prescriptions'} to you through Vyasa — you'll see each one exactly as I wrote it and can mark it ${kind === 'lab' ? 'done and upload the report' : 'dispensed or delivered'}. ${existing ? 'Please accept my request in your Vyasa app' : 'Join here (free)'}: ${link}`,
-  });
+  const [row] = (await linksOf(doc)).filter(x => Number(x.id) === Number(l.id));
+  res.status(201).json({ link: linkToApi(row), whatsapp: inviteText(me, name, kind, link, !!existing) });
 }));
 
+/** Send the invite again — a fresh login link for one who hasn't opened it yet. */
 doctorSide.post('/:id/resend', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
-  const [l] = await sql`SELECT * FROM doctor_partners WHERE id = ${Number(req.params.id)} AND doctor_id = ${doc} AND status IN ('invited', 'requested')`;
-  if (!l) { res.status(404).json({ error: 'Nothing to resend' }); return; }
+  const [l] = (await linksOf(doc)).filter(x => Number(x.id) === Number(req.params.id));
+  if (!l || !['invited', 'requested', 'linked'].includes(l.status)) { res.status(404).json({ error: 'Nothing to resend' }); return; }
   const me = await doctorInfo(doc);
-  const link = l.status === 'invited' ? `${APP}/partner-invite/${l.token}` : `${APP}/partner`;
-  const m = partnerInviteEmail({ partnerName: l.name, kind: l.kind, doctorName: me.name, clinicName: me.clinic, link, existing: l.status === 'requested' });
+  let link = `${APP}/partner`, existing = true;
+  if (l.status === 'invited') { // from before login links: open their account now
+    const pid = await openPartnerAccount(l.kind, l.name, digits(l.phone).slice(-10), String(l.email ?? '').toLowerCase());
+    await sql`UPDATE doctor_partners SET partner_id = ${pid}, status = 'linked', token = NULL, linked_at = NOW() WHERE id = ${l.id}`;
+    link = await issueLoginLink(pid); existing = false;
+  } else if (l.status === 'linked' && l.password_set === false && l.partner_id) {
+    link = await issueLoginLink(Number(l.partner_id)); existing = false;
+  }
+  const m = partnerInviteEmail({ partnerName: l.p_name || l.name, kind: l.kind, doctorName: me.name, clinicName: me.clinic, link, existing });
   if (l.email) sendMail(String(l.email), m.subject, m.html);
   await sql`UPDATE doctor_partners SET updated_at = NOW() WHERE id = ${l.id}`;
+  res.json({ ok: true, whatsapp: inviteText(me, l.p_name || l.name, l.kind, link, existing) });
+}));
+
+/** A pharmacy / lab asked to work with this doctor: accept or decline. */
+doctorSide.post('/:id/:answer(accept|decline)', wrap(async (req, res) => {
+  const doc = await ownerDoctor(req);
+  const accept = req.params.answer === 'accept';
+  const [l] = await sql`
+    UPDATE doctor_partners SET status = ${accept ? 'linked' : 'declined'}, linked_at = CASE WHEN ${accept} THEN NOW() ELSE linked_at END, updated_at = NOW()
+    WHERE id = ${Number(req.params.id)} AND doctor_id = ${doc} AND status = 'asked' RETURNING partner_id, kind`;
+  if (!l) { res.status(404).json({ error: 'No such request' }); return; }
+  const me = await doctorInfo(doc);
+  await addNotification(Number(l.partner_id), {
+    type: 'partner_link', title: accept ? `${me.name} accepted — you're linked` : `${me.name} declined`, message: accept ? 'Their prescriptions will reach you here' : '',
+    entityType: 'doctor_partner', entityId: String(req.params.id), link: '/partner',
+  });
   res.json({ ok: true });
 }));
 
@@ -154,7 +266,7 @@ doctorSide.delete('/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-/** What was sent from one prescription, for the visit screen. */
+/** What was sent from one prescription, for the visit screen and the printed line. */
 doctorSide.get('/visit/:visitId', wrap(async (req, res) => {
   const rows = await sql`
     SELECT o.id, o.kind, o.status, (o.report_data_url IS NOT NULL) AS has_report, o.updated_at, o.consent_at, o.consent_how,
@@ -170,7 +282,6 @@ doctorSide.get('/visit/:visitId', wrap(async (req, res) => {
   })));
 }));
 
-/** Send a prescription's medicines (pharmacy) or tests (lab) to a linked partner — with the patient's agreement. */
 doctorSide.post('/send', wrap(async (req, res) => {
   const me = req.user!.userId;
   const doc = await ownerDoctor(req);
@@ -180,7 +291,7 @@ doctorSide.post('/send', wrap(async (req, res) => {
     FROM doctor_partners l JOIN users u ON u.id = l.partner_id JOIN partners p ON p.user_id = l.partner_id
     WHERE l.id = ${Number(req.body?.linkId)} AND l.doctor_id = ${doc} AND l.status = 'linked'`;
   if (!l) bad('Choose one of your linked partners');
-  if (l.partner_status !== 'approved') bad(`${l.p_name} is waiting for its licence check — you can send once Vyasa has approved it`);
+  if (!['approved', 'pending'].includes(String(l.partner_status))) bad(`${l.p_name} is not available on Vyasa any more`);
   const kind = l.kind as 'pharmacy' | 'lab';
   const [v] = await sql`
     SELECT v.id, v.patient_id, v.clinic_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at,
@@ -244,6 +355,7 @@ doctorSide.post('/send', wrap(async (req, res) => {
   res.status(201).json(orderToApi(o, 'patient'));
 }));
 
+
 // ─── For pharmacies and labs ─────────────────────────────────────────────────
 export const partnerSide = Router();
 partnerSide.use(requireAuth);
@@ -258,12 +370,63 @@ partnerSide.get('/', wrap(async (req, res) => {
            (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) AS clinic,
            (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = l.partner_id AND o.doctor_id = l.doctor_id AND o.source = 'doctor') AS orders
     FROM doctor_partners l JOIN users u ON u.id = l.doctor_id
-    WHERE l.partner_id = ${req.user!.userId} AND l.status IN ('requested', 'linked')
+    WHERE l.partner_id = ${req.user!.userId} AND l.status IN ('requested', 'linked', 'asked')
     ORDER BY (l.status = 'requested') DESC, l.created_at DESC`;
   res.json(rows.map(r => ({
     id: Number(r.id), status: r.status, doctorName: r.doctor_name ?? '', specialty: r.specialty ?? '', clinic: r.clinic ?? '',
     doctorPhone: r.doctor_phone ?? '', orders: Number(r.orders) || 0, createdAt: r.created_at, linkedAt: r.linked_at ?? null,
   })));
+}));
+
+/** Doctors on Vyasa, to ask to work with: by name, specialty or area — or, with no search, the ones in the same city. */
+partnerSide.get('/doctors', wrap(async (req, res) => {
+  const q = str(req.query.q, 80).toLowerCase();
+  const [me] = await sql`SELECT city, pincode FROM partners WHERE user_id = ${req.user!.userId}`;
+  const city = String(me?.city ?? ''), pin = String(me?.pincode ?? '');
+  const like = `%${q}%`;
+  const rows = await sql`
+    SELECT u.id, u.name, u.specialty, u.degrees, u.city, cl.name AS clinic, cl.city AS clinic_city,
+           (SELECT l.status FROM doctor_partners l WHERE l.doctor_id = u.id AND l.partner_id = ${req.user!.userId} AND l.status <> 'removed' LIMIT 1) AS link_status
+    FROM users u
+    LEFT JOIN LATERAL (SELECT c.name, c.city, c.pincode FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) AND COALESCE(c.address, '') <> '' ORDER BY c.created_at LIMIT 1) cl ON TRUE
+    WHERE u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved' AND u.public_profile_enabled IS NOT FALSE
+      AND (
+        (${q} <> '' AND (lower(u.name) LIKE ${like} OR lower(COALESCE(u.specialty, '')) LIKE ${like} OR lower(COALESCE(cl.name, '')) LIKE ${like}
+                         OR lower(COALESCE(cl.city, u.city, '')) LIKE ${like}))
+        OR (${q} = '' AND ((${city} <> '' AND lower(COALESCE(cl.city, u.city, '')) = lower(${city}))
+                          OR (${pin} <> '' AND left(COALESCE(cl.pincode, ''), 3) = left(${pin}, 3))))
+      )
+    ORDER BY u.name LIMIT 20`;
+  res.json({
+    near: q ? '' : city,
+    results: rows.map(r => ({
+      id: Number(r.id), name: r.name ?? '', specialty: r.specialty ?? '', degrees: r.degrees ?? '', clinic: r.clinic ?? '',
+      city: r.clinic_city || r.city || '', linkStatus: r.link_status ?? null,
+    })),
+  });
+}));
+
+/** Ask a doctor to work with you (they accept). If they had asked first, it's linked at once. */
+partnerSide.post('/ask', wrap(async (req, res) => {
+  const me = req.user!.userId;
+  const [d] = await sql`SELECT id, name FROM users WHERE id = ${Number(req.body?.doctorId)} AND role IN ('doctor', 'clinic_admin') AND approval_status = 'approved'`;
+  if (!d) bad('That doctor is not on Vyasa');
+  const [p] = await sql`SELECT p.kind, p.name, p.phone, u.email FROM partners p JOIN users u ON u.id = p.user_id WHERE p.user_id = ${me}`;
+  const [prev] = await sql`SELECT id, status FROM doctor_partners WHERE doctor_id = ${d.id} AND partner_id = ${me} AND status <> 'removed' LIMIT 1`;
+  if (prev?.status === 'linked') bad(`You're already linked with ${d.name}`);
+  if (prev?.status === 'asked') bad(`Already asked — waiting for ${d.name}`);
+  if (prev?.status === 'requested') {
+    await sql`UPDATE doctor_partners SET status = 'linked', linked_at = NOW(), updated_at = NOW() WHERE id = ${prev.id}`;
+  } else {
+    await sql`
+      INSERT INTO doctor_partners (doctor_id, kind, name, phone, email, partner_id, status)
+      VALUES (${d.id}, ${p.kind}, ${p.name}, ${digits(p.phone).slice(-10)}, ${p.email ?? ''}, ${me}, 'asked')`;
+  }
+  await addNotification(Number(d.id), {
+    type: 'partner_link', title: prev?.status === 'requested' ? `${p.name} accepted — you can send` : `${p.name} would like to receive your ${p.kind === 'lab' ? 'test orders' : 'prescriptions'}`,
+    message: prev?.status === 'requested' ? 'Use “Send to pharmacy / lab” on a prescription' : 'Accept on Pharmacy & lab partners', entityType: 'doctor_partner', entityId: String(me), link: '/app/partners',
+  });
+  res.status(201).json({ ok: true, linked: prev?.status === 'requested' });
 }));
 
 partnerSide.post('/:id/:action(accept|decline)', wrap(async (req, res) => {
@@ -274,9 +437,73 @@ partnerSide.post('/:id/:action(accept|decline)', wrap(async (req, res) => {
   if (!l) { res.status(404).json({ error: 'No such request' }); return; }
   await addNotification(Number(l.doctor_id), {
     type: 'partner_link', title: accept ? `${l.name} accepted — you can send ${l.kind === 'lab' ? 'test orders' : 'prescriptions'}` : `${l.name} declined your request`,
-    message: accept ? 'Use “Send to partner” on a prescription' : '', entityType: 'doctor_partner', entityId: String(req.params.id), link: '/app/partners',
+    message: accept ? 'Use “Send to pharmacy / lab” on a prescription' : '', entityType: 'doctor_partner', entityId: String(req.params.id), link: '/app/partners',
   });
   res.json({ ok: true });
+}));
+
+/** Finish setting up: a password (opened from a login link), and the licence for the Verified badge. */
+partnerSide.post('/setup', wrap(async (req, res) => {
+  const me = req.user!.userId;
+  const kind = req.user!.role as 'pharmacy' | 'lab';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (password) {
+    if (password.length < 8) bad('Choose a password of at least 8 characters');
+    await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)}, password_set = true WHERE id = ${me}`;
+  }
+  const licenceNo = str(req.body?.licenceNo, 80), nablNo = str(req.body?.nablNo, 80);
+  if (licenceNo || nablNo) {
+    await sql`UPDATE partners SET licence_no = COALESCE(NULLIF(${licenceNo}, ''), licence_no), nabl_no = COALESCE(NULLIF(${nablNo}, ''), nabl_no), updated_at = NOW() WHERE user_id = ${me}`;
+    await sql`UPDATE users SET license_number = COALESCE(NULLIF(${licenceNo}, ''), license_number) WHERE id = ${me}`;
+  }
+  let licenceAdded = false;
+  if (req.body?.licenceFile) {
+    const doc = readCertificate(req.body.licenceFile, kind === 'lab' ? 'lab licence' : 'drug licence');
+    if ('error' in doc) bad(doc.error);
+    const cert = doc as Exclude<typeof doc, { error: string }>;
+    await recordCertificate(me, await storeCertificate(cert), cert);
+    licenceAdded = true;
+  }
+  if (licenceAdded || licenceNo) {
+    const [p] = await sql`SELECT p.name, p.contact_name, p.phone, p.address, p.city, p.pincode, p.licence_no, u.email FROM partners p JOIN users u ON u.id = p.user_id WHERE p.user_id = ${me}`;
+    const [sa] = await sql`SELECT email FROM users WHERE role = 'superadmin' LIMIT 1`;
+    if (sa?.email && p) {
+      const m = newPartnerSignupEmail({ kind, name: `${p.name} — licence added, please verify`, contactName: p.contact_name ?? '', email: p.email ?? '', phone: p.phone ?? '',
+        licence: p.licence_no ?? '', address: [p.address, p.city, p.pincode].filter(Boolean).join(', ') });
+      sendMail(String(sa.email), m.subject, m.html);
+    }
+  }
+  res.json({ ok: true });
+}));
+
+// ─── One-tap login links ─────────────────────────────────────────────────────
+export const loginLinkSide = Router();
+
+/** Exchange a login link for a session: once, within 14 days. Old sign-up invites open the account the same way. */
+loginLinkSide.post('/:token', wrap(async (req, res) => {
+  const token = String(req.params.token);
+  let userId: number | null = null;
+  const [ll] = await sql`
+    UPDATE login_links SET used_at = NOW() WHERE token = ${token} AND used_at IS NULL AND expires_at > NOW() RETURNING user_id`;
+  if (ll) userId = Number(ll.user_id);
+  if (!userId) {
+    const [inv] = await sql`SELECT * FROM doctor_partners WHERE token = ${token} AND status = 'invited'`;
+    if (inv) {
+      const [taken] = await sql`SELECT id, role FROM users WHERE lower(email) = ${String(inv.email ?? '').toLowerCase()}`;
+      if (taken) bad('This email already has a Vyasa account — sign in instead');
+      userId = await openPartnerAccount(inv.kind, inv.name, digits(inv.phone).slice(-10), String(inv.email ?? '').toLowerCase());
+      await sql`UPDATE doctor_partners SET partner_id = ${userId}, status = 'linked', token = NULL, linked_at = NOW() WHERE id = ${inv.id}`;
+    }
+  }
+  if (!userId) { res.status(404).json({ error: 'This link has been used or has expired. Ask the doctor to send it again, or sign in.' }); return; }
+  const [u] = await sql`SELECT id, name, email, role, approval_status FROM users WHERE id = ${userId}`;
+  if (!u || !['pharmacy', 'lab'].includes(String(u.role)) || !['approved', 'pending'].includes(String(u.approval_status))) {
+    res.status(403).json({ error: 'This account cannot be opened with a link' }); return;
+  }
+  const payload: AuthPayload = { userId: Number(u.id), email: String(u.email), role: String(u.role), clinicId: '', name: String(u.name), approvalStatus: String(u.approval_status) };
+  const { accessToken, refreshToken } = makeTokens(payload);
+  await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${u.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+  res.json({ accessToken, refreshToken, user: { id: Number(u.id), name: u.name, email: u.email, role: u.role, clinicId: '', approvalStatus: u.approval_status } });
 }));
 
 // ─── The invite link (no account yet) ────────────────────────────────────────
@@ -347,14 +574,14 @@ inviteSide.post('/:token', wrap(async (req, res) => {
   res.status(201).json({ accessToken, refreshToken, user: { id: Number(u.id), name: u.name, email, role: kind, clinicId: '', approvalStatus: 'pending' } });
 }));
 
-/** When Vyasa approves a partner's licence, the doctors linked to it hear they can send now. */
+/** When Vyasa verifies a partner's licence, the doctors linked to it hear it is verified. */
 export async function tellLinkedDoctors(partnerId: number): Promise<void> {
   try {
     const rows = await sql`SELECT l.id, l.doctor_id, l.name, l.kind FROM doctor_partners l WHERE l.partner_id = ${partnerId} AND l.status = 'linked'`;
     for (const r of rows) {
       await addNotification(Number(r.doctor_id), {
-        type: 'partner_link', title: `${r.name} is approved — you can send ${r.kind === 'lab' ? 'test orders' : 'prescriptions'} now`,
-        message: 'Use “Send to partner” on a prescription', entityType: 'doctor_partner', entityId: String(r.id), link: '/app/partners',
+        type: 'partner_link', title: `${r.name} is now verified by Vyasa`,
+        message: 'Their licence has been checked', entityType: 'doctor_partner', entityId: String(r.id), link: '/app/partners',
       });
     }
   } catch (e) { console.error('[linked doctors]', e); }

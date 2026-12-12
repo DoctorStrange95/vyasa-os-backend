@@ -92,6 +92,7 @@ router.post('/', async (req: Request, res: Response) => {
       });
     } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Check the details' }); return; }
     // A licence is required for both, so the super admin can verify it.
+    if (kind === 'pharmacy' && !partner.licence_no) { res.status(400).json({ error: 'Enter the drug licence number' }); return; }
     if (kind === 'lab' && !partner.licence_no) { res.status(400).json({ error: "Enter the lab's licence / clinical establishment registration number" }); return; }
     const doc = readCertificate(req.body?.licenceFile, kind === 'lab' ? 'lab licence' : 'drug licence');
     if ('error' in doc) { res.status(400).json({ error: doc.error }); return; }

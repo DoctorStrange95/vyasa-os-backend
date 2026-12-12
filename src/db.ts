@@ -1194,6 +1194,17 @@ export async function runMigrations() {
   // The patient's agreement to a doctor's send: when, and how (in the clinic / on a phone or video call). sent_by recorded it.
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS consent_at TIMESTAMPTZ`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS consent_how TEXT`;
+  // One-tap login links (a doctor's invite to a pharmacy / lab): single use, expiring.
+  await sql`
+    CREATE TABLE IF NOT EXISTS login_links (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ
+    )`;
+  // Accounts opened from such a link have no password of their own yet.
+  await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set BOOLEAN DEFAULT true`;
   await sql`
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
