@@ -46,7 +46,7 @@ async function loadApplicants() {
     LEFT JOIN clinics pc ON pc.id = pt.clinic_id
     LEFT JOIN users po ON po.id = pc.owner_id
     LEFT JOIN users pa ON pa.id = pt.added_by
-    WHERE u.role NOT IN ('patient', 'superadmin')
+    WHERE u.role NOT IN ('patient', 'superadmin') AND u.approval_status <> 'deleted'
     ORDER BY u.created_at DESC`;
 }
 

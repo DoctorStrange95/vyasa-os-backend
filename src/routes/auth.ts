@@ -418,7 +418,7 @@ router.get('/me/workplace', requireAuth, async (req: Request, res: Response) => 
   try {
     const [w] = await sql`
       SELECT c.id, c.name, c.address, c.city, c.pincode, c.phone, c.timings,
-             o.name AS owner_name, o.role AS owner_role, o.specialty AS owner_specialty, o.phone AS owner_phone,
+             o.name AS owner_name, o.role AS owner_role, o.specialty AS owner_specialty,
              g.name AS org_name
       FROM users u
       JOIN clinics c ON c.id = u.clinic_id
@@ -429,7 +429,8 @@ router.get('/me/workplace', requireAuth, async (req: Request, res: Response) => 
     res.json({
       clinicId: w.id, name: w.org_name || w.name || 'Clinic', address: [w.address, w.city, w.pincode].filter(Boolean).join(', '),
       phone: w.phone ?? '', timings: w.timings ?? '',
-      runBy: w.owner_name ? { name: w.owner_name, role: w.owner_role, specialty: w.owner_specialty ?? '', phone: w.owner_phone ?? '' } : null,
+      // Staff see who runs the clinic, not the owner's own contact details.
+      runBy: w.owner_name ? { name: w.owner_name, role: w.owner_role, specialty: w.owner_specialty ?? '' } : null,
     });
   } catch (e) { console.error('[workplace]', e); res.status(500).json({ error: 'Could not load' }); }
 });

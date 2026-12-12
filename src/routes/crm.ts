@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
-import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { requireAuth, requireSuperAdmin, setBlocked } from '../middleware/auth';
+import bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
 import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
 
@@ -61,7 +63,7 @@ export async function loadPeople(): Promise<Person[]> {
     FROM users u
     LEFT JOIN LATERAL (SELECT MAX(l.logged_in_at) AS last_login, COUNT(*)::int AS logins FROM login_sessions l WHERE l.user_id = u.id) ls ON TRUE
     LEFT JOIN partners pa ON pa.user_id = u.id
-    WHERE u.role <> 'superadmin'`;
+    WHERE u.role <> 'superadmin' AND u.approval_status <> 'deleted'`;
   const now = Date.now();
   return rows.map(r => {
     const group = roleGroup(r.role as string);
@@ -329,6 +331,36 @@ async function profileFor(id: number, group: string) {
   }
   return { sections, clinics, photoUrl, publicUrl };
 }
+
+// ─── Remove an account (test / fake profiles) ────────────────────────────────
+// Signed out at once, anonymised (name, email, phone, photo, public page) so
+// the email can be used again, and hidden from every list, search and
+// directory. Medical records (patients, visits, prescriptions) are NOT erased.
+router.delete('/people/:id', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  if (req.body?.confirm !== 'DELETE') { res.status(400).json({ error: 'Type DELETE to confirm' }); return; }
+  try {
+    const [u] = await sql`SELECT id, name, role, approval_status FROM users WHERE id = ${id}`;
+    if (!u) { res.status(404).json({ error: 'Not found' }); return; }
+    if (u.role === 'superadmin' || id === req.user!.userId) { res.status(403).json({ error: 'This account cannot be deleted here' }); return; }
+    if (u.approval_status === 'deleted') { res.json({ ok: true }); return; }
+    await sql`
+      UPDATE users SET approval_status = 'deleted', rejection_reason = ${`Deleted by Vyasa (was: ${String(u.name).slice(0, 80)})`},
+        name = 'Deleted account', email = ${`deleted-${id}-${Date.now().toString(36)}@deleted.invalid`}, phone = NULL,
+        password_hash = ${await bcrypt.hash(randomBytes(18).toString('base64url'), 10)}, google_id = NULL,
+        profile_slug = NULL, profile_photo_url = NULL, public_profile_enabled = false, show_in_directory = false, accepting_patients = false,
+        clinic_id = NULL, org_id = NULL
+      WHERE id = ${id}`;
+    await sql`DELETE FROM refresh_tokens WHERE user_id = ${id}`;
+    await sql`DELETE FROM org_members WHERE user_id = ${id}`;
+    await sql`UPDATE doctor_partners SET status = 'removed', updated_at = NOW() WHERE (doctor_id = ${id} OR partner_id = ${id}) AND status <> 'removed'`;
+    await sql`UPDATE partners SET clinic_id = NULL WHERE user_id = ${id}`;
+    await sql`DELETE FROM push_subscriptions WHERE user_id = ${id}`.catch(() => {});
+    setBlocked(id, true);
+    console.log(`[crm] account ${id} (${u.role}) deleted by super admin ${req.user!.userId}`);
+    res.json({ ok: true });
+  } catch (e) { console.error('[crm delete]', e); res.status(500).json({ error: 'Could not delete the account' }); }
+});
 
 // ─── One person: profile + timeline ──────────────────────────────────────────
 interface Event { at: string; kind: string; text: string }

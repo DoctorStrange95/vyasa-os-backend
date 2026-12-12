@@ -56,7 +56,7 @@ async function clinicRows(id: string | null) {
     FROM clinics c
     LEFT JOIN users ow ON ow.id = c.owner_id
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
-    WHERE (${id}::text IS NULL OR c.id = ${id}::text)
+    WHERE (${id}::text IS NULL OR c.id = ${id}::text) AND COALESCE(ow.approval_status, '') <> 'deleted'
       AND (COALESCE(c.address, '') <> '' OR ow.role = 'clinic_manager'
            OR EXISTS (SELECT 1 FROM users u WHERE u.clinic_id = c.id AND u.id <> c.owner_id))
     ORDER BY c.created_at DESC`;
