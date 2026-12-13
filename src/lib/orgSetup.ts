@@ -110,7 +110,8 @@ export async function convertToHospital(userId: number, d: { orgType?: string; o
 export async function checkHospitalDoctor(d: DoctorInput): Promise<void> {
   if (text(d.name, 120).length < 2) throw new SetupError('Enter the doctor’s name as on the certificate');
   if (!text(d.regNo, 40)) throw new SetupError('Enter the registration number from the certificate');
-  await loginFor(d.email, d.phone); // throws when the email / mobile is missing or already used
+  // Their own login is optional now: the hospital admin can send a sign-in link later.
+  if (text(d.email, 160) || digits(d.phone).length) await loginFor(d.email, d.phone);
 }
 
 /** A new temporary password for someone (shown once to the super admin to share); they choose their own at sign-in. */
@@ -128,6 +129,7 @@ export async function newTempPassword(userId: number) {
 
 export interface DoctorInput {
   name?: string; regNo?: string; council?: string; regState?: string; degrees?: string; specialty?: string; email?: string; phone?: string;
+  years?: number | null; languages?: string; bio?: string; photo?: string;
 }
 
 /**
@@ -141,13 +143,17 @@ export async function addHospitalDoctor(orgId: string, clinicId: string, addedBy
   if (name.length < 2) throw new SetupError('Enter the doctor’s name as on the certificate');
   if (!regNo) throw new SetupError('Enter the registration number from the certificate');
   if (!/^dr\.?\s/i.test(name)) name = `Dr. ${name}`;
-  const login = await loginFor(d.email, d.phone);
+  // No login given yet: a placeholder until the hospital admin sends a sign-in link and the doctor picks their own.
+  const login = text(d.email, 160) || digits(d.phone).length
+    ? await loginFor(d.email, d.phone)
+    : { email: `dr-${randomBytes(5).toString('hex')}@nologin.vyasa.invalid`, phone: '' };
   const password = tempPassword();
   const [u] = await sql`
     INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id, password_set,
-                       license_number, medical_council, reg_state, degrees, specialty, consent_given_at)
-    VALUES (${name}, ${login.email}, ${await bcrypt.hash(password, 10)}, 'doctor', ${login.phone}, ${clinicId}, ${addedBy}, 'approved', NOW(), ${orgId}, false,
-            ${regNo}, ${text(d.council, 120) || null}, ${text(d.regState, 80) || null}, ${text(d.degrees, 200) || null}, ${text(d.specialty, 120) || null}, NULL)
+                       license_number, medical_council, reg_state, degrees, specialty, years_experience, languages, bio, profile_photo_url, consent_given_at)
+    VALUES (${name}, ${login.email}, ${await bcrypt.hash(password, 10)}, 'doctor', ${login.phone || null}, ${clinicId}, ${addedBy}, 'approved', NOW(), ${orgId}, false,
+            ${regNo}, ${text(d.council, 120) || null}, ${text(d.regState, 80) || null}, ${text(d.degrees, 200) || null}, ${text(d.specialty, 120) || null},
+            ${d.years == null ? 0 : Number(d.years) || 0}, ${text(d.languages, 200)}, ${text(d.bio, 2000) || null}, ${text(d.photo, 500) || null}, NULL)
     RETURNING id`;
   const id = Number(u.id);
   await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${orgId}, ${id}, 'doctor') ON CONFLICT (org_id, user_id) DO NOTHING`;
@@ -156,5 +162,30 @@ export async function addHospitalDoctor(orgId: string, clinicId: string, addedBy
     await sql`UPDATE doctor_documents SET user_id = ${id} WHERE user_id = ${opts.moveCertificateFrom} AND kind = 'registration'`;
   }
   await ensureProfileSlug(id);
-  return { id, name, login: login.email.endsWith('.invalid') ? login.phone : login.email, phone: login.phone, tempPassword: password };
+  const hasLogin = !login.email.endsWith('.invalid') || !!login.phone;
+  return { id, name, login: !hasLogin ? '' : login.email.endsWith('.invalid') ? login.phone : login.email, phone: login.phone, tempPassword: hasLogin ? password : '', hasLogin };
+}
+
+/** The doctor details still on an account (what moves to the doctor inside the hospital). */
+export async function doctorDetailsOf(userId: number): Promise<DoctorInput & { hasAny: boolean }> {
+  const [u] = await sql`
+    SELECT name, degrees, specialty, COALESCE(NULLIF(license_number, ''), reg_number) AS reg, medical_council, reg_state, years_experience, languages, bio, profile_photo_url
+    FROM users WHERE id = ${userId}`;
+  if (!u) return { hasAny: false };
+  const looksLikeDoctor = /^\s*dr\.?\s/i.test(String(u.name ?? ''));
+  return {
+    name: looksLikeDoctor ? String(u.name) : '', degrees: u.degrees ?? '', specialty: u.specialty ?? '', regNo: u.reg ?? '',
+    council: u.medical_council ?? '', regState: u.reg_state ?? '', years: u.years_experience ?? null, languages: u.languages ?? '',
+    bio: u.bio ?? '', photo: u.profile_photo_url ?? '',
+    hasAny: !!(u.reg || u.degrees || u.specialty),
+  };
+}
+
+/** After the doctor has been made: the hospital's login keeps no doctor details (no public doctor page either). */
+export async function clearDoctorDetails(userId: number, orgName: string): Promise<void> {
+  await sql`
+    UPDATE users SET degrees = NULL, specialty = NULL, license_number = NULL, reg_number = NULL, medical_council = NULL, reg_state = NULL,
+      years_experience = 0, languages = '', bio = NULL, profile_slug = NULL, show_in_directory = false, public_profile_enabled = false,
+      name = CASE WHEN name ~* '^\\s*dr\\.?\\s' THEN ${orgName} ELSE name END
+    WHERE id = ${userId}`;
 }

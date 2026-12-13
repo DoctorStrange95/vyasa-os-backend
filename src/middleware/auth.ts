@@ -33,7 +33,7 @@ const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push'];
 // A doctor whose registration is waiting or was not accepted reaches only their
 // application: see why, fix the details, send a certificate, apply again.
 const DOCTOR_ROLES_NEEDING_APPROVAL = ['clinic_admin', 'doctor'];
-const APPLICATION_PATHS = ['/auth/me', '/auth/registration-certificate', '/auth/reapply', '/auth/logout', '/notifications'];
+const APPLICATION_PATHS = ['/auth/me', '/auth/registration-certificate', '/auth/reapply', '/auth/set-login', '/auth/logout', '/notifications'];
 
 // "Last seen" for the command centre — written at most every 5 minutes per person.
 const seenAt = new Map<number, number>();

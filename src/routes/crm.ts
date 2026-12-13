@@ -7,7 +7,7 @@ import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
 import { sendMail, teamEmail } from '../lib/mailer';
 import { issueLoginLink } from './doctorPartners';
-import { addHospitalDoctor, checkHospitalDoctor, convertToHospital, createHospital, newTempPassword, SetupError } from '../lib/orgSetup';
+import { addHospitalDoctor, checkHospitalDoctor, clearDoctorDetails, convertToHospital, createHospital, doctorDetailsOf, newTempPassword, SetupError } from '../lib/orgSetup';
 
 // Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
 // staff, pharmacies, labs), ready-made segments, each person's activity
@@ -43,7 +43,7 @@ export interface Person {
 export async function loadPeople(): Promise<Person[]> {
   const rows = await sql`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.city, u.state, u.specialty, u.approval_status, u.created_at, u.approved_at,
-      ls.last_login, ls.logins, pa.name AS business, pa.city AS business_city,
+      ls.last_login, ls.logins, COALESCE(pa.name, CASE WHEN u.role = 'clinic_manager' THEN og.name END) AS business, pa.city AS business_city,
       (SELECT COUNT(*)::int FROM booking_requests b WHERE b.account_id = u.id)
         + (SELECT COUNT(*)::int FROM care_requests c WHERE c.account_id = u.id) AS patient_bookings,
       (SELECT COUNT(*)::int FROM partner_orders o WHERE o.account_id = u.id) AS patient_orders,
@@ -66,6 +66,7 @@ export async function loadPeople(): Promise<Person[]> {
     FROM users u
     LEFT JOIN LATERAL (SELECT MAX(l.logged_in_at) AS last_login, COUNT(*)::int AS logins FROM login_sessions l WHERE l.user_id = u.id) ls ON TRUE
     LEFT JOIN partners pa ON pa.user_id = u.id
+    LEFT JOIN organizations og ON og.id = u.org_id
     WHERE u.role <> 'superadmin' AND u.approval_status <> 'deleted'`;
   const now = Date.now();
   return rows.map(r => {
@@ -244,9 +245,28 @@ async function profileFor(id: number, group: string) {
              u.public_profile_enabled, u.show_in_directory, u.is_featured, u.profile_slug, u.profile_photo_url,
              u.video_meet_link, u.upi_id, u.payment_qr_url, u.advance_payment, u.advance_amount, u.gbp_url, u.show_reg_number,
              u.approval_status, u.approved_at, u.rejected_at, u.rejection_reason, u.consent_given_at,
-             o.name AS org_name
+             o.name AS org_name, o.type AS org_type, o.id AS org_id, u.role
       FROM users u LEFT JOIN organizations o ON o.id = u.org_id WHERE u.id = ${id}`;
-    if (u) {
+    if (u && u.role === 'clinic_manager' && u.org_id) {
+      // A hospital / clinic account: the hospital, its team — and any doctor details still waiting to move to a doctor.
+      const [t] = await sql`
+        SELECT COUNT(*) FILTER (WHERE x.role IN ('doctor', 'clinic_admin'))::int AS doctors, COUNT(*)::int AS team,
+               (SELECT COUNT(*)::int FROM clinics c WHERE c.owner_id = ${id}) AS clinics
+        FROM org_members m JOIN users x ON x.id = m.user_id WHERE m.org_id = ${u.org_id} AND x.id <> ${id} AND x.approval_status <> 'deleted'`;
+      sections.push({ title: u.org_type === 'clinic' ? 'Clinic account' : 'Hospital account', items: [
+        { label: 'Name', value: u.org_name ?? '' },
+        { label: 'Doctors', value: String(t?.doctors ?? 0), warn: !t?.doctors },
+        { label: 'Team (all roles)', value: String(t?.team ?? 0) },
+        { label: 'Branches', value: String(t?.clinics ?? 0) },
+      ] });
+      const left = u.license_number || u.reg_number || u.degrees || u.specialty;
+      if (left) sections.push({ title: 'Doctor details still on this login', items: [
+        { label: 'Registration no.', value: u.license_number || u.reg_number || '' },
+        { label: 'Degrees', value: u.degrees ?? '' },
+        { label: 'Specialty', value: u.specialty ?? '' },
+        { label: 'Next step', value: 'Use “Move to a doctor” to list them as a doctor of this hospital', warn: true },
+      ] });
+    } else if (u) {
       const isDoc = group === 'doctor';
       photoUrl = u.profile_photo_url ?? '';
       publicUrl = u.profile_slug ? `https://vyasaa.com/dr/${u.profile_slug}` : '';
@@ -376,11 +396,17 @@ const asText = (v: unknown) => (v == null ? '' : String(v));
 
 async function editableOf(id: number) {
   const [u] = await sql`
-    SELECT id, role, name, email, phone, city, state, medical_council, license_number, reg_number, reg_state,
-           degrees, specialty, years_experience, languages
-    FROM users WHERE id = ${id} AND approval_status <> 'deleted'`;
+    SELECT u.id, u.role, u.name, u.email, u.phone, u.city, u.state, u.medical_council, u.license_number, u.reg_number, u.reg_state,
+           u.degrees, u.specialty, u.years_experience, u.languages, u.org_id, o.name AS org_name
+    FROM users u LEFT JOIN organizations o ON o.id = u.org_id WHERE u.id = ${id} AND u.approval_status <> 'deleted'`;
   if (!u || u.role === 'superadmin') return null;
   const group = roleGroup(String(u.role));
+  // A hospital / clinic account: its login details and the hospital's name — no doctor fields.
+  if (u.role === 'clinic_manager' && u.org_id) {
+    const fields: EditField[] = [...PERSON_FIELDS, { key: 'org_name', label: 'Hospital / clinic name', max: 120 }];
+    const values = Object.fromEntries(fields.map(f => [f.key, asText(u[f.key])]));
+    return { u, group, fields, values, clinicId: '' };
+  }
   const fields = fieldsFor(group);
   if (!fields.length) return null;
   let values: Record<string, string> = {};
@@ -425,7 +451,7 @@ router.patch('/people/:id/details', async (req: Request, res: Response) => {
       if (!(f.key in incoming)) continue;
       let v = typeof incoming[f.key] === 'string' ? (incoming[f.key] as string).trim().slice(0, f.max) : '';
       if (f.kind === 'int' && v && !/^\d{1,2}$/.test(v)) { res.status(400).json({ error: `${f.label}: enter a number of years` }); return; }
-      if ((f.key === 'name' || f.key === 'clinic_name') && v.length < 2) { res.status(400).json({ error: `${f.label} can’t be empty` }); return; }
+      if ((f.key === 'name' || f.key === 'clinic_name' || f.key === 'org_name') && v.length < 2) { res.status(400).json({ error: `${f.label} can’t be empty` }); return; }
       if (f.key === 'pincode' && v && !/^\d{6}$/.test(v)) { res.status(400).json({ error: 'Pincode must be 6 digits' }); return; }
       if (f.key === 'phone') v = v.replace(/[^\d+]/g, '');
       if (f.key === 'email') {
@@ -461,6 +487,10 @@ router.patch('/people/:id/details', async (req: Request, res: Response) => {
         WHERE id = ${id}`;
       if (e.clinicId && changes.some(c => c.label === 'Clinic / hospital name')) {
         await sql`UPDATE clinics SET name = ${next.clinic_name} WHERE id = ${e.clinicId} AND owner_id = ${id}`;
+      }
+      if (e.u.org_id && 'org_name' in next && changes.some(c => c.label === 'Hospital / clinic name')) {
+        await sql`UPDATE organizations SET name = ${next.org_name} WHERE id = ${e.u.org_id}`;
+        await sql`UPDATE clinics SET name = ${next.org_name} WHERE owner_id = ${id} AND id = (SELECT clinic_id FROM users WHERE id = ${id})`;
       }
     }
 
@@ -519,16 +549,17 @@ router.post('/people/:id/convert-to-hospital', async (req: Request, res: Respons
   try {
     const [before] = await sql`SELECT license_number, reg_number, medical_council, reg_state, degrees, specialty FROM users WHERE id = ${id}`;
     const withDoctor = !!(b.doctor && typeof b.doctor === 'object' && (b.doctor.name || b.doctor.regNo || b.doctor.phone || b.doctor.email));
+    // The doctor inside the hospital takes the account's doctor details (degrees, specialty, registration…).
+    const snap = await doctorDetailsOf(id);
+    const docIn = withDoctor ? { ...snap, ...Object.fromEntries(Object.entries(b.doctor).filter(([, v]) => v !== '' && v != null)) } : null;
     // Everything is checked before anything changes, so a mistake never leaves the account half-switched.
-    if (withDoctor) await checkHospitalDoctor(b.doctor);
+    if (docIn) await checkHospitalDoctor(docIn);
     const h = await convertToHospital(id, { orgType: b.orgType, orgName: b.orgName });
     let doctor: Awaited<ReturnType<typeof addHospitalDoctor>> | null = null;
-    if (withDoctor) {
-      doctor = await addHospitalDoctor(h.orgId, h.clinicId, req.user!.userId, {
-        council: before?.medical_council, regState: before?.reg_state, degrees: before?.degrees, specialty: before?.specialty, ...b.doctor,
-      }, { moveCertificateFrom: id });
-      // The registration now belongs to the doctor, not the hospital's login.
-      await sql`UPDATE users SET license_number = NULL, reg_number = NULL, medical_council = NULL, reg_state = NULL WHERE id = ${id}`;
+    if (docIn) {
+      doctor = await addHospitalDoctor(h.orgId, h.clinicId, req.user!.userId, docIn, { moveCertificateFrom: id });
+      // The hospital's login keeps no doctor details: they now belong to the doctor.
+      await clearDoctorDetails(id, h.orgName);
     }
     await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${id}, ${req.user!.userId},
       ${`Switched to a ${b.orgType === 'clinic' ? 'clinic' : 'hospital'} account: ${h.orgName}.${doctor ? ` Doctor added from the certificate: ${doctor.name} (#${doctor.id}).` : ''}${before?.license_number ? ` Registration no. was ${before.license_number}.` : ''}`})`;
@@ -557,14 +588,23 @@ router.post('/people/:id/temp-password', async (req: Request, res: Response) => 
   } catch (e) { setupFail(res, e, 'make a password'); }
 });
 
+/** The doctor details still on a hospital account — to prefill "move them to a doctor". */
+router.get('/people/:id/doctor-details', async (req: Request, res: Response) => {
+  try { res.json(await doctorDetailsOf(Number(req.params.id))); } catch (e) { setupFail(res, e, 'load'); }
+});
+
 /** Add a doctor (name + registration no. from the certificate) to a hospital account. */
 router.post('/people/:id/hospital-doctor', async (req: Request, res: Response) => {
   const id = Number(req.params.id);
   try {
-    const [u] = await sql`SELECT u.id, u.org_id, u.clinic_id FROM users u WHERE u.id = ${id} AND u.role = 'clinic_manager' AND u.org_id IS NOT NULL`;
+    const [u] = await sql`SELECT u.id, u.org_id, u.clinic_id, o.name AS org_name FROM users u LEFT JOIN organizations o ON o.id = u.org_id WHERE u.id = ${id} AND u.role = 'clinic_manager' AND u.org_id IS NOT NULL`;
     if (!u) { res.status(400).json({ error: 'This is not a hospital account' }); return; }
-    await checkHospitalDoctor(req.body ?? {});
-    const doctor = await addHospitalDoctor(String(u.org_id), String(u.clinic_id), req.user!.userId, req.body ?? {}, { moveCertificateFrom: id });
+    // Anything not typed comes from the doctor details still on this account (finishing a switch).
+    const snap = await doctorDetailsOf(id);
+    const docIn = { ...snap, ...Object.fromEntries(Object.entries(req.body ?? {}).filter(([, v]) => v !== '' && v != null)) };
+    await checkHospitalDoctor(docIn);
+    const doctor = await addHospitalDoctor(String(u.org_id), String(u.clinic_id), req.user!.userId, docIn, { moveCertificateFrom: id });
+    await clearDoctorDetails(id, String(u.org_name ?? 'Hospital'));
     await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${id}, ${req.user!.userId}, ${`Doctor added by the Vyasa team: ${doctor.name} (#${doctor.id}).`})`;
     res.status(201).json(doctor);
   } catch (e) { setupFail(res, e, 'add the doctor'); }

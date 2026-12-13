@@ -450,6 +450,41 @@ router.post('/reapply', requireAuth, async (req: Request, res: Response) => {
 
 // ─── Me ──────────────────────────────────────────────────────────────────────
 
+// ─── POST /auth/set-login — the first sign-in of someone added by their hospital without a login ──
+// Opened from a sign-in link: they pick their own mobile and / or email and a password. Only while no password is set.
+router.post('/set-login', requireAuth, async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const phone = String(req.body?.phone ?? '').replace(/\D/g, '').slice(-10);
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const [u] = await sql`SELECT id, email, phone, password_set FROM users WHERE id = ${me}`;
+  if (!u) { res.status(404).json({ error: 'Account not found' }); return; }
+  if (u.password_set !== false) { res.status(409).json({ error: 'This account already has a password — change it from your profile' }); return; }
+  if (password.length < 8) { res.status(400).json({ error: 'Choose a password of at least 8 characters' }); return; }
+  if (phone && !/^[6-9]\d{9}$/.test(phone)) { res.status(400).json({ error: 'Enter a 10-digit mobile number' }); return; }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { res.status(400).json({ error: 'Enter a valid email' }); return; }
+  const placeholder = String(u.email ?? '').endsWith('.invalid');
+  const hasPhone = !!String(u.phone ?? '').replace(/\D/g, '');
+  if (placeholder && !email && !phone && !hasPhone) { res.status(400).json({ error: 'Add your mobile number or email — you sign in with it' }); return; }
+  if (phone) {
+    const [taken] = await sql`SELECT id FROM users WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = ${phone} AND id <> ${me} AND approval_status <> 'deleted' LIMIT 1`;
+    if (taken) { res.status(409).json({ error: 'That mobile number already has a Vyasa account' }); return; }
+  }
+  const newEmail = email && (placeholder || email === String(u.email).toLowerCase()) ? email : null;
+  if (email && !newEmail) { res.status(400).json({ error: 'Your login email is already set — change it from your profile' }); return; }
+  if (newEmail) {
+    const [taken] = await sql`SELECT id FROM users WHERE LOWER(email) = ${newEmail} AND id <> ${me} LIMIT 1`;
+    if (taken) { res.status(409).json({ error: 'That email already has a Vyasa account' }); return; }
+  }
+  await sql`
+    UPDATE users SET password_hash = ${await bcrypt.hash(password, 12)}, password_set = true,
+      phone = COALESCE(${phone || null}, phone), email = COALESCE(${newEmail}, email)
+    WHERE id = ${me}`;
+  const [after] = await sql`SELECT email, phone FROM users WHERE id = ${me}`;
+  const loginEmail = String(after.email ?? '');
+  res.json({ ok: true, login: loginEmail.endsWith('.invalid') ? String(after.phone ?? '') : loginEmail });
+});
+
 router.get('/me', requireAuth, async (req: Request, res: Response) => {
   const [user] = await sql`
     SELECT u.id, u.name, u.email, u.role, u.specialty, u.degrees, u.phone, u.department,

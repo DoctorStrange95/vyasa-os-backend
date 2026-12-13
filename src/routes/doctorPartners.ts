@@ -589,7 +589,7 @@ loginLinkSide.post('/:token', wrap(async (req, res) => {
     }
   }
   if (!userId) { res.status(404).json({ error: 'This link has been used or has expired. Ask the doctor to send it again, or sign in.' }); return; }
-  const [u] = await sql`SELECT id, name, email, role, approval_status, clinic_id, password_set FROM users WHERE id = ${userId}`;
+  const [u] = await sql`SELECT id, name, email, phone, role, approval_status, clinic_id, password_set FROM users WHERE id = ${userId}`;
   const role = String(u?.role ?? '');
   const partner = ['pharmacy', 'lab'].includes(role);
   // Clinic and hospital staff can be sent a sign-in link too (by their admin or the Vyasa team).
@@ -608,7 +608,9 @@ loginLinkSide.post('/:token', wrap(async (req, res) => {
   };
   const { accessToken, refreshToken } = makeTokens(payload);
   await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${u.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+  const realEmail = String(u.email ?? '').endsWith('.invalid') ? '' : String(u.email ?? '');
   res.json({ accessToken, refreshToken, passwordSet: u.password_set !== false,
+    login: { email: realEmail, phone: String(u.phone ?? '').replace(/\D/g, '').slice(-10) },
     user: { id: Number(u.id), name: u.name, email: u.email, role, clinicId: payload.clinicId, approvalStatus: status } });
 }));
 
