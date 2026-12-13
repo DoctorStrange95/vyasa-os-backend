@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { createHash, randomInt, randomUUID } from 'crypto';
+import { OAuth2Client } from 'google-auth-library';
 import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
 import { makeTokens, logLoginSession } from './auth';
@@ -196,6 +197,194 @@ router.post('/email-code', handle(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ─── Easier for patients: Google in one tap, and the hospital card ──────────
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+/** The Google account behind a sign-in (ID token or access token), verified with Google. */
+async function googleIdentity(b: Record<string, unknown>): Promise<{ email: string; name: string } | null> {
+  if (typeof b.idToken === 'string' && b.idToken) {
+    try {
+      const t = await googleClient.verifyIdToken({ idToken: b.idToken, audience: process.env.GOOGLE_CLIENT_ID });
+      const p = t.getPayload();
+      if (p?.email && p.email_verified !== false) return { email: p.email.toLowerCase(), name: p.name ?? '' };
+    } catch { /* try the access token */ }
+  }
+  if (typeof b.accessToken === 'string' && b.accessToken) {
+    try {
+      const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${b.accessToken}` } });
+      if (r.ok) {
+        const i = await r.json() as { email?: string; name?: string; email_verified?: boolean };
+        if (i.email && i.email_verified !== false) return { email: i.email.toLowerCase(), name: i.name ?? '' };
+      }
+    } catch { /* not valid */ }
+  }
+  return null;
+}
+
+/**
+ * Link the hospital's records of this patient to the account: the MRN on the
+ * card plus the mobile number the hospital has on file. The family member's
+ * profile takes what it is missing (age, sex, phone, blood group, allergies)
+ * from the record, so nobody types it twice.
+ */
+async function claimRecords(accountId: number, profileId: string, mrnRaw: string, phoneRaw: string) {
+  const n = digits(mrnRaw);
+  const phone = digits(phoneRaw).slice(-10);
+  if (!n || n.length > 7) fail('Enter the number on your MRN, e.g. 0042');
+  if (phone.length !== 10) fail('Enter the 10-digit mobile number you gave the hospital');
+  const mrn = `MRN-${n.padStart(4, '0')}`;
+  const rows = await sql`
+    SELECT p.id, p.clinic_id, p.phone, p.age, p.gender, p.blood_group, p.allergies, c.name AS clinic_name, o.name AS org_name
+    FROM patients p LEFT JOIN clinics c ON c.id = p.clinic_id LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    WHERE p.mrn = ${mrn} AND p.deleted_at IS NULL LIMIT 300`;
+  const mine = rows.filter(r => digits(maybeDecrypt(r.phone as string | null) ?? '').endsWith(phone));
+  if (!mine.length) fail('No hospital record has that MRN and mobile number. Check the number on your card, or ask the hospital which mobile number they have.');
+  for (const r of mine) {
+    await sql`INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id) VALUES (${accountId}, ${r.id}, ${profileId}, ${r.clinic_id}) ON CONFLICT DO NOTHING`;
+  }
+  const r0 = mine[0];
+  const sex = ['M', 'F', 'Other'].includes(String(r0.gender)) ? String(r0.gender) : null;
+  const allergies = Array.isArray(r0.allergies) ? r0.allergies : [];
+  await sql`
+    UPDATE patient_profiles SET
+      age = COALESCE(age, ${r0.age == null ? null : Number(r0.age)}),
+      sex = COALESCE(NULLIF(sex, ''), ${sex}),
+      blood_group = COALESCE(NULLIF(blood_group, ''), ${(r0.blood_group as string | null) ?? null}),
+      phone = COALESCE(phone, ${maybeEncrypt(phone)}),
+      allergies = CASE WHEN allergies = '[]'::jsonb THEN ${JSON.stringify(allergies)}::jsonb ELSE allergies END,
+      updated_at = NOW()
+    WHERE id = ${profileId} AND account_id = ${accountId}`;
+  await sql`UPDATE users SET phone = COALESCE(NULLIF(phone, ''), ${phone}) WHERE id = ${accountId}`;
+  return { linked: mine.length, hospitals: [...new Set(mine.map(r => (r.org_name as string) || (r.clinic_name as string) || 'Hospital'))] };
+}
+
+/** A new patient account from their Google account: no form, no code. Optionally opens their hospital records too. */
+router.post('/google-signup', handle(async (req, res) => {
+  const b = req.body ?? {};
+  const g = await googleIdentity(b);
+  if (!g) { res.status(401).json({ error: 'Google sign-in did not work. Please try again.' }); return; }
+  const [taken] = await sql`SELECT id FROM users WHERE email = ${g.email}`;
+  if (taken) { res.status(409).json({ error: 'This Google account already has a Vyasa account — use Continue with Google to sign in.', exists: true }); return; }
+  const name = str(g.name, 120) || g.email.split('@')[0];
+  const phone = digits(b.phone).slice(-10);
+  const [user] = await sql`
+    INSERT INTO users (name, email, password_hash, role, phone, approval_status, public_profile_enabled, accepting_patients, show_in_directory, password_set)
+    VALUES (${name}, ${g.email}, ${await bcrypt.hash(randomUUID(), 10)}, 'patient', ${phone || null}, 'approved', false, false, false, false)
+    RETURNING id, name, email, role, approval_status`;
+  await creditSignup(Number(user.id), b.refCode, b.refSource);
+  const profileId = `pp-${randomUUID()}`;
+  await sql`
+    INSERT INTO patient_profiles (id, account_id, relation, name, phone)
+    VALUES (${profileId}, ${user.id}, 'self', ${maybeEncrypt(name)}, ${maybeEncrypt(phone || null)})`;
+  // Came with a hospital card: open those records now (a wrong number just skips this).
+  let records: { linked: number; hospitals: string[] } | null = null;
+  if (b.mrn && phone) { try { records = await claimRecords(Number(user.id), profileId, String(b.mrn), phone); } catch { records = null; } }
+  const payload: AuthPayload = { userId: user.id, email: user.email, role: 'patient', clinicId: '', name: user.name, approvalStatus: user.approval_status };
+  const { accessToken, refreshToken } = makeTokens(payload);
+  await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${user.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+  logLoginSession(req, { id: user.id, name: user.name, email: user.email, role: 'patient' }).catch(() => {});
+  res.status(201).json({ accessToken, refreshToken, records,
+    user: { id: user.id, name: user.name, email: user.email, role: 'patient', clinicId: '', approvalStatus: user.approval_status } });
+}));
+
+/**
+ * The clinic's sign-in link (sent with the prescription): signs the patient in
+ * and opens their records. No account yet? One is made from the hospital record
+ * (or the patient account with the same mobile is used). Works once, 30 days.
+ */
+router.post('/link/:token', handle(async (req, res) => {
+  const hash = createHash('sha256').update(String(req.params.token ?? '')).digest('hex');
+  const [l] = await sql`SELECT * FROM patient_login_links WHERE token_hash = ${hash}`;
+  if (!l) { res.status(404).json({ error: 'This link is not valid. Ask the clinic to send it again.' }); return; }
+  if (l.used_at) { res.status(410).json({ error: 'This link was already used. Sign in with your mobile number and password, or ask the clinic for a new link.', used: true }); return; }
+  if (new Date(l.expires_at).getTime() < Date.now()) { res.status(410).json({ error: 'This link has expired. Ask the clinic to send a new one.' }); return; }
+  const [p] = await sql`SELECT id, clinic_id, name, phone, age, gender, blood_group, allergies, email FROM patients WHERE id = ${l.patient_id} AND deleted_at IS NULL`;
+  if (!p) { res.status(404).json({ error: 'This record is no longer available.' }); return; }
+  const phone = digits(maybeDecrypt(p.phone as string | null) ?? '').slice(-10);
+  const name = maybeDecrypt(p.name as string | null) ?? 'Patient';
+  // Already linked to an account? Else a patient account with this mobile? Else a new one.
+  let [acct] = await sql`
+    SELECT u.id, u.name, u.email, u.approval_status, u.password_set, pl.profile_id FROM patient_links pl JOIN users u ON u.id = pl.account_id
+    WHERE pl.patient_id = ${p.id} AND u.role = 'patient' AND u.approval_status = 'approved' ORDER BY pl.created_at ASC LIMIT 1`;
+  if (!acct && phone.length === 10) {
+    [acct] = await sql`
+      SELECT id, name, email, approval_status, password_set, NULL AS profile_id FROM users
+      WHERE role = 'patient' AND approval_status = 'approved' AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') LIKE ${'%' + phone}
+      ORDER BY created_at ASC LIMIT 1`;
+  }
+  let profileId = (acct?.profile_id as string | null) ?? null;
+  if (!acct) {
+    const email = `p${phone || randomUUID().slice(0, 8)}-${randomUUID().slice(0, 6)}@phone.vyasa.invalid`;
+    [acct] = await sql`
+      INSERT INTO users (name, email, password_hash, role, phone, approval_status, public_profile_enabled, accepting_patients, show_in_directory, password_set)
+      VALUES (${name}, ${email}, ${await bcrypt.hash(randomUUID(), 10)}, 'patient', ${phone || null}, 'approved', false, false, false, false)
+      RETURNING id, name, email, approval_status, password_set`;
+  }
+  if (!profileId) {
+    const [self] = await sql`SELECT id FROM patient_profiles WHERE account_id = ${acct.id} AND relation = 'self' ORDER BY created_at ASC LIMIT 1`;
+    profileId = (self?.id as string | undefined) ?? null;
+    if (!profileId) {
+      profileId = `pp-${randomUUID()}`;
+      const sex = ['M', 'F', 'Other'].includes(String(p.gender)) ? String(p.gender) : null;
+      await sql`
+        INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, blood_group, allergies, phone)
+        VALUES (${profileId}, ${acct.id}, 'self', ${maybeEncrypt(name)}, ${p.age == null ? null : Number(p.age)}, ${sex},
+                ${(p.blood_group as string | null) ?? null}, ${JSON.stringify(Array.isArray(p.allergies) ? p.allergies : [])}::jsonb, ${maybeEncrypt(phone || null)})`;
+    }
+  }
+  await sql`INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id) VALUES (${acct.id}, ${p.id}, ${profileId}, ${p.clinic_id}) ON CONFLICT DO NOTHING`;
+  const used = await sql`UPDATE patient_login_links SET used_at = NOW(), account_id = ${acct.id} WHERE token_hash = ${hash} AND used_at IS NULL RETURNING token_hash`;
+  if (!used.length) { res.status(410).json({ error: 'This link was already used.', used: true }); return; }
+  const email = String(acct.email);
+  const payload: AuthPayload = { userId: Number(acct.id), email, role: 'patient', clinicId: '', name: acct.name as string, approvalStatus: 'approved' };
+  const { accessToken, refreshToken } = makeTokens(payload);
+  await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${acct.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+  logLoginSession(req, { id: Number(acct.id), name: acct.name as string, email, role: 'patient' }).catch(() => {});
+  res.json({
+    accessToken, refreshToken, passwordSet: acct.password_set !== false, phone: phone || null,
+    signInWith: /\.invalid$/i.test(email) ? (phone || null) : email,
+    user: { id: Number(acct.id), name: acct.name, email, role: 'patient', clinicId: '', approvalStatus: 'approved' },
+  });
+}));
+
+/** A patient chooses a password (and their mobile number) to sign in next time. */
+router.post('/password', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (password.length < 6 || password.length > 100) fail('Choose a password of at least 6 characters');
+  const [u] = await sql`SELECT password_hash, password_set, phone FROM users WHERE id = ${me}`;
+  // Changing an existing password needs the current one; a first password does not.
+  if (u.password_set !== false) {
+    const current = typeof req.body?.current === 'string' ? req.body.current : '';
+    if (!current || !(await bcrypt.compare(current, u.password_hash as string))) fail('Your current password is not right');
+  }
+  const phone = digits(req.body?.phone).slice(-10);
+  if (phone && phone.length !== 10) fail('Enter a 10-digit mobile number');
+  if (phone) {
+    const [other] = await sql`SELECT id FROM users WHERE id <> ${me} AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') LIKE ${'%' + phone} AND approval_status <> 'deleted' LIMIT 1`;
+    if (other) fail('That mobile number is used by another account. Use your email to sign in instead, or ask us for help.');
+  }
+  await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 12)}, password_set = true, phone = COALESCE(${phone || null}, phone) WHERE id = ${me}`;
+  res.json({ ok: true });
+}));
+
+/** A signed-in patient adds their hospital records: MRN + the mobile number the hospital has. */
+router.post('/claim-record', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  let [profile] = typeof b.profileId === 'string' && b.profileId
+    ? await sql`SELECT id FROM patient_profiles WHERE id = ${b.profileId} AND account_id = ${me}`
+    : await sql`SELECT id FROM patient_profiles WHERE account_id = ${me} AND relation = 'self' ORDER BY created_at ASC LIMIT 1`;
+  if (!profile && typeof b.profileId === 'string' && b.profileId) fail('Choose whose records these are');
+  if (!profile) {
+    // An account without its own profile yet: make it from the account's name.
+    const [u] = await sql`SELECT name FROM users WHERE id = ${me}`;
+    [profile] = await sql`INSERT INTO patient_profiles (id, account_id, relation, name) VALUES (${`pp-${randomUUID()}`}, ${me}, 'self', ${maybeEncrypt(String(u?.name ?? 'Me'))}) RETURNING id`;
+  }
+  res.json(await claimRecords(me, profile.id as string, str(b.mrn, 20), str(b.phone, 20)));
+}));
+
 // ─── POST /portal/mrn-login — sign in with the MRN from the hospital card ────
 // The patient gives the MRN number and one more detail on the hospital's
 // record: last name, phone or email. A health record is private, so that
@@ -220,12 +409,15 @@ router.post('/mrn-login', handle(async (req, res) => {
     return name.length > 0 && name[name.length - 1] === who.replace(/[^a-z]/g, '');
   });
   if (!matched.length) { res.status(404).json({ error: 'No patient record matches that MRN and detail. Check the number on your hospital card.' }); return; }
-  const accounts = await sql`
-    SELECT DISTINCT u.id, u.name, u.email, u.role, u.password_hash, u.approval_status
-    FROM patient_links pl JOIN users u ON u.id = pl.account_id
+  // The person's own account first: a relative may also have added this record to their family list.
+  const linkedAccounts = await sql`
+    SELECT DISTINCT u.id, u.name, u.email, u.role, u.password_hash, u.approval_status, (pp.relation = 'self') AS own
+    FROM patient_links pl JOIN users u ON u.id = pl.account_id LEFT JOIN patient_profiles pp ON pp.id = pl.profile_id
     WHERE pl.patient_id = ANY(${matched.map(m => m.id as string)}::text[]) AND u.role = 'patient' AND u.approval_status = 'approved'`;
+  const own = linkedAccounts.filter(a => a.own);
+  const accounts = [...new Map((own.length ? own : linkedAccounts).map(a => [a.id, a])).values()];
   if (!accounts.length) {
-    res.json({ noAccount: true, message: 'Your hospital record is there, but it is not linked to a Vyasa account yet. Create your free account with the phone or email you gave the hospital, and your records appear.' });
+    res.json({ noAccount: true, message: 'We found your hospital record. Create your free account in one tap with Google and your records open straight away.' });
     return;
   }
   if (accounts.length > 1) { res.status(409).json({ error: 'More than one account matches. Sign in with your email and password instead.' }); return; }

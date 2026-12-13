@@ -745,6 +745,20 @@ export async function runMigrations() {
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_by TEXT`;
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ`;
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS replaces TEXT`;
+  // A sign-in link the clinic sends with the prescription: it opens that
+  // patient's records once (the token is stored hashed), within 30 days.
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_login_links (
+      token_hash TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT,
+      created_by INTEGER,
+      account_id INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patient_login_links_patient ON patient_login_links(patient_id)`;
 
   // doctor_id on visits — added after initial table creation for solo-practice visit filtering
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS doctor_id INTEGER`;

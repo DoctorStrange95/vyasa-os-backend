@@ -118,6 +118,9 @@ const partnerApplicationLimiter = rateLimit({
 app.use('/auth/login', authLimiter);
 app.use('/auth/register', authLimiter);
 app.use('/portal/mrn-login', authLimiter);
+app.use('/portal/google-signup', authLimiter);
+app.use('/portal/claim-record', authLimiter);
+app.use('/portal/link', authLimiter);
 app.use('/auth/google', authLimiter);
 app.use('/portal/email-code', authLimiter);
 app.use('/portal/signup', authLimiter);

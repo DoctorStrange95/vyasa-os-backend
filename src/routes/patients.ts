@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { createHash, randomBytes } from 'crypto';
 import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
@@ -186,6 +187,25 @@ router.post('/', async (req: Request, res: Response) => {
 });
 
 // ─── Update patient ───────────────────────────────────────────────────────────
+
+// A sign-in link for the patient, sent with their prescription on WhatsApp:
+// it opens their records without a form (once, within 30 days).
+router.post('/:id/login-link', async (req: Request, res: Response) => {
+  if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {
+    return res.status(403).json({ error: 'Not allowed' });
+  }
+  const [p] = await sql`
+    SELECT id, clinic_id FROM patients
+    WHERE id = ${req.params.id} AND deleted_at IS NULL
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const token = randomBytes(24).toString('base64url');
+  await sql`
+    INSERT INTO patient_login_links (token_hash, patient_id, clinic_id, created_by, expires_at)
+    VALUES (${createHash('sha256').update(token).digest('hex')}, ${p.id}, ${p.clinic_id}, ${req.user!.userId}, NOW() + INTERVAL '30 days')`;
+  const app = process.env.FRONTEND_URL || 'https://app.vyasaa.com';
+  res.json({ url: `${app.replace(/\/$/, '')}/p/${token}` });
+});
 
 router.patch('/:id', async (req: Request, res: Response) => {
   const d = req.body;
