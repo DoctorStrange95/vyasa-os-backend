@@ -64,7 +64,7 @@ export async function createHospital(d: HospitalInput) {
     VALUES (${clinicId}, ${userId}, ${orgName}, ${text(d.address, 300)}, ${text(d.city, 80)}, ${text(d.state, 80)}, ${digits(d.pincode).slice(0, 6)}, ${digits(d.phone).slice(0, 15)}, 200, 30)
     ON CONFLICT DO NOTHING`;
   await sql`UPDATE users SET clinic_id = ${clinicId} WHERE id = ${userId}`;
-  return { orgId, userId, clinicId, login: login.email.endsWith('.invalid') ? login.phone : login.email, tempPassword: password };
+  return { orgId, userId, clinicId, login: login.email.endsWith('.invalid') ? login.phone : login.email, phone: login.phone, tempPassword: password };
 }
 
 /**
@@ -103,7 +103,27 @@ export async function convertToHospital(userId: number, d: { orgType?: string; o
       password_hash = ${await bcrypt.hash(password, 10)}, password_set = false
     WHERE id = ${userId}`;
   await sql`DELETE FROM refresh_tokens WHERE user_id = ${userId}`; // signed in again with the new role
-  return { orgId, clinicId, orgName, login: String(u.email).endsWith('.invalid') ? String(u.phone ?? '') : String(u.email), tempPassword: password };
+  return { orgId, clinicId, orgName, login: String(u.email).endsWith('.invalid') ? String(u.phone ?? '') : String(u.email), phone: digits(u.phone).slice(-10), tempPassword: password };
+}
+
+/** Check a doctor's details before anything changes (name, registration no., a free login). */
+export async function checkHospitalDoctor(d: DoctorInput): Promise<void> {
+  if (text(d.name, 120).length < 2) throw new SetupError('Enter the doctor’s name as on the certificate');
+  if (!text(d.regNo, 40)) throw new SetupError('Enter the registration number from the certificate');
+  await loginFor(d.email, d.phone); // throws when the email / mobile is missing or already used
+}
+
+/** A new temporary password for someone (shown once to the super admin to share); they choose their own at sign-in. */
+export async function newTempPassword(userId: number) {
+  const [u] = await sql`SELECT id, name, email, phone, role FROM users WHERE id = ${userId} AND approval_status <> 'deleted'`;
+  if (!u) throw new SetupError('Not found', 404);
+  if (u.role === 'superadmin') throw new SetupError('Not for this account', 403);
+  const password = tempPassword();
+  await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)}, password_set = false WHERE id = ${userId}`;
+  await sql`DELETE FROM refresh_tokens WHERE user_id = ${userId}`;
+  const email = String(u.email ?? '');
+  const phone = digits(u.phone).slice(-10);
+  return { name: String(u.name), login: email.endsWith('.invalid') ? phone : email, phone, tempPassword: password };
 }
 
 export interface DoctorInput {
@@ -136,5 +156,5 @@ export async function addHospitalDoctor(orgId: string, clinicId: string, addedBy
     await sql`UPDATE doctor_documents SET user_id = ${id} WHERE user_id = ${opts.moveCertificateFrom} AND kind = 'registration'`;
   }
   await ensureProfileSlug(id);
-  return { id, name, login: login.email.endsWith('.invalid') ? login.phone : login.email, tempPassword: password };
+  return { id, name, login: login.email.endsWith('.invalid') ? login.phone : login.email, phone: login.phone, tempPassword: password };
 }

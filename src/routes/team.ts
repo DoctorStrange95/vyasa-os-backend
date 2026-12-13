@@ -6,6 +6,7 @@ import { requireAuth, setBlocked } from '../middleware/auth';
 import { ensureProfileSlug, resolveOrgId } from './org';
 import { auditFromReq } from '../lib/audit';
 import { loginFor, SetupError } from '../lib/orgSetup';
+import { issueLoginLink } from './doctorPartners';
 
 // ─── My Team: the clinic's own CRM ───────────────────────────────────────────
 // For the doctor who owns a clinic (clinic_admin) and for clinic / hospital
@@ -190,6 +191,16 @@ router.patch('/:id/consult', async (req: Request, res: Response) => {
   } catch (e) { console.error('[team consult]', e); res.status(500).json({ error: 'Could not save' }); }
 });
 
+/** A one-time sign-in link for a team member (14 days), to send on WhatsApp — no email or password needed. */
+router.post('/:id/login-link', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    const url = await issueLoginLink(t.m.id);
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), { loginLink: true });
+    res.json({ url, name: t.m.name, phone: String(t.m.phone ?? '').replace(/\D/g, '').slice(-10) });
+  } catch (e) { console.error('[team link]', e); res.status(500).json({ error: 'Could not make a link' }); }
+});
+
 /** Change role (staff roles only). They are signed out so the new role takes effect. */
 router.patch('/:id', async (req: Request, res: Response) => {
   const role = typeof req.body?.role === 'string' ? req.body.role : '';
@@ -219,8 +230,15 @@ router.delete('/:id', async (req: Request, res: Response) => {
     if (t.s.orgId) await sql`DELETE FROM org_members WHERE org_id = ${t.s.orgId} AND user_id = ${t.m.id}`;
     await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
     setBlocked(t.m.id, true);
-    auditFromReq(req, 'staff.remove', 'user', String(t.m.id), {});
-    res.json({ ok: true });
+    // Added by mistake (never signed in): free the email and mobile so they can be added again correctly.
+    const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM login_sessions WHERE user_id = ${t.m.id}`;
+    let freed = false;
+    if (!n && !t.m.lastSeen) {
+      await sql`UPDATE users SET email = ${`removed-${t.m.id}-${randomBytes(3).toString('hex')}@removed.invalid`}, phone = NULL WHERE id = ${t.m.id}`;
+      freed = true;
+    }
+    auditFromReq(req, 'staff.remove', 'user', String(t.m.id), { freed });
+    res.json({ ok: true, freed });
   } catch (e) { console.error('[team remove]', e); res.status(500).json({ error: 'Could not remove them' }); }
 });
 

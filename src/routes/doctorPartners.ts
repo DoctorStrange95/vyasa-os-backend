@@ -589,14 +589,27 @@ loginLinkSide.post('/:token', wrap(async (req, res) => {
     }
   }
   if (!userId) { res.status(404).json({ error: 'This link has been used or has expired. Ask the doctor to send it again, or sign in.' }); return; }
-  const [u] = await sql`SELECT id, name, email, role, approval_status FROM users WHERE id = ${userId}`;
-  if (!u || !['pharmacy', 'lab'].includes(String(u.role)) || !['approved', 'pending'].includes(String(u.approval_status))) {
+  const [u] = await sql`SELECT id, name, email, role, approval_status, clinic_id, password_set FROM users WHERE id = ${userId}`;
+  const role = String(u?.role ?? '');
+  const partner = ['pharmacy', 'lab'].includes(role);
+  // Clinic and hospital staff can be sent a sign-in link too (by their admin or the Vyasa team).
+  const staff = ['doctor', 'clinic_admin', 'clinic_manager', 'nurse', 'receptionist', 'pharmacist', 'labtech', 'billing', 'admin'].includes(role);
+  if (!u || (!partner && !staff) || !['approved', 'pending', 'rejected'].includes(String(u.approval_status)) || (partner && u.approval_status === 'rejected')) {
     res.status(403).json({ error: 'This account cannot be opened with a link' }); return;
   }
-  const payload: AuthPayload = { userId: Number(u.id), email: String(u.email), role: String(u.role), clinicId: '', name: String(u.name), approvalStatus: String(u.approval_status) };
+  if (partner) {
+    const [own] = await sql`SELECT 1 AS x FROM partners WHERE user_id = ${u.id} AND clinic_id IS NOT NULL`;
+    if (own) { res.status(403).json({ error: "This is a clinic's own pharmacy / lab — open it from your own account." }); return; }
+  }
+  const status = String(u.approval_status);
+  const payload: AuthPayload = {
+    userId: Number(u.id), email: String(u.email), role, clinicId: partner ? '' : String(u.clinic_id ?? ''), name: String(u.name),
+    ...(partner ? { approvalStatus: status } : ['clinic_admin', 'doctor'].includes(role) && status !== 'approved' ? { approvalStatus: status } : {}),
+  };
   const { accessToken, refreshToken } = makeTokens(payload);
   await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${u.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
-  res.json({ accessToken, refreshToken, user: { id: Number(u.id), name: u.name, email: u.email, role: u.role, clinicId: '', approvalStatus: u.approval_status } });
+  res.json({ accessToken, refreshToken, passwordSet: u.password_set !== false,
+    user: { id: Number(u.id), name: u.name, email: u.email, role, clinicId: payload.clinicId, approvalStatus: status } });
 }));
 
 // ─── The invite link (no account yet) ────────────────────────────────────────

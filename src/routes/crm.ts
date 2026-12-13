@@ -6,7 +6,8 @@ import { randomBytes } from 'crypto';
 import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
 import { sendMail, teamEmail } from '../lib/mailer';
-import { addHospitalDoctor, convertToHospital, createHospital, SetupError } from '../lib/orgSetup';
+import { issueLoginLink } from './doctorPartners';
+import { addHospitalDoctor, checkHospitalDoctor, convertToHospital, createHospital, newTempPassword, SetupError } from '../lib/orgSetup';
 
 // Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
 // staff, pharmacies, labs), ready-made segments, each person's activity
@@ -340,6 +341,7 @@ async function profileFor(id: number, group: string) {
 type EditField = { key: string; label: string; max: number; kind?: 'int' };
 const PERSON_FIELDS: EditField[] = [
   { key: 'name', label: 'Name', max: 120 },
+  { key: 'email', label: 'Login email', max: 160 },
   { key: 'phone', label: 'Phone', max: 20 },
   { key: 'city', label: 'City', max: 80 },
   { key: 'state', label: 'State', max: 80 },
@@ -426,6 +428,14 @@ router.patch('/people/:id/details', async (req: Request, res: Response) => {
       if ((f.key === 'name' || f.key === 'clinic_name') && v.length < 2) { res.status(400).json({ error: `${f.label} can’t be empty` }); return; }
       if (f.key === 'pincode' && v && !/^\d{6}$/.test(v)) { res.status(400).json({ error: 'Pincode must be 6 digits' }); return; }
       if (f.key === 'phone') v = v.replace(/[^\d+]/g, '');
+      if (f.key === 'email') {
+        v = v.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { res.status(400).json({ error: 'Enter a valid login email' }); return; }
+        if (v !== next.email) {
+          const [taken] = await sql`SELECT id FROM users WHERE LOWER(email) = ${v} AND id <> ${id}`;
+          if (taken) { res.status(409).json({ error: 'That email is already used by another Vyasa account' }); return; }
+        }
+      }
       if (v !== next[f.key]) { changes.push({ label: f.label, from: next[f.key], to: v }); next[f.key] = v; }
     }
     if (!changes.length) { res.json({ ok: true, changed: 0 }); return; }
@@ -440,7 +450,7 @@ router.patch('/people/:id/details', async (req: Request, res: Response) => {
     } else {
       const years = next.years_experience ? Number(next.years_experience) : null;
       await sql`
-        UPDATE users SET name = ${next.name}, phone = ${next.phone || null}, city = ${next.city || null}, state = ${next.state || null},
+        UPDATE users SET name = ${next.name}, email = ${next.email || e.u.email}, phone = ${next.phone || null}, city = ${next.city || null}, state = ${next.state || null},
           medical_council = ${next.medical_council ?? e.u.medical_council ?? null},
           license_number = ${next.license_number ?? e.u.license_number ?? null},
           reg_number = CASE WHEN COALESCE(reg_number, '') = '' THEN reg_number ELSE ${next.license_number ?? e.u.reg_number ?? null} END,
@@ -508,9 +518,12 @@ router.post('/people/:id/convert-to-hospital', async (req: Request, res: Respons
   const b = req.body ?? {};
   try {
     const [before] = await sql`SELECT license_number, reg_number, medical_council, reg_state, degrees, specialty FROM users WHERE id = ${id}`;
+    const withDoctor = !!(b.doctor && typeof b.doctor === 'object' && (b.doctor.name || b.doctor.regNo || b.doctor.phone || b.doctor.email));
+    // Everything is checked before anything changes, so a mistake never leaves the account half-switched.
+    if (withDoctor) await checkHospitalDoctor(b.doctor);
     const h = await convertToHospital(id, { orgType: b.orgType, orgName: b.orgName });
     let doctor: Awaited<ReturnType<typeof addHospitalDoctor>> | null = null;
-    if (b.doctor && typeof b.doctor === 'object' && (b.doctor.name || b.doctor.regNo)) {
+    if (withDoctor) {
       doctor = await addHospitalDoctor(h.orgId, h.clinicId, req.user!.userId, {
         council: before?.medical_council, regState: before?.reg_state, degrees: before?.degrees, specialty: before?.specialty, ...b.doctor,
       }, { moveCertificateFrom: id });
@@ -523,6 +536,38 @@ router.post('/people/:id/convert-to-hospital', async (req: Request, res: Respons
       `The Vyasa team set your account up as ${h.orgName}. Sign in with ${h.login} and the temporary password we shared with you, then choose your own. From My Team you can add your doctors, nurses and staff.`, '/app/team');
     res.json({ hospital: h, doctor });
   } catch (e) { setupFail(res, e, 'switch the account'); }
+});
+
+/** A one-time sign-in link for someone (14 days) — opens their account without an email or password. */
+router.post('/people/:id/login-link', async (req: Request, res: Response) => {
+  try {
+    const [u] = await sql`SELECT id, name, phone, role FROM users WHERE id = ${Number(req.params.id)} AND approval_status <> 'deleted'`;
+    if (!u || u.role === 'superadmin' || u.role === 'patient') { res.status(400).json({ error: 'Not for this account' }); return; }
+    const url = await issueLoginLink(Number(u.id));
+    res.json({ url, name: u.name, phone: String(u.phone ?? '').replace(/\D/g, '').slice(-10) });
+  } catch (e) { setupFail(res, e, 'make a link'); }
+});
+
+/** A new login password for someone, to share on WhatsApp (they choose their own at sign-in). */
+router.post('/people/:id/temp-password', async (req: Request, res: Response) => {
+  try {
+    const r = await newTempPassword(Number(req.params.id));
+    await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${Number(req.params.id)}, ${req.user!.userId}, ${'A new temporary password was made by the Vyasa team.'})`;
+    res.json(r);
+  } catch (e) { setupFail(res, e, 'make a password'); }
+});
+
+/** Add a doctor (name + registration no. from the certificate) to a hospital account. */
+router.post('/people/:id/hospital-doctor', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  try {
+    const [u] = await sql`SELECT u.id, u.org_id, u.clinic_id FROM users u WHERE u.id = ${id} AND u.role = 'clinic_manager' AND u.org_id IS NOT NULL`;
+    if (!u) { res.status(400).json({ error: 'This is not a hospital account' }); return; }
+    await checkHospitalDoctor(req.body ?? {});
+    const doctor = await addHospitalDoctor(String(u.org_id), String(u.clinic_id), req.user!.userId, req.body ?? {}, { moveCertificateFrom: id });
+    await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${id}, ${req.user!.userId}, ${`Doctor added by the Vyasa team: ${doctor.name} (#${doctor.id}).`})`;
+    res.status(201).json(doctor);
+  } catch (e) { setupFail(res, e, 'add the doctor'); }
 });
 
 // ─── Remove an account (test / fake profiles) ────────────────────────────────
