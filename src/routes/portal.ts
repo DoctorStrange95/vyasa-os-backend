@@ -221,21 +221,38 @@ async function googleIdentity(b: Record<string, unknown>): Promise<{ email: stri
 }
 
 /**
+ * Hospital records with this MRN, whatever its format: "MRN-0042", "BK1234",
+ * "bk-1234" (spaces, dashes and letter case don't matter). Only a number typed
+ * ("42") matches any MRN with that number. A second detail always picks the record.
+ */
+async function recordsByMrn(raw: string) {
+  const norm = String(raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!norm || norm.length > 24) fail('Enter the MRN on your hospital card, e.g. MRN-0042 or BK1234');
+  // Letters then a number ("MRN1", "BK01234", "42"): the same letters and the same number, leading zeros aside.
+  const m = /^([A-Z]*)(\d+)$/.exec(norm);
+  const prefix = m ? m[1] : '';
+  const num = m ? (m[2].replace(/^0+/, '') || '0') : '';
+  return sql`
+    SELECT p.id, p.clinic_id, p.name, p.phone, p.email, p.age, p.gender, p.blood_group, p.allergies, c.name AS clinic_name, o.name AS org_name
+    FROM patients p LEFT JOIN clinics c ON c.id = p.clinic_id LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    WHERE p.deleted_at IS NULL AND p.mrn IS NOT NULL
+      AND (UPPER(REGEXP_REPLACE(p.mrn, '[^A-Za-z0-9]', '', 'g')) = ${norm}
+           OR (${!!m} AND UPPER(p.mrn) ~ '^[A-Z]*[^A-Z0-9]*[0-9]+$'
+               AND (${prefix} = '' OR UPPER(REGEXP_REPLACE(p.mrn, '[^A-Za-z]', '', 'g')) = ${prefix})
+               AND COALESCE(NULLIF(LTRIM(REGEXP_REPLACE(p.mrn, '[^0-9]', '', 'g'), '0'), ''), '0') = ${num}))
+    LIMIT 300`;
+}
+
+/**
  * Link the hospital's records of this patient to the account: the MRN on the
  * card plus the mobile number the hospital has on file. The family member's
  * profile takes what it is missing (age, sex, phone, blood group, allergies)
  * from the record, so nobody types it twice.
  */
 async function claimRecords(accountId: number, profileId: string, mrnRaw: string, phoneRaw: string) {
-  const n = digits(mrnRaw);
   const phone = digits(phoneRaw).slice(-10);
-  if (!n || n.length > 7) fail('Enter the number on your MRN, e.g. 0042');
   if (phone.length !== 10) fail('Enter the 10-digit mobile number you gave the hospital');
-  const mrn = `MRN-${n.padStart(4, '0')}`;
-  const rows = await sql`
-    SELECT p.id, p.clinic_id, p.phone, p.age, p.gender, p.blood_group, p.allergies, c.name AS clinic_name, o.name AS org_name
-    FROM patients p LEFT JOIN clinics c ON c.id = p.clinic_id LEFT JOIN organizations o ON o.owner_id = c.owner_id
-    WHERE p.mrn = ${mrn} AND p.deleted_at IS NULL LIMIT 300`;
+  const rows = await recordsByMrn(mrnRaw);
   const mine = rows.filter(r => digits(maybeDecrypt(r.phone as string | null) ?? '').endsWith(phone));
   if (!mine.length) fail('No hospital record has that MRN and mobile number. Check the number on your card, or ask the hospital which mobile number they have.');
   for (const r of mine) {
@@ -412,14 +429,10 @@ router.post('/partner/resubmit', requireAuth, handle(async (req, res) => {
 const MRN_MASK = (e: string) => e.replace(/^(.)(.*)(.@.*)$/, (_m, a: string, mid: string, b: string) => `${a}${'•'.repeat(Math.min(6, mid.length))}${b}`);
 router.post('/mrn-login', handle(async (req, res) => {
   const b = req.body ?? {};
-  const rawMrn = str(b.mrn, 20).toUpperCase().replace(/\s+/g, '');
-  const n = digits(rawMrn);
-  if (!n || n.length > 7) fail('Enter the number on your MRN, e.g. 0042');
-  const mrn = `MRN-${n.padStart(4, '0')}`;
   const who = str(b.who, 160).toLowerCase();
   if (who.length < 2) fail('Enter your last name, phone number or email');
   const whoDigits = digits(who);
-  const rows = await sql`SELECT id, name, phone, email FROM patients WHERE mrn = ${mrn} AND deleted_at IS NULL LIMIT 300`;
+  const rows = await recordsByMrn(str(b.mrn, 30));
   const matched = rows.filter(r => {
     if (who.includes('@')) return String(r.email ?? '').toLowerCase() === who;
     if (whoDigits.length >= 10) return digits(maybeDecrypt(r.phone as string | null) ?? '').endsWith(whoDigits.slice(-10));
