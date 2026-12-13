@@ -554,6 +554,8 @@ partnerSide.post('/setup', wrap(async (req, res) => {
     const cert = doc as Exclude<typeof doc, { error: string }>;
     await recordCertificate(me, await storeCertificate(cert), cert);
     licenceAdded = true;
+    // Verification had failed: a corrected licence goes back for review.
+    await sql`UPDATE users SET approval_status = 'pending', rejection_reason = NULL WHERE id = ${me} AND approval_status = 'rejected'`;
   }
   if (licenceAdded || licenceNo) {
     const [p] = await sql`SELECT p.name, p.contact_name, p.phone, p.address, p.city, p.pincode, p.licence_no, u.email FROM partners p JOIN users u ON u.id = p.user_id WHERE p.user_id = ${me}`;

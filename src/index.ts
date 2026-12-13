@@ -254,12 +254,8 @@ app.post('/auth/google', async (req, res) => {
   if (existing) {
     // ✅ Check approval status - only approved clinic_admin users can login via Google
     const approvalStatus = existing.approval_status as string;
-    if (existing.role === 'clinic_admin' && approvalStatus !== 'approved') {
-      if (approvalStatus === 'pending') {
-        res.status(403).json({ error: 'Your account is pending approval. You will receive an email once approved.' });
-      } else if (approvalStatus === 'rejected') {
-        res.status(403).json({ error: 'Your account was rejected. Please contact support or reapply with corrected information.' });
-      }
+    if (approvalStatus === 'suspended') {
+      res.status(403).json({ error: 'Your account has been blocked. Please contact support at support@vyasaa.com.' });
       return;
     }
 
@@ -270,6 +266,8 @@ app.post('/auth/google', async (req, res) => {
       role: existing.role as string,
       clinicId: (existing.clinic_id as string) ?? '',
       name: existing.name as string,
+      // A doctor not approved (yet) reaches only their application (see why, fix it, apply again).
+      ...(['clinic_admin', 'doctor'].includes(String(existing.role)) && approvalStatus !== 'approved' ? { approvalStatus } : {}),
     };
     const accessToken = jwt.sign(p, process.env.JWT_SECRET!, { expiresIn: '15m' });
     const refreshToken = uuidv4();

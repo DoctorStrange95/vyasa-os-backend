@@ -30,6 +30,10 @@ declare global {
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
 // '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
 const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push'];
+// A doctor whose registration is waiting or was not accepted reaches only their
+// application: see why, fix the details, send a certificate, apply again.
+const DOCTOR_ROLES_NEEDING_APPROVAL = ['clinic_admin', 'doctor'];
+const APPLICATION_PATHS = ['/auth/me', '/auth/registration-certificate', '/auth/reapply', '/auth/logout', '/notifications'];
 
 // "Last seen" for the command centre — written at most every 5 minutes per person.
 const seenAt = new Map<number, number>();
@@ -64,6 +68,11 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     const url = `${req.baseUrl || ''}${req.path || ''}`;
     if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => url === p || url.startsWith(`${p}/`))) {
       res.status(403).json({ error: 'Not available for this account' });
+      return;
+    }
+    if (DOCTOR_ROLES_NEEDING_APPROVAL.includes(payload.role) && (payload.approvalStatus === 'pending' || payload.approvalStatus === 'rejected')
+        && !APPLICATION_PATHS.some(p => url === p || url.startsWith(`${p}/`))) {
+      res.status(403).json({ error: 'Your registration is being checked', approvalStatus: payload.approvalStatus });
       return;
     }
     if (payload.actorLevel === 'staff' && managerOnly(req.method, url)) {

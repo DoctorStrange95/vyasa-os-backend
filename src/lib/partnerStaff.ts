@@ -47,6 +47,7 @@ export async function actorLevel(actorId: number, partnerUserId: number): Promis
 // ─── What staff may not do ───────────────────────────────────────────────────
 const MANAGER_ONLY: [string, RegExp][] = [
   ['PATCH', /^\/portal\/partner$/],                              // shop profile, licence, lab test prices
+  ['POST', /^\/portal\/partner\/resubmit$/],                     // sending the licence for review again
   ['POST', /^\/portal\/partner-links\/setup$/],                  // password & licence
   ['POST', /^\/portal\/partner-links\/ask$/],                    // asking a doctor to work together
   ['POST', /^\/portal\/partner-links\/[^/]+\/(accept|decline)$/],

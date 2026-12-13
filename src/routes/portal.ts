@@ -385,6 +385,24 @@ router.post('/claim-record', requireAuth, handle(async (req, res) => {
   res.json(await claimRecords(me, profile.id as string, str(b.mrn, 20), str(b.phone, 20)));
 }));
 
+/** A pharmacy / lab whose verification failed fixes its licence and sends it for review again. */
+router.post('/partner/resubmit', requireAuth, handle(async (req, res) => {
+  const { userId, role } = req.user!;
+  if (role !== 'pharmacy' && role !== 'lab') { res.status(403).json({ error: 'For pharmacies and labs' }); return; }
+  const [p] = await sql`SELECT p.name, p.licence_no, p.nabl_no, u.approval_status FROM partners p JOIN users u ON u.id = p.user_id WHERE p.user_id = ${userId}`;
+  if (!p) fail('Shop not found');
+  if (p.approval_status !== 'rejected') { res.json({ ok: true, approvalStatus: p.approval_status }); return; }
+  if (!p.licence_no && !p.nabl_no) fail('Add your licence number first');
+  const [doc] = await sql`SELECT 1 AS x FROM doctor_documents WHERE user_id = ${userId} AND kind = 'registration' LIMIT 1`;
+  if (!doc) fail('Upload your licence first');
+  await sql`UPDATE users SET approval_status = 'pending', rejection_reason = NULL WHERE id = ${userId}`;
+  const admins = await sql`SELECT id FROM users WHERE role = 'superadmin'`;
+  for (const a of admins) {
+    await sql`INSERT INTO notifications (user_id, type, title, message, link) VALUES (${a.id}, 'approval', 'Applied again', ${`${p.name} corrected its licence and applied again.`}, '/crm/approvals')`.catch(() => {});
+  }
+  res.json({ ok: true, approvalStatus: 'pending' });
+}));
+
 // ─── POST /portal/mrn-login — sign in with the MRN from the hospital card ────
 // The patient gives the MRN number and one more detail on the hospital's
 // record: last name, phone or email. A health record is private, so that
@@ -534,9 +552,10 @@ router.post('/reset-password', handle(async (req, res) => {
 // ─── Signed-in account ───────────────────────────────────────────────────────
 router.get('/me', requireAuth, handle(async (req, res) => {
   const { userId, role } = req.user!;
-  const [u] = await sql`SELECT id, name, email, role, phone, approval_status, password_set FROM users WHERE id = ${userId}`;
+  const [u] = await sql`SELECT id, name, email, role, phone, approval_status, password_set, rejection_reason FROM users WHERE id = ${userId}`;
   if (!u) { res.status(404).json({ error: 'Account not found' }); return; }
   const account = { id: u.id, name: u.name, email: u.email, role: u.role, phone: u.phone ?? '', approvalStatus: u.approval_status,
+    rejectionReason: u.approval_status === 'rejected' ? (u.rejection_reason ?? '') : '',
     // Opened from a doctor's login link: no password chosen yet.
     passwordSet: u.password_set !== false };
   if (role === 'patient') {

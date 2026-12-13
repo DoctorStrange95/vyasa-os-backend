@@ -298,21 +298,15 @@ router.post('/login', async (req: Request, res: Response) => {
     res.status(403).json({ error: 'Your account has been blocked. Please contact support at support@vyasaa.com.' });
     return;
   }
-  if (user.role === 'clinic_admin' && approvalStatus !== 'approved') {
-    if (approvalStatus === 'pending') {
-      res.status(403).json({ error: 'Your account is pending approval. You will receive an email once approved.' });
-    } else if (approvalStatus === 'rejected') {
-      res.status(403).json({ error: 'Your account was rejected. Please contact support or reapply with corrected information.' });
-    }
-    return;
-  }
-
+  // A doctor waiting for approval, or not accepted yet, signs in to their
+  // application only (see why, fix it, apply again) — the token says so.
   const payload: AuthPayload = {
     userId: user.id as number,
     email: user.email as string,
     role: user.role as string,
     clinicId: (user.clinic_id as string) ?? '',
     name: user.name as string,
+    ...(['clinic_admin', 'doctor'].includes(String(user.role)) && approvalStatus !== 'approved' ? { approvalStatus } : {}),
   };
 
   const { accessToken, refreshToken } = makeTokens(payload);
@@ -340,11 +334,11 @@ router.post('/refresh', async (req: Request, res: Response) => {
   }
 
   const [row] = await sql`
-    SELECT rt.user_id, rt.expires_at, rt.actor_id, rt.actor_name, u.name, u.email, u.role, u.clinic_id, u.specialty, u.degrees
+    SELECT rt.user_id, rt.expires_at, rt.actor_id, rt.actor_name, u.name, u.email, u.role, u.clinic_id, u.specialty, u.degrees, u.approval_status
     FROM refresh_tokens rt
     JOIN users u ON u.id = rt.user_id
     WHERE rt.token = ${refreshToken} AND rt.expires_at > NOW()
-      AND COALESCE(u.approval_status, '') NOT IN ('suspended', 'rejected')
+      AND COALESCE(u.approval_status, '') NOT IN ('suspended', 'deleted')
   `;
   if (!row) {
     res.status(401).json({ error: 'Invalid or expired refresh token' });
@@ -357,6 +351,8 @@ router.post('/refresh', async (req: Request, res: Response) => {
     role: row.role as string,
     clinicId: (row.clinic_id as string) ?? '',
     name: row.name as string,
+    // A doctor not approved (yet) keeps only their application screens; partners keep working as unverified.
+    ...(['clinic_admin', 'doctor'].includes(String(row.role)) && row.approval_status && row.approval_status !== 'approved' ? { approvalStatus: String(row.approval_status) } : {}),
   };
   // Opened from a clinic account: still allowed in, and at what level (it may have changed).
   // A clinic pharmacy / lab session without a person behind it (from before this check) ends.
@@ -424,6 +420,34 @@ router.post('/consent', requireAuth, async (req: Request, res: Response) => {
   res.json({ ok: true, consentGivenAt: new Date().toISOString() });
 });
 
+// ─── Apply again after a rejection (or correct a waiting application) ───────
+router.post('/reapply', requireAuth, async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const [u] = await sql`SELECT id, name, email, role, approval_status FROM users WHERE id = ${me}`;
+  if (!u || !['clinic_admin', 'doctor'].includes(String(u.role))) { res.status(403).json({ error: 'Not for this account' }); return; }
+  if (!['rejected', 'pending'].includes(String(u.approval_status))) { res.status(409).json({ error: 'Your account is already approved' }); return; }
+  const name = str(b.name, 120);
+  const licence = str(b.licenseNumber, 40);
+  if (name.length < 2) { res.status(400).json({ error: 'Enter your name as on the registration certificate' }); return; }
+  if (!licence) { res.status(400).json({ error: 'Enter your registration number' }); return; }
+  const [cert] = await sql`SELECT 1 AS x FROM doctor_documents WHERE user_id = ${me} AND kind = 'registration' LIMIT 1`;
+  if (!cert) { res.status(400).json({ error: 'Upload your registration certificate first' }); return; }
+  await sql`
+    UPDATE users SET name = ${name}, license_number = ${licence}, medical_council = ${str(b.medicalCouncil, 120) || null},
+      reg_state = ${str(b.regState, 80) || null}, degrees = ${str(b.degrees, 200) || null}, specialty = ${str(b.specialty, 120) || null},
+      phone = COALESCE(NULLIF(${str(b.phone, 20)}, ''), phone),
+      approval_status = 'pending', rejection_reason = NULL, created_at = NOW()
+    WHERE id = ${me}`;
+  // Back in the super admin's Approvals, with a bell note.
+  const admins = await sql`SELECT id FROM users WHERE role = 'superadmin'`;
+  for (const a of admins) {
+    await sql`INSERT INTO notifications (user_id, type, title, message, link) VALUES (${a.id}, 'approval', 'Applied again', ${`${name} corrected their registration and applied again.`}, '/crm/approvals')`.catch(() => {});
+  }
+  res.json({ ok: true, approvalStatus: 'pending' });
+});
+
 // ─── Me ──────────────────────────────────────────────────────────────────────
 
 router.get('/me', requireAuth, async (req: Request, res: Response) => {
@@ -431,6 +455,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     SELECT u.id, u.name, u.email, u.role, u.specialty, u.degrees, u.phone, u.department,
            COALESCE(u.reg_number, u.license_number) AS reg_number,
            u.clinic_id, u.approval_status AS "approvalStatus", (u.password_set IS NOT FALSE) AS "passwordSet",
+           u.rejection_reason AS "rejectionReason", u.medical_council AS "medicalCouncil", u.license_number AS "licenseNumber", u.reg_state AS "regState",
            ps.doctor_name, ps.degrees AS pad_degrees, ps.specialty AS pad_specialty,
            COALESCE(ps.reg_number, u.license_number) AS pad_reg,
            ps.address, ps.phone AS pad_phone, ps.timings, ps.clinic_name, ps.footer_note,
