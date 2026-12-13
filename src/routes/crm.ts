@@ -43,7 +43,7 @@ export interface Person {
 export async function loadPeople(): Promise<Person[]> {
   const rows = await sql`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.city, u.state, u.specialty, u.approval_status, u.created_at, u.approved_at,
-      ls.last_login, ls.logins, COALESCE(pa.name, CASE WHEN u.role = 'clinic_manager' THEN og.name END) AS business, pa.city AS business_city,
+      ls.last_login, ls.logins, COALESCE(pa.name, og.name) AS business, pa.city AS business_city,
       (SELECT COUNT(*)::int FROM booking_requests b WHERE b.account_id = u.id)
         + (SELECT COUNT(*)::int FROM care_requests c WHERE c.account_id = u.id) AS patient_bookings,
       (SELECT COUNT(*)::int FROM partner_orders o WHERE o.account_id = u.id) AS patient_orders,

@@ -6,6 +6,17 @@ import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
 
+/**
+ * Allergies are a list. Accept "Penicillin, Sulfa" or a stored text value too — one oddly saved
+ * patient must never break the whole hospital's patient list.
+ */
+export function allergyList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(x => String(x).trim()).filter(Boolean);
+  if (typeof v !== 'string' || !v.trim()) return [];
+  try { const parsed: unknown = JSON.parse(v); if (Array.isArray(parsed) || typeof parsed === 'string') return allergyList(parsed); } catch { /* plain text */ }
+  return v.split(/[,;\n]/).map(x => x.trim()).filter(Boolean);
+}
+
 const router = Router();
 router.use(requireAuth);
 
@@ -27,7 +38,7 @@ function mapPatient(p: Record<string, unknown>): Record<string, unknown> {
     admitDate: p.admit_date,
     dischargeDate: p.discharge_date,
     diagnosis: maybeDecrypt(p.diagnosis as string),
-    allergies: typeof p.allergies === 'string' ? JSON.parse(p.allergies) : (p.allergies ?? []),
+    allergies: allergyList(p.allergies),
     insurance: p.insurance,
     attendingDoctor: p.attending_doctor,
     attendingDoctorId: p.attending_doctor_id,
@@ -151,7 +162,7 @@ router.post('/', async (req: Request, res: Response) => {
       ${encPhone}, ${d.email ?? null}, ${d.bloodGroup ?? null},
       ${d.status ?? 'OPD'}, ${d.priority ?? 'Stable'}, ${d.ward ?? null}, ${d.bed ?? null},
       ${d.admitDate ?? null}, ${d.dischargeDate ?? null}, ${encDiagnosis},
-      ${JSON.stringify(d.allergies ?? [])},
+      ${JSON.stringify(allergyList(d.allergies))},
       ${d.insurance ?? null}, ${d.attendingDoctor ?? null}, ${d.attendingDoctorId ?? null},
       ${d.assignedNurseId ?? null}, ${d.assignedNurseName ?? null},
       ${d.deathDate ?? null}, ${d.deathCause ?? null}, ${d.referredHospital ?? null},
@@ -228,7 +239,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       admit_date = COALESCE(${d.admitDate ?? null}, admit_date),
       discharge_date = COALESCE(${d.dischargeDate ?? null}, discharge_date),
       diagnosis = COALESCE(${encDiagnosis}, diagnosis),
-      allergies = COALESCE(${d.allergies ? JSON.stringify(d.allergies) : null}::jsonb, allergies),
+      allergies = COALESCE(${d.allergies != null ? JSON.stringify(allergyList(d.allergies)) : null}::jsonb, allergies),
       insurance = COALESCE(${d.insurance ?? null}, insurance),
       attending_doctor = COALESCE(${d.attendingDoctor ?? null}, attending_doctor),
       attending_doctor_id = COALESCE(${Number.isInteger(Number(d.attendingDoctorId)) && Number(d.attendingDoctorId) > 0 ? Number(d.attendingDoctorId) : null}, attending_doctor_id),

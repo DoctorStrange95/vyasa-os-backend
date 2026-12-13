@@ -40,8 +40,18 @@ async function loadApplicants() {
            pa.id AS added_by_id, pa.name AS added_by_name, pa.role AS added_by_role,
            (SELECT json_agg(json_build_object('id', cp.user_id, 'kind', cp.kind, 'name', cp.name, 'status', cu.approval_status) ORDER BY cp.kind)
               FROM partners cp JOIN users cu ON cu.id = cp.user_id
-              WHERE cp.clinic_id IS NOT NULL AND cp.clinic_id IN (SELECT doctor_clinics(u.id))) AS clinic_partners
+              WHERE cp.clinic_id IS NOT NULL AND cp.clinic_id IN (SELECT doctor_clinics(u.id))) AS clinic_partners,
+           -- The hospital / clinic organisation this person belongs to (its admin is the parent profile).
+           og.id AS org_id, og.name AS org_name, og.type AS org_type,
+           (SELECT m.id FROM users m WHERE m.org_id = u.org_id AND m.role = 'clinic_manager' AND m.approval_status <> 'deleted' ORDER BY m.id LIMIT 1) AS org_admin_id,
+           CASE WHEN u.role = 'clinic_manager' AND u.org_id IS NOT NULL THEN
+             (SELECT json_agg(json_build_object('id', d.id, 'name', d.name, 'reg', COALESCE(NULLIF(d.license_number, ''), d.reg_number),
+                                                'specialty', d.specialty, 'status', d.approval_status) ORDER BY d.name)
+                FROM org_members om JOIN users d ON d.id = om.user_id
+                WHERE om.org_id = u.org_id AND d.id <> u.id AND d.role IN ('doctor', 'clinic_admin') AND d.approval_status <> 'deleted')
+           END AS org_doctors
     FROM users u
+    LEFT JOIN organizations og ON og.id = u.org_id
     LEFT JOIN partners pt ON pt.user_id = u.id
     LEFT JOIN clinics pc ON pc.id = pt.clinic_id
     LEFT JOIN users po ON po.id = pc.owner_id
@@ -64,7 +74,13 @@ function toApi(r: Row, sameReg: Map<string, Row[]>) {
     city: r.city ?? '', state: r.state ?? '', clinicName: r.clinic_name ?? '',
     joinedAt: r.created_at, approvedAt: r.approved_at, rejectedAt: r.rejected_at,
     lastLogin: r.last_login, logins: Number(r.logins) || 0, emails: Number(r.emails) || 0, proofAskedAt: r.proof_asked_at,
-    sameRegAs: twins.map(x => ({ id: Number(x.id), name: x.name ?? '' })),
+    sameRegAs: twins.map(x => ({ id: Number(x.id), name: x.name ?? '', status: x.approval_status ?? '' })),
+    // Belongs to a hospital / clinic: the parent profile (its admin) and, for the admin, its doctors.
+    hospital: r.org_id ? {
+      id: String(r.org_id), name: r.org_name ?? '', type: r.org_type === 'clinic' ? 'clinic' : 'hospital',
+      adminId: r.org_admin_id ? Number(r.org_admin_id) : null, isAdmin: r.role === 'clinic_manager',
+      doctors: Array.isArray(r.org_doctors) ? r.org_doctors.map((d: Row) => ({ id: Number(d.id), name: d.name ?? '', reg: d.reg ?? '', specialty: d.specialty ?? '', status: d.status ?? '' })) : [],
+    } : null,
     certificateAt: r.cert_at ?? null,
     clinicDecides: !!r.clinic_decides, joiningClinic: r.joining_clinic ?? '', invitedByName: r.invited_by_name ?? '',
     partner: r.partner_kind ? {
