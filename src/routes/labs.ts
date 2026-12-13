@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { alertWard } from '../lib/wardAlerts';
 
 const router = Router();
 router.use(requireAuth);
@@ -49,6 +50,10 @@ router.post('/', async (req: Request, res: Response) => {
     ON CONFLICT (id) DO NOTHING
     RETURNING id
   `;
+  // A new test for an admitted patient pops up in the hospital's lab — not values typed straight into the ward lab chart.
+  if (row && panel !== 'Ward chart' && (status ?? 'ordered') === 'ordered') {
+    void alertWard('lab', patientId, `${testName}${urgency && urgency !== 'routine' ? ` (${urgency})` : ''}`, orderedBy ?? req.user!.name);
+  }
   res.json({ ok: true, created: !!row });
 });
 

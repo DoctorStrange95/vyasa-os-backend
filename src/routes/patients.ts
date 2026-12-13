@@ -211,6 +211,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       allergies = COALESCE(${d.allergies ? JSON.stringify(d.allergies) : null}::jsonb, allergies),
       insurance = COALESCE(${d.insurance ?? null}, insurance),
       attending_doctor = COALESCE(${d.attendingDoctor ?? null}, attending_doctor),
+      attending_doctor_id = COALESCE(${Number.isInteger(Number(d.attendingDoctorId)) && Number(d.attendingDoctorId) > 0 ? Number(d.attendingDoctorId) : null}, attending_doctor_id),
       assigned_nurse_id = COALESCE(${d.assignedNurseId ?? null}, assigned_nurse_id),
       assigned_nurse_name = COALESCE(${d.assignedNurseName ?? null}, assigned_nurse_name),
       death_date = COALESCE(${d.deathDate ?? null}, death_date),

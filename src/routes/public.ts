@@ -409,6 +409,53 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
 }
 
 // ─── GET /public/doctors/featured — homepage carousel ─────────────────────────
+/**
+ * A clinic's / hospital's own booking page (app.vyasaa.com/book/:clinicId):
+ * its details, every doctor there that patients can find, and its pharmacy and
+ * lab when they take orders from patients.
+ */
+router.get('/clinic/:id', async (req: Request, res: Response) => {
+  try {
+    const [c] = await sql`
+      SELECT c.id, c.name, c.address, c.city, c.state, c.pincode, c.phone, c.schedule, c.fee, c.lat, c.lng,
+             o.name AS org_name, o.type AS org_type
+      FROM clinics c LEFT JOIN organizations o ON o.owner_id = c.owner_id
+      WHERE c.id = ${String(req.params.id)} AND c.public_enabled IS NOT false`;
+    if (!c) { res.status(404).json({ error: 'This booking page is not available' }); return; }
+    const doctors = await sql`
+      SELECT u.id, u.name, u.specialty, u.degrees, u.years_experience, u.consultation_fee, u.tele_fee, u.profile_slug,
+             CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url,
+             CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v,
+             u.accepting_patients, u.remote_phone, u.remote_video, p.doctor_name
+      FROM users u LEFT JOIN pad_settings p ON p.user_id = u.id
+      WHERE u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
+        AND u.public_profile_enabled = true AND u.show_in_directory IS NOT false AND u.profile_slug IS NOT NULL
+        AND ${String(c.id)} IN (SELECT doctor_clinics(u.id))
+      ORDER BY u.accepting_patients DESC NULLS LAST, LOWER(u.specialty), LOWER(u.name)`;
+    const shops = await sql`
+      SELECT p.user_id, p.kind, p.name, p.home_service, p.hours FROM partners p JOIN users u ON u.id = p.user_id
+      WHERE p.clinic_id = ${String(c.id)} AND p.patient_orders IS NOT FALSE AND u.approval_status IN ('approved', 'pending')`;
+    const open = Array.isArray(c.schedule) && (c.schedule as { open?: boolean }[]).some(d => d.open);
+    res.json({
+      id: c.id, name: c.org_name || c.name, branch: c.org_name && c.org_name !== c.name ? c.name : '', type: c.org_type ?? 'clinic',
+      address: [c.address, c.city, c.state, c.pincode].filter(Boolean).join(', '), phone: c.phone ?? '',
+      schedule: Array.isArray(c.schedule) ? c.schedule : [], fee: c.fee == null ? null : Number(c.fee),
+      map: c.lat != null && c.lng != null ? `https://www.google.com/maps/search/?api=1&query=${c.lat},${c.lng}` : '',
+      doctors: doctors.map(r => {
+        const booking = r.accepting_patients !== false;
+        return {
+          id: Number(r.id), name: r.doctor_name || r.name, specialty: r.specialty || '', qualification: r.degrees || '',
+          experience: Number(r.years_experience) || 0, slug: r.profile_slug, photo: photoUrl(req, r),
+          fee: r.consultation_fee == null ? (c.fee == null ? null : Number(c.fee)) : Number(r.consultation_fee),
+          teleFee: r.tele_fee == null ? null : Number(r.tele_fee),
+          inClinic: booking && open, phone: booking && r.remote_phone !== false, video: booking && r.remote_video !== false,
+        };
+      }),
+      shops: shops.map(p => ({ kind: p.kind, name: p.name, homeService: !!p.home_service, hours: p.hours ?? '' })),
+    });
+  } catch (e) { console.error('[public clinic]', e); res.status(500).json({ error: 'Could not load' }); }
+});
+
 router.get('/doctors/featured', async (req: Request, res: Response) => {
   try {
     // (Written out in one query: the Neon driver can't nest sql`` fragments —

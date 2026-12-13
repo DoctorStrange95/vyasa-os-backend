@@ -38,7 +38,7 @@ router.get('/', async (req: Request, res: Response) => {
     const clinics = ids.length ? await sql`
       SELECT id, name, address, city, state, pincode, phone, (lat IS NOT NULL) AS pinned FROM clinics WHERE id = ANY(${ids}::text[]) ORDER BY created_at ASC` : [];
     const partners = ids.length ? await sql`
-      SELECT p.user_id, p.kind, p.name, p.clinic_id, p.licence_no, p.nabl_no, p.hours, p.home_service, u.approval_status, u.rejection_reason,
+      SELECT p.user_id, p.kind, p.name, p.clinic_id, p.licence_no, p.nabl_no, p.hours, p.home_service, p.patient_orders, u.approval_status, u.rejection_reason,
         (SELECT COUNT(*)::int FROM partner_orders o WHERE o.partner_id = p.user_id AND o.status = 'sent') AS waiting
       FROM partners p JOIN users u ON u.id = p.user_id WHERE p.clinic_id = ANY(${ids}::text[])` : [];
     const canAdd = new Set(await clinicsICanAddTo(me, req.user!.role));
@@ -49,7 +49,7 @@ router.get('/', async (req: Request, res: Response) => {
       partners: partners
         .filter(p => USE_ROLES[p.kind as 'pharmacy' | 'lab']?.includes(req.user!.role))
         .map(p => ({ id: Number(p.user_id), kind: p.kind, name: p.name, clinicId: p.clinic_id, licence: p.licence_no ?? '', nabl: p.nabl_no ?? '', hours: p.hours ?? '',
-          homeService: !!p.home_service, status: p.approval_status, rejectionReason: p.rejection_reason ?? '', waiting: Number(p.waiting) || 0 })),
+          homeService: !!p.home_service, patientOrders: p.patient_orders !== false, canManage: canAdd.has(String(p.clinic_id)), status: p.approval_status, rejectionReason: p.rejection_reason ?? '', waiting: Number(p.waiting) || 0 })),
     });
   } catch (e) { console.error('[clinic partners]', e); res.status(500).json({ error: 'Could not load' }); }
 });
@@ -95,10 +95,10 @@ router.post('/', async (req: Request, res: Response) => {
       VALUES (${partner.name}, ${email}, ${hash}, ${kind}, ${partner.phone}, ${partner.city}, ${partner.state}, ${partner.licence_no ?? partner.nabl_no}, 'pending', false, false, false)
       RETURNING id`;
     await sql`
-      INSERT INTO partners (user_id, kind, name, contact_name, licence_no, nabl_no, gstin, phone, address, city, state, pincode, lat, lng, hours, home_service, radius_km, tests, clinic_id, added_by)
+      INSERT INTO partners (user_id, kind, name, contact_name, licence_no, nabl_no, gstin, phone, address, city, state, pincode, lat, lng, hours, home_service, radius_km, tests, clinic_id, added_by, patient_orders)
       VALUES (${u.id}, ${kind}, ${partner.name}, ${partner.contact_name}, ${partner.licence_no}, ${partner.nabl_no}, ${partner.gstin},
               ${partner.phone}, ${partner.address}, ${partner.city}, ${partner.state}, ${partner.pincode}, ${partner.lat}, ${partner.lng},
-              ${partner.hours}, ${partner.home_service}, ${partner.radius_km}, '[]'::jsonb, ${clinicId}, ${me})`;
+              ${partner.hours}, ${partner.home_service}, ${partner.radius_km}, '[]'::jsonb, ${clinicId}, ${me}, false)`;
     await recordCertificate(Number(u.id), docKey, doc);
     // Linked with the clinic's owner (and whoever opened it, if a doctor) at once — no request to accept.
     await sql`
@@ -141,6 +141,20 @@ router.delete('/:id', async (req: Request, res: Response) => {
     setBlocked(Number(p.user_id), true);
     res.json({ ok: true });
   } catch (e) { console.error('[clinic partner delete]', e); res.status(500).json({ error: 'Could not delete it' }); }
+});
+
+/** The clinic admin decides whether its own pharmacy / lab takes orders from patients (nearby search, uploads, test bookings). */
+router.post('/:id/patient-orders', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  const on = req.body?.on === true;
+  try {
+    const [p] = await sql`SELECT user_id, clinic_id, name FROM partners WHERE user_id = ${Number(req.params.id)} AND clinic_id IS NOT NULL`;
+    if (!p || !(await clinicsICanAddTo(me, req.user!.role)).includes(String(p.clinic_id))) {
+      res.status(403).json({ error: 'Only the clinic owner or its admin can change this' }); return;
+    }
+    await sql`UPDATE partners SET patient_orders = ${on}, updated_at = NOW() WHERE user_id = ${p.user_id}`;
+    res.json({ ok: true, patientOrders: on });
+  } catch (e) { console.error('[clinic partner patient orders]', e); res.status(500).json({ error: 'Could not change it' }); }
 });
 
 /** Switch into the clinic pharmacy / lab (a normal pharmacy/lab session). */

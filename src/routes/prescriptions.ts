@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { ensurePatient, type PatientSnapshot } from '../lib/ensurePatient';
+import { alertWard } from '../lib/wardAlerts';
 
 const router = Router();
 router.use(requireAuth);
@@ -20,7 +21,7 @@ router.post('/', async (req: Request, res: Response) => {
 
   for (const rx of items) {
     const { id, patientId, visitId, drug, dose, route: rxRoute, frequency,
-            duration, instructions, status, time, prescribedBy } = rx as Record<string, string>;
+            duration, instructions, status, time, prescribedBy, replaces } = rx as Record<string, string>;
 
     if (!id || !patientId || !drug) { skipped.push({ id, reason: 'id, patientId and drug are required' }); continue; }
     await ensurePatient((rx as { patient?: PatientSnapshot }).patient, clinicId, doctorId, req.user!.name);
@@ -28,18 +29,22 @@ router.post('/', async (req: Request, res: Response) => {
     const [row] = await sql`
       INSERT INTO prescriptions
         (id, patient_id, visit_id, clinic_id, doctor_id, doctor_name,
-         drug, dose, route, frequency, duration, instructions, status, prescribed_at)
+         drug, dose, route, frequency, duration, instructions, status, prescribed_at, replaces)
       VALUES
         (${id}, ${patientId}, ${visitId ?? null}, ${clinicId}, ${doctorId},
          ${prescribedBy ?? null}, ${drug}, ${dose ?? ''}, ${rxRoute ?? ''},
          ${frequency ?? ''}, ${duration ?? ''}, ${instructions ?? null},
-         ${status ?? 'active'}, ${time ?? new Date().toISOString()})
+         ${status ?? 'active'}, ${time ?? new Date().toISOString()}, ${replaces ?? null})
       ON CONFLICT (id) DO UPDATE SET
         status       = EXCLUDED.status,
         instructions = EXCLUDED.instructions
-      RETURNING *
+      RETURNING *, (xmax = 0) AS inserted
     `;
     saved.push(row);
+    // A new medicine for an admitted patient pops up in the hospital's pharmacy.
+    if (row?.inserted && (row.status ?? 'active') === 'active') {
+      void alertWard('pharmacy', patientId, [drug, dose, rxRoute, frequency].filter(Boolean).join(' '), prescribedBy ?? req.user!.name);
+    }
   }
 
   // Say what was not saved instead of reporting success for everything.
@@ -72,6 +77,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
     prescribedBy: r.doctor_name,
     time: r.prescribed_at,
     status: r.status,
+    statusNote: r.status_note ?? '', statusBy: r.status_by ?? '', statusAt: r.status_at ?? null, replaces: r.replaces ?? null,
   })));
 });
 
@@ -89,12 +95,20 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
 
 // ─── Update prescription status ───────────────────────────────────────────────
 
+// The medicine chart: a doctor holds, resumes or stops an order (with a reason);
+// a dose change stops the old order and starts a new one that points back to it.
+const RX_STATUSES = ['active', 'held', 'discontinued', 'completed'];
 router.patch('/:id/status', async (req: Request, res: Response) => {
   const { status } = req.body as { status: string };
-  await sql`
-    UPDATE prescriptions SET status = ${status}
-    WHERE id = ${req.params.id} AND clinic_id = ${req.user!.clinicId}
-  `;
+  if (!RX_STATUSES.includes(status)) return res.status(400).json({ error: 'Unknown status' });
+  if (!['doctor', 'clinic_admin'].includes(req.user!.role)) return res.status(403).json({ error: 'Only a doctor can change a medicine order' });
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
+  const rows = await sql`
+    UPDATE prescriptions SET status = ${status}, status_note = ${note || null}, status_by = ${req.user!.name}, status_at = NOW()
+    WHERE id = ${req.params.id}
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
+    RETURNING id`;
+  if (!rows.length) return res.status(404).json({ error: 'Order not found' });
   res.json({ ok: true });
 });
 

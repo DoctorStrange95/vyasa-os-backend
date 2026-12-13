@@ -5,6 +5,7 @@ import sql from '../db';
 import { requireAuth, setBlocked } from '../middleware/auth';
 import { ensureProfileSlug, resolveOrgId } from './org';
 import { auditFromReq } from '../lib/audit';
+import { loginFor, SetupError } from '../lib/orgSetup';
 
 // ─── My Team: the clinic's own CRM ───────────────────────────────────────────
 // For the doctor who owns a clinic (clinic_admin) and for clinic / hospital
@@ -49,6 +50,7 @@ async function teamRows(s: Scope, id: number | null = null) {
   const { start } = istToday();
   return sql`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.approval_status, u.last_seen_at, u.created_at, u.specialty, u.degrees,
+           u.show_in_directory, u.public_profile_enabled, u.accepting_patients, u.remote_phone, u.remote_video, u.profile_slug,
            u.clinic_id, c.name AS clinic_name, c.owner_id AS clinic_owner,
            (SELECT MAX(s.logged_in_at) FROM login_sessions s WHERE s.user_id = u.id) AS last_login,
            (SELECT COUNT(*)::int FROM visits v WHERE v.doctor_id = u.id AND v.created_at >= ${start}) AS consults,
@@ -73,6 +75,14 @@ const toMember = (r: Row, s: Scope) => ({
   specialty: r.specialty ?? '', degrees: r.degrees ?? '', clinicId: r.clinic_id ?? '', clinicName: r.clinic_name ?? '',
   lastSeen: r.last_seen_at ?? null, lastLogin: r.last_login ?? null, joinedAt: r.created_at,
   online: !!r.last_seen_at && Date.now() - new Date(r.last_seen_at).getTime() < 10 * 60_000,
+  // How patients can reach a doctor: listed in search, clinic bookings, phone and video consults.
+  consult: r.role === 'doctor' ? {
+    listed: r.show_in_directory !== false && r.public_profile_enabled !== false,
+    booking: r.accepting_patients !== false,
+    phone: r.remote_phone !== false,
+    video: r.remote_video !== false,
+    page: r.profile_slug ? `https://vyasaa.com/dr/${r.profile_slug}` : '',
+  } : null,
   today: { consults: Number(r.consults) || 0, rx: Number(r.rx) || 0, vitals: Number(r.vitals) || 0, registered: Number(r.registered) || 0, actions: Number(r.actions) || 0 },
   // Owners and managers are shown but not changed from here; nobody edits themselves.
   canManage: STAFF_ROLES.includes(r.role) && Number(r.clinic_owner) !== Number(r.id) && Number(r.id) !== s.me,
@@ -150,8 +160,34 @@ router.post('/:id/reset-password', async (req: Request, res: Response) => {
     await sql`UPDATE users SET password_hash = ${await bcrypt.hash(password, 10)}, password_set = false WHERE id = ${t.m.id}`; // asked to change it at sign-in
     await sql`DELETE FROM refresh_tokens WHERE user_id = ${t.m.id}`;
     auditFromReq(req, 'settings.update', 'user', String(t.m.id), { passwordReset: true });
-    res.json({ ok: true, tempPassword: password, email: t.m.email });
+    // Phone-only accounts have a placeholder email: they sign in with the mobile number.
+    res.json({ ok: true, tempPassword: password, email: /\.invalid$/i.test(String(t.m.email ?? '')) ? String((t.m as { phone?: string }).phone ?? t.m.email) : t.m.email });
   } catch (e) { console.error('[team reset]', e); res.status(500).json({ error: 'Could not reset the password' }); }
+});
+
+/** The admin turns on (or off) how patients can reach one of the hospital's doctors. The doctor can change these too. */
+router.patch('/:id/consult', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    if (t.m.role !== 'doctor') { res.status(400).json({ error: 'Only for doctors' }); return; }
+    const b = req.body ?? {};
+    const flag = (k: string, cur: boolean) => (typeof b[k] === 'boolean' ? b[k] as boolean : cur);
+    const c = t.m.consult!;
+    const next = { listed: flag('listed', c.listed), booking: flag('booking', c.booking), phone: flag('phone', c.phone), video: flag('video', c.video) };
+    await sql`
+      UPDATE users SET show_in_directory = ${next.listed}, public_profile_enabled = ${next.listed || next.booking},
+        accepting_patients = ${next.booking}, remote_phone = ${next.phone}, remote_video = ${next.video}
+      WHERE id = ${t.m.id}`;
+    if (next.listed || next.booking) await ensureProfileSlug(t.m.id);
+    const turnedOn = (['booking', 'phone', 'video'] as const).filter(k => next[k] && !c[k]);
+    if (turnedOn.length) {
+      const words = { booking: 'clinic bookings', phone: 'phone consults', video: 'video consults' };
+      await sql`INSERT INTO notifications (user_id, type, title, message, link)
+        VALUES (${t.m.id}, 'team', 'Patients can now reach you', ${`Your clinic turned on ${turnedOn.map(k => words[k]).join(', ')} for you. Set your fee and hours in My Profile.`}, '/app/profile')`;
+    }
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), { consult: next });
+    res.json({ ok: true, consult: { ...c, ...next } });
+  } catch (e) { console.error('[team consult]', e); res.status(500).json({ error: 'Could not save' }); }
 });
 
 /** Change role (staff roles only). They are signed out so the new role takes effect. */
@@ -188,29 +224,36 @@ router.delete('/:id', async (req: Request, res: Response) => {
   } catch (e) { console.error('[team remove]', e); res.status(500).json({ error: 'Could not remove them' }); }
 });
 
-/** Add someone directly: their account is ready, with a temporary password shown once. */
+/** Add someone directly: their account is ready, with a temporary password shown once.
+ *  They sign in with an email or a mobile number. A doctor is added with the
+ *  name and registration number from their certificate. */
 router.post('/', async (req: Request, res: Response) => {
   const b = req.body ?? {};
   const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
   let name = str(b.name, 120);
-  const email = str(b.email, 160).toLowerCase();
-  const phone = str(b.phone, 20);
   const role = str(b.role, 20);
-  if (name.length < 2) { res.status(400).json({ error: 'Enter their name' }); return; }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { res.status(400).json({ error: 'Enter a valid email — they sign in with it' }); return; }
+  const regNo = str(b.regNo, 40);
+  if (name.length < 2) { res.status(400).json({ error: role === 'doctor' ? 'Enter the doctor’s name as on the certificate' : 'Enter their name' }); return; }
   if (!STAFF_ROLES.includes(role)) { res.status(400).json({ error: 'Choose a role' }); return; }
+  if (role === 'doctor' && !regNo) { res.status(400).json({ error: 'Enter the registration number from the doctor’s certificate' }); return; }
   if (role === 'doctor' && !/^dr\.?\s/i.test(name)) name = `Dr. ${name}`;
   try {
     const s = await scopeOf(req);
     if (!s) { res.status(403).json({ error: 'Only the clinic owner or manager can add people' }); return; }
     const clinicId = s.clinicIds.includes(str(b.clinicId, 80)) ? str(b.clinicId, 80) : s.clinicIds[0];
     if (!clinicId) { res.status(400).json({ error: 'Add your clinic first (Settings → My Clinics)' }); return; }
-    const [taken] = await sql`SELECT id FROM users WHERE email = ${email}`;
-    if (taken) { res.status(409).json({ error: 'This email already has a Vyasa account. Send them an invite link instead, or use another email.' }); return; }
+    let login: { email: string; phone: string };
+    try { login = await loginFor(b.email, b.phone); }
+    catch (e) {
+      if (e instanceof SetupError) { res.status(e.status).json({ error: e.status === 409 ? `${e.message}. Send them your invite link instead, or use another email / number.` : e.message }); return; }
+      throw e;
+    }
     const password = randomBytes(6).toString('base64url');
     const [u] = await sql`
-      INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id, password_set)
-      VALUES (${name}, ${email}, ${await bcrypt.hash(password, 10)}, ${role}, ${phone}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null}, false)
+      INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id, password_set,
+                         license_number, medical_council, reg_state)
+      VALUES (${name}, ${login.email}, ${await bcrypt.hash(password, 10)}, ${role}, ${login.phone || str(b.phone, 20)}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null}, false,
+              ${role === 'doctor' ? regNo : null}, ${role === 'doctor' ? str(b.council, 120) || null : null}, ${role === 'doctor' ? str(b.regState, 80) || null : null})
       RETURNING id`;
     if (s.orgId) {
       await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${s.orgId}, ${u.id}, ${role}) ON CONFLICT (org_id, user_id) DO NOTHING`;
@@ -218,7 +261,8 @@ router.post('/', async (req: Request, res: Response) => {
     // A doctor gets a public page (vyasaa.com/dr/…) and shows in the doctor list with this clinic's name.
     if (role === 'doctor') await ensureProfileSlug(Number(u.id));
     auditFromReq(req, 'staff.create', 'user', String(u.id), { role, clinicId });
-    res.status(201).json({ id: Number(u.id), name, email, tempPassword: password });
+    const signInWith = login.email.endsWith('.invalid') ? login.phone : login.email;
+    res.status(201).json({ id: Number(u.id), name, email: signInWith, login: signInWith, tempPassword: password });
   } catch (e) { console.error('[team add]', e); res.status(500).json({ error: 'Could not add them' }); }
 });
 

@@ -381,8 +381,8 @@ export function bookingConfirmedPatientEmail(d: {
 // ─── Patient / pharmacy / lab accounts ───────────────────────────────────────
 
 /** A one-time code for sign-up or password reset. */
-export function emailCodeEmail(code: string, purpose: 'signup' | 'reset'): { subject: string; html: string } {
-  const what = purpose === 'reset' ? 'reset your Vyasa password' : 'create your Vyasa account';
+export function emailCodeEmail(code: string, purpose: 'signup' | 'reset' | 'login'): { subject: string; html: string } {
+  const what = purpose === 'reset' ? 'reset your Vyasa password' : purpose === 'login' ? 'sign in to Vyasa with your MRN' : 'create your Vyasa account';
   return {
     subject: `${code} is your Vyasa code`,
     html: layout('Your Vyasa code', `

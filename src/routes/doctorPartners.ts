@@ -73,6 +73,8 @@ function linkToApi(l: Row) {
     passwordSet: l.password_set !== false,
     // The clinic's own pharmacy / lab.
     ownClinic: !!l.own_clinic,
+    // Shared from the clinic / hospital this doctor works at (managed by its owner).
+    viaClinic: !!l.via_clinic,
     address: l.p_address ? [l.p_address, l.p_city].filter(Boolean).join(', ') : '', homeService: !!l.p_home,
     inviteLink: l.token && l.status === 'invited' ? `${APP}/partner-invite/${l.token}` : '',
     createdAt: l.created_at, linkedAt: l.linked_at ?? null,
@@ -107,13 +109,26 @@ async function ownerDoctor(req: Request): Promise<number> {
   return Number(u?.doc) || req.user!.userId;
 }
 
+/**
+ * A doctor's partners: their own links, plus the live links of the clinics /
+ * hospitals they work at (the owner's links — the hospital's own pharmacy and
+ * lab, and shops the hospital works with). One row per shop, own link first.
+ */
 async function linksOf(doc: number) {
   return sql`
-    SELECT l.*, u.approval_status AS partner_status, u.password_set, u.last_seen_at AS partner_seen,
-           p.name AS p_name, p.address AS p_address, p.city AS p_city, p.home_service AS p_home,
-           (p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int))) AS own_clinic
-    FROM doctor_partners l LEFT JOIN users u ON u.id = l.partner_id LEFT JOIN partners p ON p.user_id = l.partner_id
-    WHERE l.doctor_id = ${doc} AND l.status <> 'removed' ORDER BY (l.status = 'asked') DESC, own_clinic DESC, l.created_at DESC`;
+    SELECT * FROM (
+      SELECT DISTINCT ON (COALESCE(l.partner_id, -l.id))
+             l.*, u.approval_status AS partner_status, u.password_set, u.last_seen_at AS partner_seen,
+             p.name AS p_name, p.address AS p_address, p.city AS p_city, p.home_service AS p_home,
+             (p.clinic_id IS NOT NULL AND p.clinic_id IN (SELECT doctor_clinics(${doc}::int))) AS own_clinic,
+             (l.doctor_id <> ${doc}) AS via_clinic
+      FROM doctor_partners l LEFT JOIN users u ON u.id = l.partner_id LEFT JOIN partners p ON p.user_id = l.partner_id
+      WHERE l.status <> 'removed'
+        AND (l.doctor_id = ${doc}
+             OR (l.status = 'linked' AND l.doctor_id IN (SELECT c.owner_id FROM clinics c WHERE c.id IN (SELECT doctor_clinics(${doc}::int)))))
+      ORDER BY COALESCE(l.partner_id, -l.id), (l.doctor_id = ${doc}) DESC
+    ) x
+    ORDER BY (x.status = 'asked') DESC, x.own_clinic DESC, x.created_at DESC`;
 }
 
 doctorSide.get('/', wrap(async (req, res) => {
@@ -250,7 +265,7 @@ doctorSide.post('/', wrap(async (req, res) => {
 /** Send the invite again — a fresh login link for one who hasn't opened it yet. */
 doctorSide.post('/:id/resend', wrap(async (req, res) => {
   const doc = await ownerDoctor(req);
-  const [l] = (await linksOf(doc)).filter(x => Number(x.id) === Number(req.params.id));
+  const [l] = (await linksOf(doc)).filter(x => Number(x.id) === Number(req.params.id) && !x.via_clinic);
   if (!l || !['invited', 'requested', 'linked'].includes(l.status)) { res.status(404).json({ error: 'Nothing to resend' }); return; }
   const me = await doctorInfo(doc);
   let link = `${APP}/partner/doctors`, existing = true;
@@ -312,7 +327,8 @@ doctorSide.post('/send', wrap(async (req, res) => {
   const [l] = await sql`
     SELECT l.*, u.approval_status AS partner_status, u.email AS partner_email, p.name AS p_name, p.home_service, p.tests AS p_tests
     FROM doctor_partners l JOIN users u ON u.id = l.partner_id JOIN partners p ON p.user_id = l.partner_id
-    WHERE l.id = ${Number(req.body?.linkId)} AND l.doctor_id = ${doc} AND l.status = 'linked'`;
+    WHERE l.id = ${Number(req.body?.linkId)} AND l.status = 'linked'
+      AND (l.doctor_id = ${doc} OR l.doctor_id IN (SELECT c.owner_id FROM clinics c WHERE c.id IN (SELECT doctor_clinics(${doc}::int))))`;
   if (!l) bad('Choose one of your linked partners');
   if (!['approved', 'pending'].includes(String(l.partner_status))) bad(`${l.p_name} is not available on Vyasa any more`);
   const kind = l.kind as 'pharmacy' | 'lab';

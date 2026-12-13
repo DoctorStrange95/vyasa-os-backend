@@ -5,6 +5,8 @@ import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
+import { sendMail, teamEmail } from '../lib/mailer';
+import { addHospitalDoctor, convertToHospital, createHospital, SetupError } from '../lib/orgSetup';
 
 // Super admin CRM: everyone on Vyasa in one list (patients, doctors, clinics,
 // staff, pharmacies, labs), ready-made segments, each person's activity
@@ -331,6 +333,197 @@ async function profileFor(id: number, group: string) {
   }
   return { sections, clinics, photoUrl, publicUrl };
 }
+
+// ─── Correct someone's details (as per their certificate) ────────────────────
+// The super admin fixes what was typed wrongly. Every change is kept as a CRM
+// note (old → new), and the person is told what changed and why.
+type EditField = { key: string; label: string; max: number; kind?: 'int' };
+const PERSON_FIELDS: EditField[] = [
+  { key: 'name', label: 'Name', max: 120 },
+  { key: 'phone', label: 'Phone', max: 20 },
+  { key: 'city', label: 'City', max: 80 },
+  { key: 'state', label: 'State', max: 80 },
+];
+const DOCTOR_FIELDS: EditField[] = [
+  { key: 'medical_council', label: 'Medical council', max: 120 },
+  { key: 'license_number', label: 'Registration no.', max: 40 },
+  { key: 'reg_state', label: 'State of registration', max: 80 },
+  { key: 'degrees', label: 'Degrees', max: 200 },
+  { key: 'specialty', label: 'Specialty', max: 120 },
+  { key: 'years_experience', label: 'Experience (years)', max: 3, kind: 'int' },
+  { key: 'languages', label: 'Languages', max: 200 },
+];
+const PARTNER_FIELDS: EditField[] = [
+  { key: 'name', label: 'Business name', max: 120 },
+  { key: 'contact_name', label: 'Contact person', max: 120 },
+  { key: 'licence_no', label: 'Licence no.', max: 60 },
+  { key: 'nabl_no', label: 'NABL no.', max: 60 },
+  { key: 'gstin', label: 'GSTIN', max: 20 },
+  { key: 'phone', label: 'Shop phone', max: 20 },
+  { key: 'address', label: 'Address', max: 300 },
+  { key: 'city', label: 'City', max: 80 },
+  { key: 'state', label: 'State', max: 80 },
+  { key: 'pincode', label: 'Pincode', max: 10 },
+];
+const fieldsFor = (group: RoleGroup) =>
+  group === 'pharmacy' || group === 'lab' ? PARTNER_FIELDS
+  : group === 'doctor' ? [...PERSON_FIELDS, ...DOCTOR_FIELDS]
+  : group === 'staff' ? [...PERSON_FIELDS, ...DOCTOR_FIELDS.filter(f => ['degrees', 'specialty'].includes(f.key))]
+  : [];
+const asText = (v: unknown) => (v == null ? '' : String(v));
+
+async function editableOf(id: number) {
+  const [u] = await sql`
+    SELECT id, role, name, email, phone, city, state, medical_council, license_number, reg_number, reg_state,
+           degrees, specialty, years_experience, languages
+    FROM users WHERE id = ${id} AND approval_status <> 'deleted'`;
+  if (!u || u.role === 'superadmin') return null;
+  const group = roleGroup(String(u.role));
+  const fields = fieldsFor(group);
+  if (!fields.length) return null;
+  let values: Record<string, string> = {};
+  if (group === 'pharmacy' || group === 'lab') {
+    const [p] = await sql`SELECT name, contact_name, licence_no, nabl_no, gstin, phone, address, city, state, pincode, kind FROM partners WHERE user_id = ${id}`;
+    if (!p) return null;
+    for (const f of fields) values[f.key] = asText(p[f.key]);
+    return { u, group, fields: p.kind === 'lab' ? fields : fields.filter(f => f.key !== 'nabl_no'), values, clinicId: '' };
+  }
+  values = Object.fromEntries(fields.map(f => [f.key, f.key === 'license_number' ? asText(u.license_number || u.reg_number) : asText(u[f.key])]));
+  // A doctor's own (main) clinic: its name is what patients see, e.g. when a hospital signed up as a doctor.
+  let clinicId = '';
+  if (group === 'doctor') {
+    const [c] = await sql`
+      SELECT c.id, c.name FROM clinics c JOIN users u ON u.id = c.owner_id
+      WHERE c.owner_id = ${id} ORDER BY (c.id = u.clinic_id) DESC, c.created_at ASC LIMIT 1`;
+    if (c) { clinicId = String(c.id); values.clinic_name = asText(c.name); }
+  }
+  const all = clinicId ? [...fields, { key: 'clinic_name', label: 'Clinic / hospital name', max: 120 }] : fields;
+  return { u, group, fields: all, values, clinicId };
+}
+
+router.get('/people/:id/details', async (req: Request, res: Response) => {
+  try {
+    const e = await editableOf(Number(req.params.id));
+    if (!e) { res.status(404).json({ error: 'These details can’t be edited here' }); return; }
+    res.json({ group: e.group, fields: e.fields.map(f => ({ key: f.key, label: f.label, max: f.max, kind: f.kind ?? 'text' })), values: e.values });
+  } catch (err) { console.error('[crm details]', err); res.status(500).json({ error: 'Could not load details' }); }
+});
+
+router.patch('/people/:id/details', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const reason = str(req.body?.reason, 200) || 'as per your registration certificate';
+  const tell = req.body?.notify !== false;
+  try {
+    const e = await editableOf(id);
+    if (!e) { res.status(404).json({ error: 'These details can’t be edited here' }); return; }
+    const incoming = (req.body?.values ?? {}) as Record<string, unknown>;
+    const next = { ...e.values };
+    const changes: { label: string; from: string; to: string }[] = [];
+    for (const f of e.fields) {
+      if (!(f.key in incoming)) continue;
+      let v = typeof incoming[f.key] === 'string' ? (incoming[f.key] as string).trim().slice(0, f.max) : '';
+      if (f.kind === 'int' && v && !/^\d{1,2}$/.test(v)) { res.status(400).json({ error: `${f.label}: enter a number of years` }); return; }
+      if ((f.key === 'name' || f.key === 'clinic_name') && v.length < 2) { res.status(400).json({ error: `${f.label} can’t be empty` }); return; }
+      if (f.key === 'pincode' && v && !/^\d{6}$/.test(v)) { res.status(400).json({ error: 'Pincode must be 6 digits' }); return; }
+      if (f.key === 'phone') v = v.replace(/[^\d+]/g, '');
+      if (v !== next[f.key]) { changes.push({ label: f.label, from: next[f.key], to: v }); next[f.key] = v; }
+    }
+    if (!changes.length) { res.json({ ok: true, changed: 0 }); return; }
+
+    if (e.group === 'pharmacy' || e.group === 'lab') {
+      await sql`
+        UPDATE partners SET name = ${next.name}, contact_name = ${next.contact_name || null}, licence_no = ${next.licence_no || null},
+          nabl_no = ${next.nabl_no || null}, gstin = ${next.gstin || null}, phone = ${next.phone || null}, address = ${next.address || null},
+          city = ${next.city || null}, state = ${next.state || null}, pincode = ${next.pincode || null}
+        WHERE user_id = ${id}`;
+      await sql`UPDATE users SET name = ${next.name} WHERE id = ${id}`;
+    } else {
+      const years = next.years_experience ? Number(next.years_experience) : null;
+      await sql`
+        UPDATE users SET name = ${next.name}, phone = ${next.phone || null}, city = ${next.city || null}, state = ${next.state || null},
+          medical_council = ${next.medical_council ?? e.u.medical_council ?? null},
+          license_number = ${next.license_number ?? e.u.license_number ?? null},
+          reg_number = CASE WHEN COALESCE(reg_number, '') = '' THEN reg_number ELSE ${next.license_number ?? e.u.reg_number ?? null} END,
+          reg_state = ${next.reg_state ?? e.u.reg_state ?? null},
+          degrees = ${next.degrees ?? e.u.degrees ?? null}, specialty = ${next.specialty ?? e.u.specialty ?? null},
+          years_experience = ${'years_experience' in next ? years : e.u.years_experience ?? null},
+          languages = ${next.languages ?? e.u.languages ?? null}
+        WHERE id = ${id}`;
+      if (e.clinicId && changes.some(c => c.label === 'Clinic / hospital name')) {
+        await sql`UPDATE clinics SET name = ${next.clinic_name} WHERE id = ${e.clinicId} AND owner_id = ${id}`;
+      }
+    }
+
+    const lines = changes.map(c => `${c.label}: ${c.from || '(empty)'} → ${c.to || '(empty)'}`);
+    await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${id}, ${req.user!.userId}, ${`Details corrected (${reason}):\n${lines.join('\n')}`})`;
+
+    if (tell) {
+      const title = 'Your profile details were updated';
+      const what = changes.map(c => c.label).join(', ');
+      const message = `The Vyasa team updated your ${what} ${reason}. If anything looks wrong, reply from Feedback or contact us.`;
+      const link = e.group === 'pharmacy' || e.group === 'lab' ? '/partner/profile' : '/app/profile';
+      await sql`
+        INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
+        VALUES (${id}, 'campaign', ${title}, ${message}, 'crm', ${String(req.user!.userId)}, ${link})`;
+      notifyUser(id, 'notification', { type: 'campaign' });
+      void sendPush(id, { title, body: message.slice(0, 140), link, tag: `profile-fix:${id}` });
+      const email = asText(e.u.email);
+      if (email && !/\.invalid$/i.test(email)) {
+        sendMail(email, title, teamEmail(title, `Hello ${next.name || asText(e.u.name)},\n\n${message}\n\nWhat changed:\n${lines.join('\n')}`));
+      }
+    }
+    res.json({ ok: true, changed: changes.length });
+  } catch (err) { console.error('[crm details save]', err); res.status(500).json({ error: 'Could not save the details' }); }
+});
+
+// ─── Hospitals set up by the super admin ─────────────────────────────────────
+const setupFail = (res: Response, e: unknown, what: string) => {
+  if (e instanceof SetupError) { res.status(e.status).json({ error: e.message }); return; }
+  console.error(`[crm ${what}]`, e); res.status(500).json({ error: `Could not ${what}` });
+};
+async function tellAccount(id: number, title: string, message: string, link: string) {
+  await sql`INSERT INTO notifications (user_id, type, title, message, entity_type, link) VALUES (${id}, 'campaign', ${title}, ${message}, 'crm', ${link})`;
+  notifyUser(id, 'notification', { type: 'campaign' });
+  const [u] = await sql`SELECT name, email FROM users WHERE id = ${id}`;
+  const email = String(u?.email ?? '');
+  if (email && !/\.invalid$/i.test(email)) sendMail(email, title, teamEmail(title, `Hello ${u?.name ?? ''},\n\n${message}`));
+}
+
+/** Create a hospital / clinic account for someone (admin login with a temporary password). */
+router.post('/hospitals', async (req: Request, res: Response) => {
+  try {
+    const h = await createHospital(req.body ?? {});
+    await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${h.userId}, ${req.user!.userId}, ${'Hospital account created by the Vyasa team.'})`;
+    res.status(201).json(h);
+  } catch (e) { setupFail(res, e, 'create the hospital'); }
+});
+
+/**
+ * A doctor sign-up that is really a hospital: switch the login to the hospital's
+ * admin account, and (optionally) add the doctor named on the uploaded
+ * certificate under it, each with a temporary password to share.
+ */
+router.post('/people/:id/convert-to-hospital', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const b = req.body ?? {};
+  try {
+    const [before] = await sql`SELECT license_number, reg_number, medical_council, reg_state, degrees, specialty FROM users WHERE id = ${id}`;
+    const h = await convertToHospital(id, { orgType: b.orgType, orgName: b.orgName });
+    let doctor: Awaited<ReturnType<typeof addHospitalDoctor>> | null = null;
+    if (b.doctor && typeof b.doctor === 'object' && (b.doctor.name || b.doctor.regNo)) {
+      doctor = await addHospitalDoctor(h.orgId, h.clinicId, req.user!.userId, {
+        council: before?.medical_council, regState: before?.reg_state, degrees: before?.degrees, specialty: before?.specialty, ...b.doctor,
+      }, { moveCertificateFrom: id });
+      // The registration now belongs to the doctor, not the hospital's login.
+      await sql`UPDATE users SET license_number = NULL, reg_number = NULL, medical_council = NULL, reg_state = NULL WHERE id = ${id}`;
+    }
+    await sql`INSERT INTO crm_notes (user_id, author_id, body) VALUES (${id}, ${req.user!.userId},
+      ${`Switched to a ${b.orgType === 'clinic' ? 'clinic' : 'hospital'} account: ${h.orgName}.${doctor ? ` Doctor added from the certificate: ${doctor.name} (#${doctor.id}).` : ''}${before?.license_number ? ` Registration no. was ${before.license_number}.` : ''}`})`;
+    await tellAccount(id, `Your account is now ${h.orgName}`,
+      `The Vyasa team set your account up as ${h.orgName}. Sign in with ${h.login} and the temporary password we shared with you, then choose your own. From My Team you can add your doctors, nurses and staff.`, '/app/team');
+    res.json({ hospital: h, doctor });
+  } catch (e) { setupFail(res, e, 'switch the account'); }
+});
 
 // ─── Remove an account (test / fake profiles) ────────────────────────────────
 // Signed out at once, anonymised (name, email, phone, photo, public page) so

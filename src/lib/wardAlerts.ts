@@ -1,0 +1,38 @@
+import sql from '../db';
+import { notifyUser } from './realtime';
+import { sendPush } from './push';
+import { maybeDecrypt } from './crypto';
+
+/**
+ * A doctor started a medicine or ordered a test for an admitted patient: the
+ * hospital's own pharmacy / lab (its staff and its workspace account) gets a
+ * popup, a bell note and a phone alert at once.
+ */
+export async function alertWard(kind: 'pharmacy' | 'lab', patientId: string, what: string, by: string): Promise<void> {
+  try {
+    const [p] = await sql`SELECT name, mrn, ward, bed, clinic_id, status FROM patients WHERE id = ${patientId}`;
+    if (!p || !['IPD', 'Critical'].includes(String(p.status))) return; // OPD medicines go through "Send to pharmacy"
+    const clinicId = String(p.clinic_id ?? '');
+    if (!clinicId) return;
+    const staffRole = kind === 'pharmacy' ? 'pharmacist' : 'labtech';
+    const staff = await sql`
+      SELECT id FROM users WHERE role = ${staffRole} AND approval_status = 'approved'
+        AND (clinic_id = ${clinicId} OR id IN (SELECT user_id FROM staff_clinics WHERE clinic_id = ${clinicId}))`;
+    const shops = await sql`
+      SELECT p.user_id FROM partners p JOIN users u ON u.id = p.user_id
+      WHERE p.clinic_id = ${clinicId} AND p.kind = ${kind} AND u.approval_status IN ('approved', 'pending')`;
+    const where = [p.ward, p.bed && `bed ${p.bed}`].filter(Boolean).join(' · ');
+    const title = kind === 'pharmacy' ? 'New medicine for a ward patient' : 'New test for a ward patient';
+    const message = `${maybeDecrypt(p.name as string | null) ?? 'Patient'}${p.mrn ? ` (${p.mrn})` : ''}${where ? ` — ${where}` : ''}: ${what}${by ? ` · ${by}` : ''}`;
+    const targets = [
+      ...staff.map(s => ({ id: Number(s.id), link: kind === 'pharmacy' ? '/app/pharmacy' : '/app/labtech' })),
+      ...shops.map(s => ({ id: Number(s.user_id), link: '/partner' })),
+    ];
+    for (const t of targets) {
+      await sql`INSERT INTO notifications (user_id, type, title, message, entity_type, entity_id, link)
+        VALUES (${t.id}, 'ward_order', ${title}, ${message}, ${kind}, ${patientId}, ${t.link})`.catch(() => {});
+      notifyUser(t.id, 'notification', { type: 'ward_order', kind, title, message, link: t.link });
+      void sendPush(t.id, { title, body: message.slice(0, 140), link: t.link, tag: `ward:${kind}:${patientId}` }).catch(() => {});
+    }
+  } catch (e) { console.warn('[ward alert]', e); }
+}

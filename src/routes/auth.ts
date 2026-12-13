@@ -11,6 +11,7 @@ import { getSettings } from '../lib/settings';
 import { actorLevel } from '../lib/partnerStaff';
 import { recordEvent } from '../lib/events';
 
+const ORG_NAME = /\b(hospitals?|clinics?|nursing\s*home|medical\s*(cent(er|re)|college|store)|health\s*care|healthcare|diagnostics?|polyclinic|pharmacy|chemists?|labs?|laboratory|pvt\.?|private\s+limited|ltd\.?|trust|foundation)\b/i;
 const router = Router();
 
 const SELF_SIGNUP_ROLES = ['clinic_admin', 'doctor', 'nurse', 'pharmacist', 'labtech', 'receptionist', 'billing', 'admin'];
@@ -86,6 +87,12 @@ router.post('/register', async (req: Request, res: Response) => {
   const effectiveRole = role ?? 'clinic_admin';
   if (!SELF_SIGNUP_ROLES.includes(effectiveRole)) {
     res.status(400).json({ error: 'This kind of account cannot be created here' });
+    return;
+  }
+  // A doctor account is one person: a hospital or clinic name here means they
+  // meant /org-register (a hospital that signed up as a "doctor").
+  if (['doctor', 'clinic_admin'].includes(effectiveRole) && ORG_NAME.test(String(name))) {
+    res.status(400).json({ error: "This looks like a hospital or clinic name. Enter the doctor's own name, as on the registration certificate — or register the hospital at app.vyasaa.com/org-register." });
     return;
   }
   // Doctors signing up on their own must attach their registration certificate.

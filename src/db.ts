@@ -189,6 +189,8 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_appointments_clinic_date ON appointments(clinic_id, date)`;
   // Visits seen before the queue was kept on the server: a consultation saved
   // for that patient on that day means the appointment was done.
+  // A fresh database gets this column further down; the update below needs it now.
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ`;
   await sql`
     UPDATE appointments a SET status = 'completed', completed_at = COALESCE(a.completed_at, NOW())
     WHERE a.status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult') AND a.patient_id IS NOT NULL
@@ -585,6 +587,8 @@ export async function runMigrations() {
   // recomputed by the server on every change.
   await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS bill_no TEXT`;
   await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS mrn TEXT`;
+  // Insurer / TPA, policy and claim numbers, and the amount the insurer approved.
+  await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS insurance JSONB`;
   await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS payments JSONB NOT NULL DEFAULT '[]'`;
   await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS paid NUMERIC DEFAULT 0`;
   await sql`ALTER TABLE bills ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`;
@@ -703,6 +707,44 @@ export async function runMigrations() {
     )
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_discharge_patient ON discharge_summaries(patient_id)`;
+  await sql`ALTER TABLE discharge_summaries ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ`;
+  // In-patient care: a specialist's opinion asked for (the patient stays under
+  // their consultant), and moves to another consultant / ward / bed.
+  await sql`
+    CREATE TABLE IF NOT EXISTS cross_consults (
+      id BIGSERIAL PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT,
+      requested_by INTEGER NOT NULL,
+      requested_by_name TEXT,
+      specialist_id INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      urgency TEXT NOT NULL DEFAULT 'routine',
+      status TEXT NOT NULL DEFAULT 'requested',
+      opinion TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      seen_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cross_consults_patient ON cross_consults(patient_id)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_cross_consults_specialist ON cross_consults(specialist_id, status)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS patient_transfers (
+      id BIGSERIAL PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT,
+      by_id INTEGER,
+      by_name TEXT,
+      from_doctor TEXT, to_doctor TEXT, to_doctor_id INTEGER,
+      from_ward TEXT, to_ward TEXT, from_bed TEXT, to_bed TEXT,
+      reason TEXT,
+      at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patient_transfers_patient ON patient_transfers(patient_id)`;
+  // The medicine chart: why an order was held / stopped, by whom and when; a dose change points to the order it replaced.
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_note TEXT`;
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_by TEXT`;
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS replaces TEXT`;
 
   // doctor_id on visits — added after initial table creation for solo-practice visit filtering
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS doctor_id INTEGER`;
@@ -945,6 +987,10 @@ export async function runMigrations() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partners_kind_city ON partners(kind, city)`;
+  // A clinic's / hospital's own pharmacy or lab takes orders from patients only
+  // if its admin allows it. NULL (shops opened before this switch) = allowed,
+  // as before; new clinic shops start with it off.
+  await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS patient_orders BOOLEAN`;
   // Orders a patient sends from a prescription: medicines to a pharmacy, tests
   // to a lab. The pharmacy/lab replies with a price, the patient confirms, and
   // the order moves on to pickup/delivery or sample collection and a report.

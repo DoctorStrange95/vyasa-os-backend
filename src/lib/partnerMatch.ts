@@ -33,6 +33,7 @@ export async function findNearbyPartners(q: {
     ) m
     -- Waiting for licence check still works (shown as Unverified, after the verified ones); rejected / blocked never.
     WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
+      AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
       AND (
         (m.km IS NOT NULL AND m.km <= GREATEST(COALESCE(p.radius_km, 0)::float8, 25))
         OR (m.km IS NULL AND (
@@ -57,6 +58,7 @@ export async function findNearbyPartners(q: {
         END AS km
       ) m
       WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
+      AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
         AND COALESCE(p.address, '') <> ''
       ORDER BY m.km ASC NULLS LAST, (u.approval_status = 'approved') DESC, p.name
       LIMIT 10`);

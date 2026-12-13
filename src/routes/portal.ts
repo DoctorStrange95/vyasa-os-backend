@@ -196,6 +196,68 @@ router.post('/email-code', handle(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ─── POST /portal/mrn-login — sign in with the MRN from the hospital card ────
+// The patient gives the MRN number and one more detail on the hospital's
+// record: last name, phone or email. A health record is private, so that
+// alone never opens the account: a one-time code goes to the account's email
+// (or the patient types their password). MRNs repeat across hospitals, so the
+// second detail is what picks the record.
+const MRN_MASK = (e: string) => e.replace(/^(.)(.*)(.@.*)$/, (_m, a: string, mid: string, b: string) => `${a}${'•'.repeat(Math.min(6, mid.length))}${b}`);
+router.post('/mrn-login', handle(async (req, res) => {
+  const b = req.body ?? {};
+  const rawMrn = str(b.mrn, 20).toUpperCase().replace(/\s+/g, '');
+  const n = digits(rawMrn);
+  if (!n || n.length > 7) fail('Enter the number on your MRN, e.g. 0042');
+  const mrn = `MRN-${n.padStart(4, '0')}`;
+  const who = str(b.who, 160).toLowerCase();
+  if (who.length < 2) fail('Enter your last name, phone number or email');
+  const whoDigits = digits(who);
+  const rows = await sql`SELECT id, name, phone, email FROM patients WHERE mrn = ${mrn} AND deleted_at IS NULL LIMIT 300`;
+  const matched = rows.filter(r => {
+    if (who.includes('@')) return String(r.email ?? '').toLowerCase() === who;
+    if (whoDigits.length >= 10) return digits(maybeDecrypt(r.phone as string | null) ?? '').endsWith(whoDigits.slice(-10));
+    const name = (maybeDecrypt(r.name as string | null) ?? '').toLowerCase().replace(/[^a-z\s]/g, ' ').trim().split(/\s+/);
+    return name.length > 0 && name[name.length - 1] === who.replace(/[^a-z]/g, '');
+  });
+  if (!matched.length) { res.status(404).json({ error: 'No patient record matches that MRN and detail. Check the number on your hospital card.' }); return; }
+  const accounts = await sql`
+    SELECT DISTINCT u.id, u.name, u.email, u.role, u.password_hash, u.approval_status
+    FROM patient_links pl JOIN users u ON u.id = pl.account_id
+    WHERE pl.patient_id = ANY(${matched.map(m => m.id as string)}::text[]) AND u.role = 'patient' AND u.approval_status = 'approved'`;
+  if (!accounts.length) {
+    res.json({ noAccount: true, message: 'Your hospital record is there, but it is not linked to a Vyasa account yet. Create your free account with the phone or email you gave the hospital, and your records appear.' });
+    return;
+  }
+  if (accounts.length > 1) { res.status(409).json({ error: 'More than one account matches. Sign in with your email and password instead.' }); return; }
+  const u = accounts[0];
+  const email = String(u.email ?? '');
+  const realEmail = !!email && !/\.invalid$/i.test(email);
+  const issue = async () => {
+    const payload: AuthPayload = { userId: Number(u.id), email, role: 'patient', clinicId: '', name: u.name as string, approvalStatus: u.approval_status as string };
+    const { accessToken, refreshToken } = makeTokens(payload);
+    await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${u.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+    logLoginSession(req, { id: Number(u.id), name: u.name as string, email, role: 'patient' }).catch(() => {});
+    res.json({ accessToken, refreshToken, user: { id: Number(u.id), name: u.name, email, role: 'patient', clinicId: '', approvalStatus: u.approval_status } });
+  };
+  if (typeof b.password === 'string' && b.password) {
+    if (!u.password_hash || !(await bcrypt.compare(b.password, u.password_hash as string))) fail('That password is not right');
+    return issue();
+  }
+  if (typeof b.code === 'string' && b.code) {
+    if (!realEmail || !(await useCode(email, 'login', str(b.code, 6)))) fail('That code is wrong or has expired. Ask for a new one.');
+    return issue();
+  }
+  if (!realEmail) { res.json({ needPassword: true }); return; }
+  const [recent] = await sql`SELECT MAX(created_at) AS last, COUNT(*)::int AS n FROM email_codes WHERE email = ${email} AND purpose = 'login' AND created_at > NOW() - INTERVAL '1 hour'`;
+  if (recent?.last && Date.now() - new Date(recent.last).getTime() < 45_000) { res.json({ codeSent: true, to: MRN_MASK(email) }); return; }
+  if (Number(recent?.n) >= 6) { res.status(429).json({ error: 'Too many codes asked for. Try again in an hour, or use your password.' }); return; }
+  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  await sql`INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (${email}, 'login', ${hashCode(email, 'login', code)}, NOW() + make_interval(mins => ${CODE_MINUTES}))`;
+  const mail = emailCodeEmail(code, 'login');
+  sendMail(email, mail.subject, mail.html);
+  res.json({ codeSent: true, to: MRN_MASK(email) });
+}));
+
 // ─── POST /portal/signup — create a patient, pharmacy or lab account ────────
 router.post('/signup', handle(async (req, res) => {
   const b = (req.body ?? {}) as Record<string, unknown>;
@@ -584,9 +646,18 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     WHERE pl.account_id = ${me}`;
   const issuers = await issuersFor(visits.map(v => Number(v.doctor_id)));
+  // Discharge summaries from hospital stays, ready to view and print.
+  const discharges = await sql`
+    SELECT d.id, d.patient_id, d.discharge_date, d.admit_date, d.final_diagnosis, d.data, pl.profile_id
+    FROM discharge_summaries d
+    JOIN patient_links pl ON pl.patient_id = d.patient_id AND pl.account_id = ${me}
+    ORDER BY d.discharge_date DESC LIMIT 50`;
 
   res.json({
     issuers,
+    discharges: discharges.filter(d => d.data?.doc).map(d => ({
+      id: d.id, profileId: d.profile_id, admitDate: d.admit_date ?? '', dischargeDate: d.discharge_date, finalDiagnosis: d.final_diagnosis ?? '', doc: d.data.doc,
+    })),
     visits: visits.map(recordVisit),
     labs: labs.map(l => ({
       id: l.id, profileId: l.profile_id, testName: l.test_name, orderedAt: l.ordered_at, status: l.status, result: l.result ?? '',
@@ -1078,7 +1149,8 @@ router.post('/orders', requireAuth, handle(async (req, res) => {
   if (ids.length > 3) fail(`Choose up to 3 ${kind === 'pharmacy' ? 'pharmacies' : 'labs'}`);
   const partners = await sql`
     SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')`;
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
+      AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)`;
   if (partners.length !== ids.length) {
     res.status(404).json({ error: ids.length > 1 ? `One of those ${kind === 'pharmacy' ? 'pharmacies' : 'labs'} is not available on Vyasa any more — choose again` : `That ${kind} is not available on Vyasa` });
     return;
@@ -1175,7 +1247,8 @@ router.post('/orders/tests', requireAuth, handle(async (req, res) => {
   if (ids.length > 3) fail('Choose up to 3 labs');
   const partners = await sql`
     SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = 'lab' AND u.role = 'lab' AND u.approval_status IN ('approved', 'pending')`;
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = 'lab' AND u.role = 'lab' AND u.approval_status IN ('approved', 'pending')
+      AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)`;
   if (partners.length !== ids.length) {
     res.status(404).json({ error: ids.length > 1 ? 'One of those labs is not available on Vyasa any more — choose again' : 'That lab is not available on Vyasa any more — choose another' });
     return;
@@ -1259,7 +1332,8 @@ router.post('/orders/upload', requireAuth, handle(async (req, res) => {
   if (ids.length > 3) fail(`Choose up to 3 ${kind === 'pharmacy' ? 'pharmacies' : 'labs'}`);
   const partners = await sql`
     SELECT p.*, u.email FROM partners p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')`;
+    WHERE p.user_id = ANY(${ids}::int[]) AND p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
+      AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)`;
   if (partners.length !== ids.length) fail(`One of those ${kind === 'pharmacy' ? 'pharmacies' : 'labs'} is not available on Vyasa any more — choose again`);
   const fulfilment = str(b.fulfilment, 20);
   if (!FULFIL[kind].includes(fulfilment)) fail('Choose how you want it');

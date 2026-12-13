@@ -58,6 +58,7 @@ import partnerStockRouter from './routes/partnerStock';
 import careRequestsRouter from './routes/careRequests';
 import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES, loadBlocked } from './middleware/auth';
 import { recordEvent } from './lib/events';
+import ipdCareRouter from './routes/ipdCare';
 
 const app = express();
 const server = http.createServer(app);
@@ -116,6 +117,7 @@ const partnerApplicationLimiter = rateLimit({
 });
 app.use('/auth/login', authLimiter);
 app.use('/auth/register', authLimiter);
+app.use('/portal/mrn-login', authLimiter);
 app.use('/auth/google', authLimiter);
 app.use('/portal/email-code', authLimiter);
 app.use('/portal/signup', authLimiter);
@@ -339,6 +341,7 @@ app.use('/org', orgRouter);
 app.use('/prescriptions', prescriptionsRouter);
 app.use('/labs', labsRouter);
 app.use('/discharge', dischargeRouter);
+app.use('/ipd', ipdCareRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);

@@ -8,6 +8,7 @@ import { nextBillNo } from '../lib/mrn';
 const router = Router();
 router.use(requireAuth);
 
+const PRICE_ROLES = ['clinic_manager', 'admin', 'billing', 'receptionist'];
 const CATEGORIES = ['consultation', 'bed', 'investigation', 'medicine', 'procedure', 'service', 'other'];
 const MODES = ['cash', 'upi', 'card', 'insurance', 'bank', 'other'];
 const num = (v: unknown, min = 0, max = 10_000_000) => {
@@ -17,7 +18,16 @@ const num = (v: unknown, min = 0, max = 10_000_000) => {
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
-interface Item { id: string; category: string; name: string; qty: number; rate: number; amount: number; date?: string; ref?: string }
+interface Item { id: string; category: string; name: string; qty: number; rate: number; amount: number; gst?: number; ins?: number; date?: string; ref?: string }
+// GST slabs. Most healthcare services are exempt (0); medicines, consumables and
+// some room rents carry GST — the clinic sets the rate per item.
+const GST_SLABS = [0, 5, 12, 18, 28];
+interface Insurance { company: string; tpa: string; policyNo: string; claimNo: string; approved: number }
+function cleanInsurance(raw: any): Insurance | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const ins = { company: str(raw.company, 120), tpa: str(raw.tpa, 120), policyNo: str(raw.policyNo, 60), claimNo: str(raw.claimNo, 60), approved: round2(num(raw.approved)) };
+  return ins.company || ins.tpa || ins.policyNo || ins.claimNo || ins.approved ? ins : null;
+}
 interface Payment { id: string; amount: number; mode: string; ref?: string; at: string; by?: string }
 
 function cleanItems(raw: unknown): Item[] {
@@ -29,6 +39,9 @@ function cleanItems(raw: unknown): Item[] {
       category: CATEGORIES.includes(r?.category) ? r.category : 'other',
       name: str(r?.name, 200) || 'Item',
       qty, rate, amount: round2(qty * rate),
+      gst: GST_SLABS.includes(Number(r?.gst)) ? Number(r.gst) : 0,
+      // The insurer's share of this line (bed, medicine, procedure…); the patient pays the rest.
+      ins: round2(Math.min(num(r?.ins), qty * rate * (1 + (GST_SLABS.includes(Number(r?.gst)) ? Number(r.gst) : 0) / 100))),
       date: str(r?.date, 30) || undefined,
       ref: str(r?.ref, 120) || undefined,
     };
@@ -37,15 +50,29 @@ function cleanItems(raw: unknown): Item[] {
 
 function totals(items: Item[], discount: number, payments: Payment[], cancelled: boolean) {
   const subtotal = round2(items.reduce((s, i) => s + i.amount, 0));
-  const total = round2(Math.max(0, subtotal - Math.min(discount, subtotal)));
+  const off = Math.min(discount, subtotal);
+  // GST on each item after its share of the discount.
+  const tax = round2(subtotal > 0 ? items.reduce((s, i) => s + i.amount * (1 - off / subtotal) * ((i.gst ?? 0) / 100), 0) : 0);
+  const total = round2(Math.max(0, subtotal - off + tax));
   const paid = round2(payments.reduce((s, p) => s + p.amount, 0));
   const status = cancelled ? 'cancelled' : total > 0 && paid >= total ? 'paid' : paid > 0 ? 'partial' : 'open';
-  return { subtotal, total, paid, status };
+  return { subtotal, tax, total, paid, status };
 }
 
 function toApi(b: Record<string, any>) {
   const total = Number(b.total) || 0, paid = Number(b.paid) || 0;
+  const insurance = (b.insurance ?? null) as Insurance | null;
+  const payments = (b.payments ?? []) as Payment[];
+  // Insurance: what the insurer approved, what it has paid, and what is left for the patient.
+  // Set line by line, or as one approved amount for the whole bill.
+  const rowIns = round2(((b.items ?? []) as Item[]).reduce((s, i) => s + (Number(i.ins) || 0), 0));
+  const approved = Math.min(total, rowIns > 0 ? rowIns : insurance?.approved ?? 0);
+  const insurerPaid = round2(payments.filter(p => p.mode === 'insurance').reduce((s, p) => s + p.amount, 0));
+  const patientPaid = round2(paid - insurerPaid);
+  const patientShare = round2(Math.max(0, total - approved));
   return {
+    tax: Number(b.tax) || 0, insurance, insuranceApproved: round2(approved),
+    insurerDue: round2(Math.max(0, approved - insurerPaid)), patientShare, patientPaid, patientDue: round2(Math.max(0, patientShare - patientPaid)),
     id: b.id, billNo: b.bill_no, clinicId: b.clinic_id, patientId: b.patient_id, patientName: b.patient_name, mrn: b.mrn ?? '',
     items: b.items ?? [], payments: b.payments ?? [], subtotal: Number(b.subtotal) || 0, discount: Number(b.discount) || 0,
     total, paid, balance: round2(Math.max(0, total - paid)), status: b.status, notes: b.notes ?? '',
@@ -112,9 +139,9 @@ router.post('/bills', async (req: Request, res: Response) => {
   // One running bill number per organisation, e.g. B-2612-0042
   const billNo = await nextBillNo(clinicId);
   const [row] = await sql`
-    INSERT INTO bills (id, clinic_id, patient_id, patient_name, mrn, bill_no, items, payments, subtotal, discount, total, paid, status, notes, created_by, updated_at)
+    INSERT INTO bills (id, clinic_id, patient_id, patient_name, mrn, bill_no, items, payments, subtotal, discount, tax, total, paid, status, notes, insurance, created_by, updated_at)
     VALUES (${id}, ${clinicId}, ${patientId}, ${patientName}, ${mrn}, ${billNo}, ${JSON.stringify(items)}, ${JSON.stringify(payments)},
-            ${t.subtotal}, ${discount}, ${t.total}, ${t.paid}, ${t.status}, ${str(b.notes, 1000)}, ${userId}, NOW())
+            ${t.subtotal}, ${discount}, ${t.tax}, ${t.total}, ${t.paid}, ${t.status}, ${str(b.notes, 1000)}, ${JSON.stringify(cleanInsurance(b.insurance))}::jsonb, ${userId}, NOW())
     RETURNING *`;
   res.status(201).json(toApi(row));
 });
@@ -130,7 +157,8 @@ router.patch('/bills/:id', async (req: Request, res: Response) => {
   const cancelled = b.status === 'cancelled' ? true : b.status === 'open' ? false : cur.status === 'cancelled';
   const t = totals(items, discount, (cur.payments as Payment[]) ?? [], cancelled);
   const [row] = await sql`
-    UPDATE bills SET items = ${JSON.stringify(items)}, discount = ${discount}, subtotal = ${t.subtotal}, total = ${t.total},
+    UPDATE bills SET items = ${JSON.stringify(items)}, discount = ${discount}, subtotal = ${t.subtotal}, tax = ${t.tax}, total = ${t.total},
+      insurance = ${JSON.stringify(b.insurance !== undefined ? cleanInsurance(b.insurance) : (cur.insurance ?? null))}::jsonb,
       status = ${t.status}, notes = ${b.notes !== undefined ? str(b.notes, 1000) : cur.notes},
       clinic_id = ${str(b.clinicId, 80) || cur.clinic_id}, updated_at = NOW(),
       paid_at = ${t.status === 'paid' ? (cur.paid_at ?? new Date().toISOString()) : null}
@@ -182,13 +210,16 @@ router.get('/tariff', async (req: Request, res: Response) => {
 });
 
 router.put('/tariff/:clinicId', async (req: Request, res: Response) => {
-  const { userId } = req.user!;
-  // Only the clinic's owner (the clinic manager / solo doctor) sets prices.
-  const [own] = await sql`SELECT id FROM clinics WHERE id = ${req.params.clinicId} AND owner_id = ${userId}`;
-  if (!own) return res.status(403).json({ error: 'Only the clinic manager can change prices' });
+  const { userId, role } = req.user!;
+  // The clinic's owner / manager sets prices, and so do its cashier and reception desk.
+  const [own] = await sql`
+    SELECT id FROM clinics WHERE id = ${req.params.clinicId}
+      AND (owner_id = ${userId} OR (${PRICE_ROLES.includes(role)} AND id IN (SELECT visible_clinics(${userId}::int))))`;
+  if (!own) return res.status(403).json({ error: 'Only the clinic manager, cashier or reception can change prices' });
   const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500).map((r: any, i: number) => ({
     id: str(r?.id, 80) || `t-${i}`, category: CATEGORIES.includes(r?.category) ? r.category : 'other',
     name: str(r?.name, 160), rate: round2(num(r?.rate)), unit: str(r?.unit, 30) || undefined,
+    gst: GST_SLABS.includes(Number(r?.gst)) ? Number(r.gst) : 0,
   })).filter((r: { name: string }) => r.name) : [];
   await sql`UPDATE clinics SET tariff = ${JSON.stringify(items)}::jsonb WHERE id = ${own.id}`;
   res.json({ ok: true, items });

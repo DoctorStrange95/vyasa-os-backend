@@ -372,8 +372,13 @@ router.post('/staff', requireAuth, async (req: Request, res: Response) => {
     if (existing && ['patient', 'pharmacy', 'lab', 'superadmin'].includes(existing.role as string)) {
       return res.status(409).json({ error: 'This email is already used by a patient, pharmacy or lab account on Vyasa. Use a different email for this staff member.' });
     }
+    if (existing && existing.org_id !== admin.org_id) {
+      // Someone already on Vyasa (their own practice, or another hospital) joins
+      // only by accepting the hospital's invite link — never by typing their email.
+      return res.status(409).json({ error: 'This person already has a Vyasa account. Send them your team invite link (My Team → Invite link); they join from it and you approve them.', code: 'has_account' });
+    }
     if (existing) {
-      // User exists — just add to org if not already there
+      // Already in this organisation — update their role / branches
       await sql`
         INSERT INTO org_members (org_id, user_id, role, department)
         VALUES (${admin.org_id}, ${existing.id as number}, ${role}, ${department ?? ''})
