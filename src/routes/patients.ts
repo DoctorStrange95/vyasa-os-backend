@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'crypto';
 import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
+import { putFile, sniffType, storageReady } from '../lib/storage';
 
 /**
  * Allergies are a list. Accept "Penicillin, Sulfa" or a stored text value too — one oddly saved
@@ -201,6 +202,36 @@ router.post('/', async (req: Request, res: Response) => {
 
 // A sign-in link for the patient, sent with their prescription on WhatsApp:
 // it opens their records without a form (once, within 30 days).
+/**
+ * The prescription PDF, kept so it can go on WhatsApp as a link (WhatsApp links can't carry a file).
+ * Body: { file: "data:application/pdf;base64,…", fileName }. Returns { url } — a private page, 90 days.
+ */
+router.post('/:id/rx-pdf', async (req: Request, res: Response) => {
+  if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {
+    return res.status(403).json({ error: 'Not allowed' });
+  }
+  if (!storageReady()) return res.status(503).json({ error: 'File storage is not set up' });
+  const [p] = await sql`
+    SELECT id, clinic_id FROM patients
+    WHERE id = ${req.params.id} AND deleted_at IS NULL
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const raw = typeof req.body?.file === 'string' ? req.body.file : '';
+  const body = Buffer.from(raw.replace(/^data:[^,]*,/, ''), 'base64');
+  if (!body.length || body.length > 6 * 1024 * 1024) return res.status(400).json({ error: 'The PDF is empty or too large' });
+  if (sniffType(body) !== 'application/pdf') return res.status(400).json({ error: 'Not a PDF' });
+  const fileName = (typeof req.body?.fileName === 'string' ? req.body.fileName : 'Prescription.pdf').replace(/[^\w.\- ]/g, '_').slice(0, 120) || 'Prescription.pdf';
+  const token = randomBytes(24).toString('base64url');
+  const key = `rx-shares/${String(p.clinic_id ?? 'none')}/${randomBytes(12).toString('hex')}.pdf`;
+  await putFile(key, body, 'application/pdf');
+  await sql`
+    INSERT INTO rx_pdf_shares (token_hash, patient_id, clinic_id, file_key, file_name, created_by, expires_at)
+    VALUES (${createHash('sha256').update(token).digest('hex')}, ${p.id}, ${p.clinic_id}, ${key}, ${fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`},
+            ${req.user!.userId}, NOW() + INTERVAL '90 days')`;
+  const app = process.env.FRONTEND_URL || 'https://app.vyasaa.com';
+  res.json({ url: `${app.replace(/\/$/, '')}/rx/${token}` });
+});
+
 router.post('/:id/login-link', async (req: Request, res: Response) => {
   if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {
     return res.status(403).json({ error: 'Not allowed' });

@@ -1,3 +1,5 @@
+import { fileLink } from '../lib/storage';
+import { createHash } from 'crypto';
 import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
@@ -414,6 +416,23 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
  * its details, every doctor there that patients can find, and its pharmacy and
  * lab when they take orders from patients.
  */
+/** A prescription PDF sent on WhatsApp: who it's from, and a short-lived link to open the file. */
+router.get('/rx/:token', async (req: Request, res: Response) => {
+  try {
+    const hash = createHash('sha256').update(String(req.params.token)).digest('hex');
+    const [r] = await sql`
+      SELECT s.file_key, s.file_name, s.created_at, s.patient_id, u.name AS doctor_name, c.name AS clinic_name
+      FROM rx_pdf_shares s LEFT JOIN users u ON u.id = s.created_by LEFT JOIN clinics c ON c.id = s.clinic_id
+      WHERE s.token_hash = ${hash} AND s.expires_at > NOW()`;
+    if (!r) return res.status(404).json({ error: 'This prescription link has expired. Ask the clinic to send it again.' });
+    await sql`UPDATE rx_pdf_shares SET opened_at = COALESCE(opened_at, NOW()) WHERE token_hash = ${hash}`;
+    res.json({
+      fileName: r.file_name, date: r.created_at, doctor: r.doctor_name ?? '', clinic: r.clinic_name ?? '',
+      url: await fileLink(String(r.file_key), String(r.file_name), 'application/pdf', 900),
+    });
+  } catch (e) { console.error('[public rx]', e); res.status(500).json({ error: 'Could not open the prescription' }); }
+});
+
 router.get('/clinic/:id', async (req: Request, res: Response) => {
   try {
     const [c] = await sql`

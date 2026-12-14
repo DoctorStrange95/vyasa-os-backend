@@ -759,6 +759,19 @@ export async function runMigrations() {
       used_at TIMESTAMPTZ
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patient_login_links_patient ON patient_login_links(patient_id)`;
+  // A prescription PDF sent on WhatsApp: a private link (unguessable, 90 days) instead of an attachment.
+  await sql`
+    CREATE TABLE IF NOT EXISTS rx_pdf_shares (
+      token_hash TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT,
+      file_key TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      created_by INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      opened_at TIMESTAMPTZ
+    )`;
 
   // doctor_id on visits — added after initial table creation for solo-practice visit filtering
   await sql`ALTER TABLE visits ADD COLUMN IF NOT EXISTS doctor_id INTEGER`;
