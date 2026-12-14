@@ -27,6 +27,14 @@ const router = Router();
 const KINDS = ['patient', 'pharmacy', 'lab'] as const;
 type Kind = (typeof KINDS)[number];
 const RELATIONS = ['self', 'spouse', 'child', 'parent', 'sibling', 'other'];
+/** Same person? "Smt. Sita Devi" = "sita devi"; "Sita" = "Sita Devi". Different first names are different people. */
+function sameName(a: string, b: string): boolean {
+  const toks = (x: string) => x.toLowerCase().replace(/\b(mr|mrs|ms|miss|smt|shri|sri|dr|master|baby|late)\b\.?/g, ' ').replace(/[^a-z\u0900-\u0DFF ]+/g, ' ').split(/\s+/).filter(Boolean);
+  const x = toks(a), y = toks(b);
+  if (!x.length || !y.length || x[0] !== y[0]) return false;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return short.every(t => long.includes(t));
+}
 const SEXES = ['M', 'F', 'Other'];
 const BLOOD = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
 const CODE_MINUTES = 10;
@@ -336,16 +344,27 @@ router.post('/link/:token', handle(async (req, res) => {
       VALUES (${name}, ${email}, ${await bcrypt.hash(randomUUID(), 10)}, 'patient', ${phone || null}, 'approved', false, false, false, false)
       RETURNING id, name, email, approval_status, password_set`;
   }
+  // Which person in the account is this record? Families often share one mobile, so the
+  // record goes to the profile with the same name — the account holder's own, or a family
+  // member's — and a new family profile is made for someone not there yet. Never silently
+  // into the account holder's own profile under someone else's name.
+  let profileNote: { id: string; name: string; relation: string; isNew: boolean } | null = null;
   if (!profileId) {
-    const [self] = await sql`SELECT id FROM patient_profiles WHERE account_id = ${acct.id} AND relation = 'self' ORDER BY created_at ASC LIMIT 1`;
-    profileId = (self?.id as string | undefined) ?? null;
-    if (!profileId) {
+    const profiles = await sql`SELECT id, relation, name FROM patient_profiles WHERE account_id = ${acct.id} ORDER BY (relation = 'self') DESC, created_at ASC`;
+    const same = profiles.find(pr => sameName(maybeDecrypt(pr.name as string | null) ?? '', name));
+    const self = profiles.find(pr => pr.relation === 'self');
+    if (same) {
+      profileId = String(same.id);
+      profileNote = { id: profileId, name: maybeDecrypt(same.name as string | null) ?? name, relation: String(same.relation), isNew: false };
+    } else {
+      const relation = self ? 'other' : 'self';
       profileId = `pp-${randomUUID()}`;
       const sex = ['M', 'F', 'Other'].includes(String(p.gender)) ? String(p.gender) : null;
       await sql`
         INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, blood_group, allergies, phone)
-        VALUES (${profileId}, ${acct.id}, 'self', ${maybeEncrypt(name)}, ${p.age == null ? null : Number(p.age)}, ${sex},
+        VALUES (${profileId}, ${acct.id}, ${relation}, ${maybeEncrypt(name)}, ${p.age == null ? null : Number(p.age)}, ${sex},
                 ${(p.blood_group as string | null) ?? null}, ${JSON.stringify(Array.isArray(p.allergies) ? p.allergies : [])}::jsonb, ${maybeEncrypt(phone || null)})`;
+      profileNote = { id: profileId, name, relation, isNew: true };
     }
   }
   await sql`INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id) VALUES (${acct.id}, ${p.id}, ${profileId}, ${p.clinic_id}) ON CONFLICT DO NOTHING`;
@@ -358,6 +377,8 @@ router.post('/link/:token', handle(async (req, res) => {
   logLoginSession(req, { id: Number(acct.id), name: acct.name as string, email, role: 'patient' }).catch(() => {});
   res.json({
     accessToken, refreshToken, passwordSet: acct.password_set !== false, phone: phone || null,
+    // Whose record this is in the account (a family member's, when the mobile is shared).
+    profile: profileNote,
     signInWith: /\.invalid$/i.test(email) ? (phone || null) : email,
     user: { id: Number(acct.id), name: acct.name, email, role: 'patient', clinicId: '', approvalStatus: 'approved' },
   });
