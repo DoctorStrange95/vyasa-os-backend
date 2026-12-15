@@ -349,6 +349,11 @@ router.post('/link/:token', handle(async (req, res) => {
   // member's — and a new family profile is made for someone not there yet. Never silently
   // into the account holder's own profile under someone else's name.
   let profileNote: { id: string; name: string; relation: string; isNew: boolean } | null = null;
+  if (profileId) {
+    // Already linked: say whose record it is, so the app opens that family member.
+    const [pr] = await sql`SELECT id, relation, name FROM patient_profiles WHERE id = ${profileId} AND account_id = ${acct.id}`;
+    if (pr) profileNote = { id: String(pr.id), name: maybeDecrypt(pr.name as string | null) ?? name, relation: String(pr.relation), isNew: false };
+  }
   if (!profileId) {
     const profiles = await sql`SELECT id, relation, name FROM patient_profiles WHERE account_id = ${acct.id} ORDER BY (relation = 'self') DESC, created_at ASC`;
     const same = profiles.find(pr => sameName(maybeDecrypt(pr.name as string | null) ?? '', name));
