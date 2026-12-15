@@ -320,8 +320,8 @@ router.post('/doctor/:slug/book', async (req: Request, res: Response) => {
  */
 export async function bookWithDoctor(slug: string, b: Record<string, any>, via?: { partnerId: number; partnerName: string }): Promise<{ status: number; body: Record<string, unknown> }> {
   const { patient_name, patient_phone, patient_email, patient_age, patient_gender, reason, preferred_date, preferred_time, clinic_id, consultation_type } = b;
-  // The public page offers in-person or video; it was never saved, so video bookings arrived as visits.
-  const consultType = consultation_type === 'video' ? 'video' : 'offline';
+  // In the clinic, a phone call or a video call — only what the doctor takes (checked below).
+  const consultType = consultation_type === 'video' ? 'video' : consultation_type === 'phone' ? 'phone' : 'offline';
 
   if (!patient_name?.trim() || !patient_phone?.trim()) {
     return { status: 400, body: { error: 'Name and phone are required' } };
@@ -332,11 +332,14 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
 
   try {
     const doctors = await sql`
-      SELECT id FROM users WHERE profile_slug = ${slug}
+      SELECT id, remote_phone, remote_video FROM users WHERE profile_slug = ${slug}
         AND public_profile_enabled = true AND accepting_patients = true
     `;
     if (!doctors.length) { return { status: 404, body: { error: 'Doctor not found' } }; }
     const doctorId = doctors[0].id as number;
+    if ((consultType === 'phone' && doctors[0].remote_phone === false) || (consultType === 'video' && doctors[0].remote_video === false)) {
+      return { status: 400, body: { error: `This doctor isn't taking ${consultType} consults right now. Please book a clinic visit.` } };
+    }
 
     // Idempotency: check if exact slot already booked
     const existing = await sql`
@@ -371,7 +374,7 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
       RETURNING id, status, created_at
     `;
     await addNotification(Number(doctorId), {
-      type: 'booking_request', title: `New booking — ${patient_name.trim()}`,
+      type: 'booking_request', title: `New ${consultType === 'phone' ? 'phone consult' : consultType === 'video' ? 'video consult' : 'booking'} — ${patient_name.trim()}`,
       message: `${preferred_date} at ${preferred_time}${reason?.trim() ? ` · ${reason.trim()}` : ''} (${via ? `booked by ${via.partnerName}` : 'from your public page'})`,
       entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
     });
