@@ -759,6 +759,32 @@ export async function runMigrations() {
       used_at TIMESTAMPTZ
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patient_login_links_patient ON patient_login_links(patient_id)`;
+  // Home readings a patient (or family member) records: BP, sugar, weight, SpO2 — and who sees them.
+  await sql`
+    CREATE TABLE IF NOT EXISTS home_readings (
+      id TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      v1 NUMERIC NOT NULL,
+      v2 NUMERIC,
+      v3 NUMERIC,
+      sugar_when TEXT,
+      taken_at TIMESTAMPTZ NOT NULL,
+      note TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_home_readings_profile ON home_readings(profile_id, taken_at DESC)`;
+  // "Show my readings" — a summary link for a consultation (30 days).
+  await sql`
+    CREATE TABLE IF NOT EXISTS reading_summaries (
+      token_hash TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL,
+      profile_id TEXT NOT NULL,
+      days INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    )`;
   // A prescription PDF sent on WhatsApp: a private link (unguessable, 90 days) instead of an attachment.
   await sql`
     CREATE TABLE IF NOT EXISTS rx_pdf_shares (
@@ -1476,6 +1502,8 @@ export async function runMigrations() {
       PRIMARY KEY (account_id, patient_id)
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patient_links_profile ON patient_links(profile_id)`;
+  // Live sharing is per hospital / clinic record: that clinic's doctors see this person's readings.
+  await sql`ALTER TABLE patient_links ADD COLUMN IF NOT EXISTS share_readings BOOLEAN NOT NULL DEFAULT false`;
   // A patient asking nearby doctors of a speciality to see them in person.
   // The first doctor to accept gets the visit (a confirmed booking).
   await sql`

@@ -34,6 +34,7 @@ import clinicPartners from './routes/clinicPartners';
 import syncRouter from './routes/sync';
 import teamRouter from './routes/team';
 import crmClinics from './routes/crmClinics';
+import readingsRouter from './routes/readings';
 import { doctorSide as doctorPartners, partnerSide as partnerLinks, inviteSide as partnerInvite, loginLinkSide } from './routes/doctorPartners';
 import { startFollowUpReminders } from './lib/followups';
 import shareCards from './routes/shareCards';
@@ -348,6 +349,7 @@ app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
 app.use('/portal', portalFiles);          // the patient's files (before the portal router)
 app.use('/patient-files', doctorFiles);   // files patients sent, for doctors
+app.use('/portal', readingsRouter);      // home readings (BP, sugar…) — before the portal router
 app.use('/portal', portalRouter);
 // A pharmacy's stock and picking an order from it (after the portal routes).
 app.use('/portal', partnerStockRouter);

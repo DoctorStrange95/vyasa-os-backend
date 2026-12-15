@@ -6,6 +6,7 @@ import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
 import { putFile, sniffType, storageReady } from '../lib/storage';
+import { readingsFor } from '../lib/readings';
 
 /**
  * Allergies are a list. Accept "Penicillin, Sulfa" or a stored text value too — one oddly saved
@@ -202,6 +203,22 @@ router.post('/', async (req: Request, res: Response) => {
 
 // A sign-in link for the patient, sent with their prescription on WhatsApp:
 // it opens their records without a form (once, within 30 days).
+/**
+ * The patient's home readings (BP, sugar…) — only when they chose to share them live with this
+ * clinic (Vyasa patient app → My readings → Share). Last 90 days.
+ */
+router.get('/:id/home-readings', async (req: Request, res: Response) => {
+  const [p] = await sql`
+    SELECT id FROM patients
+    WHERE id = ${req.params.id} AND deleted_at IS NULL
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const links = await sql`SELECT profile_id FROM patient_links WHERE patient_id = ${p.id} AND share_readings = true AND profile_id IS NOT NULL`;
+  const linked = await sql`SELECT 1 AS x FROM patient_links WHERE patient_id = ${p.id} LIMIT 1`;
+  const profiles = [...new Set(links.map(l => String(l.profile_id)))];
+  res.json({ shared: profiles.length > 0, onVyasa: linked.length > 0, readings: await readingsFor(profiles, 90) });
+});
+
 /**
  * The prescription PDF, kept so it can go on WhatsApp as a link (WhatsApp links can't carry a file).
  * Body: { file: "data:application/pdf;base64,…", fileName }. Returns { url } — a private page, 90 days.

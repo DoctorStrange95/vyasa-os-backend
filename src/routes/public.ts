@@ -1,3 +1,5 @@
+import { maybeDecrypt } from '../lib/crypto';
+import { readingsFor } from '../lib/readings';
 import { fileLink } from '../lib/storage';
 import { createHash } from 'crypto';
 import { Router, Request, Response } from 'express';
@@ -418,6 +420,22 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
  * its details, every doctor there that patients can find, and its pharmacy and
  * lab when they take orders from patients.
  */
+/** "Show my readings": a patient's home readings summary for a consultation (link valid 30 days). */
+router.get('/readings/:token', async (req: Request, res: Response) => {
+  try {
+    const hash = createHash('sha256').update(String(req.params.token)).digest('hex');
+    const [s] = await sql`
+      SELECT r.profile_id, r.days, r.created_at, pp.name, pp.age, pp.sex
+      FROM reading_summaries r JOIN patient_profiles pp ON pp.id = r.profile_id
+      WHERE r.token_hash = ${hash} AND r.expires_at > NOW()`;
+    if (!s) return res.status(404).json({ error: 'This readings link has expired. Ask the patient to share it again.' });
+    res.json({
+      name: maybeDecrypt(s.name as string | null) ?? '', age: s.age ?? null, sex: s.sex ?? '', days: Number(s.days), sharedAt: s.created_at,
+      readings: await readingsFor([String(s.profile_id)], Number(s.days)),
+    });
+  } catch (e) { console.error('[public readings]', e); res.status(500).json({ error: 'Could not open the readings' }); }
+});
+
 /** A prescription PDF sent on WhatsApp: who it's from, and a short-lived link to open the file. */
 router.get('/rx/:token', async (req: Request, res: Response) => {
   try {
