@@ -35,6 +35,72 @@ function sameName(a: string, b: string): boolean {
   const [short, long] = x.length <= y.length ? [x, y] : [y, x];
   return short.every(t => long.includes(t));
 }
+
+/**
+ * Clearly two different people: both names known and the first names differ.
+ * "Ravi Das" / "R. Das" / "Ravindra Das" are NOT clearly different (an initial or a
+ * shorter form of the same first name), nor is an empty or "Walk-in Patient" name.
+ */
+function clearlyDifferent(a: string, b: string): boolean {
+  const first = (x: string) => x.toLowerCase().replace(/\b(mr|mrs|ms|miss|smt|shri|sri|dr|master|baby|late)\b\.?/g, ' ')
+    .replace(/[^a-zऀ-෿ ]+/g, ' ').split(/\s+/).filter(Boolean)[0] ?? '';
+  const x = first(a), y = first(b);
+  if (x.length < 3 || y.length < 3) return false;
+  if (['patient', 'walk', 'unknown', 'baby'].includes(x) || ['patient', 'walk', 'unknown', 'baby'].includes(y)) return false;
+  return !x.startsWith(y) && !y.startsWith(x);
+}
+
+/**
+ * Until 15 Dec 2026 (02:40 IST) a prescription link opened on a shared family mobile
+ * filed the record under the account holder's own profile, even when it was someone
+ * else's. Put those back: each such record goes to the family member with that name,
+ * made if they aren't in the account yet. Only records that came in through a link
+ * before the fix, under the account holder's own profile, with a clearly different
+ * name; never a record the patient placed by hand. Returns who got records.
+ */
+const LINK_FIX_AT = '2026-12-14T21:30:00Z';
+async function refileMisfiled(accountId: number): Promise<{ profileId: string; name: string; isNew: boolean }[]> {
+  const rows = await sql`
+    SELECT pl.patient_id, pp.id AS self_id, pp.name AS self_name,
+           p.name AS rec_name, p.age, p.gender, p.blood_group, p.allergies, p.phone
+    FROM patient_links pl
+    JOIN patient_profiles pp ON pp.id = pl.profile_id AND pp.account_id = pl.account_id AND pp.relation = 'self'
+    JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
+    WHERE pl.account_id = ${accountId} AND pl.moved_by_hand = false
+      AND EXISTS (SELECT 1 FROM patient_login_links l
+                  WHERE l.account_id = pl.account_id AND l.patient_id = pl.patient_id
+                    AND l.used_at IS NOT NULL AND l.used_at < ${LINK_FIX_AT}::timestamptz)`;
+  const misfiled = rows.filter(r => clearlyDifferent(maybeDecrypt(r.self_name as string | null) ?? '', maybeDecrypt(r.rec_name as string | null) ?? ''));
+  if (!misfiled.length) return [];
+  const profiles = (await sql`SELECT id, relation, name FROM patient_profiles WHERE account_id = ${accountId}`)
+    .map(pr => ({ id: String(pr.id), relation: String(pr.relation), name: maybeDecrypt(pr.name as string | null) ?? '' }));
+  const moved: { profileId: string; name: string; isNew: boolean }[] = [];
+  for (const r of misfiled) {
+    const name = maybeDecrypt(r.rec_name as string | null) ?? '';
+    let target = profiles.find(pr => pr.relation !== 'self' && sameName(pr.name, name));
+    let isNew = false;
+    if (!target) {
+      if (profiles.length >= MAX_PROFILES) continue;   // account full: leave it for the patient to place by hand
+      const id = `pp-${randomUUID()}`;
+      const sex = SEXES.includes(String(r.gender)) ? String(r.gender) : null;
+      await sql`
+        INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, blood_group, allergies, phone)
+        VALUES (${id}, ${accountId}, 'other', ${maybeEncrypt(name)}, ${r.age == null ? null : Number(r.age)}, ${sex},
+                ${(r.blood_group as string | null) ?? null}, ${JSON.stringify(Array.isArray(r.allergies) ? r.allergies : [])}::jsonb,
+                ${maybeEncrypt(maybeDecrypt(r.phone as string | null) ?? null)})`;
+      target = { id, relation: 'other', name };
+      profiles.push(target);
+      isNew = true;
+    }
+    // Only if it is still where the old link put it (another request may have moved it meanwhile).
+    const done = await sql`
+      UPDATE patient_links SET profile_id = ${target.id}
+      WHERE account_id = ${accountId} AND patient_id = ${r.patient_id} AND profile_id = ${r.self_id} AND moved_by_hand = false
+      RETURNING patient_id`;
+    if (done.length && !moved.some(m => m.profileId === target!.id)) moved.push({ profileId: target.id, name: target.name, isNew });
+  }
+  return moved;
+}
 const SEXES = ['M', 'F', 'Other'];
 const BLOOD = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
 const CODE_MINUTES = 10;
@@ -350,7 +416,13 @@ router.post('/link/:token', handle(async (req, res) => {
   // into the account holder's own profile under someone else's name.
   let profileNote: { id: string; name: string; relation: string; isNew: boolean } | null = null;
   if (profileId) {
-    // Already linked: say whose record it is, so the app opens that family member.
+    // Already linked — by an old link, perhaps under the wrong person: put it right first.
+    try {
+      await refileMisfiled(Number(acct.id));
+      const [now] = await sql`SELECT profile_id FROM patient_links WHERE account_id = ${acct.id} AND patient_id = ${p.id}`;
+      if (now?.profile_id) profileId = String(now.profile_id);
+    } catch (e) { console.error('[portal link refile]', e); }
+    // Say whose record it is, so the app opens that family member.
     const [pr] = await sql`SELECT id, relation, name FROM patient_profiles WHERE id = ${profileId} AND account_id = ${acct.id}`;
     if (pr) profileNote = { id: String(pr.id), name: maybeDecrypt(pr.name as string | null) ?? name, relation: String(pr.relation), isNew: false };
   }
@@ -598,8 +670,11 @@ router.get('/me', requireAuth, handle(async (req, res) => {
     // Opened from a doctor's login link: no password chosen yet.
     passwordSet: u.password_set !== false };
   if (role === 'patient') {
+    // A family member's prescriptions filed under the account holder by an old link go to their own profile.
+    let refiled: Awaited<ReturnType<typeof refileMisfiled>> = [];
+    try { refiled = await refileMisfiled(Number(userId)); } catch (e) { console.error('[portal refile]', e); }
     const rows = await sql`SELECT * FROM patient_profiles WHERE account_id = ${userId} ORDER BY (relation = 'self') DESC, created_at ASC`;
-    res.json({ account, profiles: rows.map(profileToApi) }); return;
+    res.json({ account, profiles: rows.map(profileToApi), refiled }); return;
   }
   if (role === 'pharmacy' || role === 'lab') {
     const [p] = await sql`SELECT * FROM partners WHERE user_id = ${userId}`;
@@ -889,7 +964,7 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     JOIN patient_links pl ON pl.patient_id = l.patient_id AND pl.account_id = ${me}
     ORDER BY l.ordered_at DESC LIMIT 300`;
   const records = await sql`
-    SELECT pl.patient_id, pl.profile_id, p.mrn, c.name AS clinic_name, o.name AS org_name
+    SELECT pl.patient_id, pl.profile_id, p.mrn, p.name AS p_name, c.name AS clinic_name, o.name AS org_name
     FROM patient_links pl
     JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
     LEFT JOIN clinics c ON c.id = p.clinic_id
@@ -914,8 +989,43 @@ router.get('/records', requireAuth, handle(async (req, res) => {
       unit: l.unit ?? '', refRange: l.ref_range ?? '', params: l.params ?? null, resultTime: l.result_time ?? l.report_date ?? null,
       labName: l.lab_name ?? '', hasReport: !!l.has_report,
     })),
-    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r) })),
+    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r), name: maybeDecrypt(r.p_name as string | null) ?? '' })),
   });
+}));
+
+/**
+ * "Whose record is this?": the patient moves one hospital record (its prescriptions,
+ * reports and discharge papers) to another person in the account, or to a new family
+ * member. A record placed by hand is never moved automatically again.
+ */
+router.post('/records/:patientId/owner', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const b = req.body ?? {};
+  const [link] = await sql`SELECT patient_id FROM patient_links WHERE account_id = ${me} AND patient_id = ${String(req.params.patientId)}`;
+  if (!link) { res.status(404).json({ error: 'Record not found in your account' }); return; }
+  let profileId = str(b.profileId, 80);
+  if (profileId) {
+    const [pr] = await sql`SELECT id FROM patient_profiles WHERE id = ${profileId} AND account_id = ${me}`;
+    if (!pr) { res.status(404).json({ error: 'Choose someone in your account' }); return; }
+  } else {
+    const name = str(b.newName, 120);
+    if (name.length < 2) fail('Enter the full name');
+    const relation = RELATIONS.includes(str(b.relation, 20)) && str(b.relation, 20) !== 'self' ? str(b.relation, 20) : 'other';
+    const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM patient_profiles WHERE account_id = ${me}`;
+    if (n >= MAX_PROFILES) fail(`An account can hold up to ${MAX_PROFILES} people`);
+    const [p] = await sql`SELECT age, gender, blood_group, allergies, phone FROM patients WHERE id = ${link.patient_id}`;
+    profileId = `pp-${randomUUID()}`;
+    const sex = SEXES.includes(String(p?.gender)) ? String(p?.gender) : null;
+    await sql`
+      INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, blood_group, allergies, phone)
+      VALUES (${profileId}, ${me}, ${relation}, ${maybeEncrypt(name)}, ${p?.age == null ? null : Number(p.age)}, ${sex},
+              ${(p?.blood_group as string | null) ?? null}, ${JSON.stringify(Array.isArray(p?.allergies) ? p.allergies : [])}::jsonb,
+              ${maybeEncrypt(maybeDecrypt((p?.phone as string | null) ?? null) ?? null)})`;
+  }
+  await sql`UPDATE patient_links SET profile_id = ${profileId}, moved_by_hand = true WHERE account_id = ${me} AND patient_id = ${link.patient_id}`;
+  const [row] = await sql`SELECT * FROM patient_profiles WHERE id = ${profileId}`;
+  res.json({ ok: true, profile: profileToApi(row) });
 }));
 
 router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {

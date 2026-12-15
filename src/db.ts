@@ -1504,6 +1504,8 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_patient_links_profile ON patient_links(profile_id)`;
   // Live sharing is per hospital / clinic record: that clinic's doctors see this person's readings.
   await sql`ALTER TABLE patient_links ADD COLUMN IF NOT EXISTS share_readings BOOLEAN NOT NULL DEFAULT false`;
+  // The patient chose whose record this is ("Whose record is this?"): never moved automatically again.
+  await sql`ALTER TABLE patient_links ADD COLUMN IF NOT EXISTS moved_by_hand BOOLEAN NOT NULL DEFAULT false`;
   // A patient asking nearby doctors of a speciality to see them in person.
   // The first doctor to accept gets the visit (a confirmed booking).
   await sql`
