@@ -209,6 +209,19 @@ router.post('/', async (req: Request, res: Response) => {
         sendMail(acct.email as string, m.subject, m.html);
       }
     }
+    // Asked to pay before the visit and not paid yet: hold this prescription too.
+    if (!tele) {
+      const [unpaid] = await sql`
+        SELECT id, pay_first_amount, amount_paid FROM appointments
+        WHERE patient_id = ${patientId} AND date = ${todayIst} AND status IN ('scheduled', 'confirmed', 'checked-in', 'in-consult')
+          AND pay_first_amount IS NOT NULL AND payment_status IN ('requested', 'reported')
+        ORDER BY time LIMIT 1`;
+      if (unpaid) {
+        await sql`UPDATE visits SET appointment_id = ${unpaid.id}, held_for_payment = true WHERE id = ${visit.id}`;
+        visit.appointment_id = unpaid.id; visit.held_for_payment = true;
+        paymentRequested = { amount: Math.max(0, Number(unpaid.pay_first_amount) - Number(unpaid.amount_paid || 0)) };
+      }
+    }
   } catch (e) { console.error('[visit→payment request]', e); }
   await sql`
     UPDATE appointments SET status = 'completed', completed_at = NOW()

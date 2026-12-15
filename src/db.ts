@@ -1569,6 +1569,8 @@ export async function runMigrations() {
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id TEXT`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS tele_fee INTEGER`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_status TEXT`;
+  // Doctor takes payment before the visit ("advance"): the amount asked when the booking was confirmed.
+  await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS pay_first_amount INTEGER`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_ref TEXT`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS paid_reported_at TIMESTAMPTZ`;
   await sql`ALTER TABLE appointments ADD COLUMN IF NOT EXISTS payment_received_at TIMESTAMPTZ`;

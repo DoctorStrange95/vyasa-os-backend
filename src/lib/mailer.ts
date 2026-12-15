@@ -359,7 +359,7 @@ export function newBookingDoctorEmail(d: {
 export function bookingConfirmedPatientEmail(d: {
   patientName: string; doctorName: string; date: string; time: string;
   clinicName?: string; clinicAddress?: string; clinicPhone?: string; fee?: number | null;
-  mode?: string; meetLink?: string;
+  mode?: string; meetLink?: string; payFirst?: number | null;
 }): { subject: string; html: string } {
   // Names are stored with "Dr." already — don't print "Dr. Dr.".
   const doctor = `Dr. ${d.doctorName.replace(/^dr\.?\s*/i, '')}`;
@@ -369,7 +369,8 @@ export function bookingConfirmedPatientEmail(d: {
     subject: `✅ ${kind[0].toUpperCase()}${kind.slice(1)} confirmed — ${doctor}, ${d.date} ${d.time}`,
     html: layout(`Your ${kind} is confirmed`, `
       <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.patientName)}, ${escapeHtml(doctor)} has confirmed your ${kind}.</p>
-      ${d.mode === 'video' && d.meetLink ? `<p style="margin:18px 0"><a href="${escapeHtml(d.meetLink)}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Join the video call →</a></p>
+      ${d.payFirst ? `<p style="background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:12px 14px;color:#92400e;font-size:14px;line-height:1.7"><b>Please pay ₹${d.payFirst} to confirm.</b> Open the Vyasa app → Payment due, pay to the doctor's UPI ID, then tap “I've paid”.${d.mode === 'video' ? ' The video link opens once the doctor confirms your payment.' : ''}</p>` : ''}
+      ${d.mode === 'video' && d.meetLink && !d.payFirst ? `<p style="margin:18px 0"><a href="${escapeHtml(d.meetLink)}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Join the video call →</a></p>
       <p style="color:#94a3b8;font-size:12px">Open this link at the time below, on your phone or computer. No app or account needed.</p>` : ''}
       ${d.mode === 'phone' ? `<p style="color:#0f172a;font-size:14px;line-height:1.7"><b>The doctor will call you</b> on your registered mobile number at the time below. Keep your phone with you.</p>` : ''}
       <table cellpadding="6" style="font-size:14px;color:#0f172a">

@@ -46,6 +46,7 @@ function toApi(r: Record<string, any>) {
     // The patient's phone from their record, so Call / WhatsApp work from the schedule and OPD.
     patientPhone: maybeDecrypt(r.patient_phone_enc as string | null) ?? undefined,
     paymentStatus: r.payment_status ?? null,
+    payFirstAmount: r.pay_first_amount == null ? null : Number(r.pay_first_amount),
     paymentRef: r.payment_ref ?? '',
     checkedInAt: r.checked_in_at ?? null,
     startedAt: r.started_at ?? null,
@@ -177,7 +178,7 @@ router.post('/:id/payment', async (req: Request, res: Response) => {
   const action = req.body?.action === 'waive' ? 'waived' : 'received';
   const [a] = await sql`
     UPDATE appointments SET payment_status = ${action}, payment_received_at = NOW(),
-      amount_paid = CASE WHEN ${action} = 'received' THEN GREATEST(COALESCE(amount_paid, 0), COALESCE(consultation_fee, 0)) ELSE amount_paid END
+      amount_paid = CASE WHEN ${action} = 'received' THEN GREATEST(COALESCE(amount_paid, 0), COALESCE(consultation_fee, 0), COALESCE(pay_first_amount, 0)) ELSE amount_paid END
     WHERE id = ${req.params.id}
       AND (doctor_id = ${userId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId})
     RETURNING *`;

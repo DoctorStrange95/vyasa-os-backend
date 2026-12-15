@@ -767,7 +767,10 @@ function bookingToApi(b: Record<string, any>) {
     doctorName: b.doctor_name ?? '', specialty: b.specialty ?? '', doctorSlug: b.profile_slug ?? '',
     clinicName: b.org_name && b.org_name !== b.clinic_name ? `${b.org_name} — ${b.clinic_name}` : (b.clinic_name ?? ''),
     clinicAddress: b.clinic_address ?? '', clinicPhone: b.clinic_phone ?? '', fee: b.clinic_fee != null ? Number(b.clinic_fee) : null,
-    consultationType: b.consultation_type ?? 'offline', meetingLink: b.status === 'confirmed' ? (b.meeting_link ?? '') : '',
+    consultationType: b.consultation_type ?? 'offline',
+    meetingLink: b.status === 'confirmed' && !b.pay_pending ? (b.meeting_link ?? '') : '',
+    // The doctor wants payment before the visit and hasn't marked it received yet.
+    payPending: !!b.pay_pending,
   };
 }
 
@@ -843,7 +846,9 @@ router.get('/bookings', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
   const rows = await sql`
     SELECT br.*, u.name AS doctor_name, u.specialty, u.profile_slug, c.name AS clinic_name, c.address AS clinic_address,
-           c.phone AS clinic_phone, c.fee AS clinic_fee, o.name AS org_name
+           c.phone AS clinic_phone, c.fee AS clinic_fee, o.name AS org_name,
+           (SELECT a.payment_status IN ('requested', 'reported') AND a.pay_first_amount IS NOT NULL
+              FROM appointments a WHERE a.id = br.appointment_id) AS pay_pending
     FROM booking_requests br
     JOIN users u ON u.id = br.doctor_id
     LEFT JOIN clinics c ON c.id = br.clinic_id
@@ -1051,7 +1056,9 @@ function careToApi(r: Record<string, any>) {
   return {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
-    mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' ? (r.meeting_link ?? '') : '',
+    mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' && !r.pay_pending ? (r.meeting_link ?? '') : '',
+    // The doctor wants payment before the consult and hasn't marked it received yet.
+    payPending: !!r.pay_pending,
     // Asked from one doctor's page: that doctor's name (others only if the patient widens).
     directDoctor: r.direct_doctor_id ? (r.direct_doctor_name ?? '') : null,
     // Linked request (clinic visit + video/phone "too"), and whether this one closed because the other was accepted.
@@ -1253,6 +1260,8 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
            c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, c.lat AS clinic_lat, c.lng AS clinic_lng,
            -- The consultation it led to: once the visit is done, the request is history.
            (SELECT a.status FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS appt_status,
+           (SELECT a.payment_status IN ('requested', 'reported') AND a.pay_first_amount IS NOT NULL
+              FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS pay_pending,
            (SELECT COALESCE(NULLIF(p.doctor_name, ''), d.name) FROM users d LEFT JOIN pad_settings p ON p.user_id = d.id WHERE d.id = cr.direct_doctor_id) AS direct_doctor_name
     FROM care_requests cr
     LEFT JOIN users u ON u.id = cr.accepted_by
@@ -1283,15 +1292,18 @@ router.post('/care-requests/:id/cancel', requireAuth, handle(async (req, res) =>
 router.get('/payments', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
   const rows = await sql`
-    SELECT a.id, a.date, a.consultation_fee, a.amount_paid, a.payment_status, a.payment_ref, a.consultation_type, a.patient_name,
-           u.name AS doctor_name, u.upi_id, u.payment_qr_url, pl.profile_id
+    SELECT a.id, a.date, a.time, a.status AS apt_status, a.consultation_fee, a.amount_paid, a.pay_first_amount, a.payment_status, a.payment_ref,
+           a.consultation_type, a.patient_name, u.name AS doctor_name, u.upi_id, u.payment_qr_url, pl.profile_id
     FROM appointments a
     JOIN patient_links pl ON pl.patient_id = a.patient_id AND pl.account_id = ${req.user!.userId}
     LEFT JOIN users u ON u.id = a.doctor_id
-    WHERE a.payment_status IN ('requested', 'reported')
+    WHERE a.payment_status IN ('requested', 'reported') AND a.status <> 'cancelled'
     ORDER BY a.date DESC LIMIT 20`;
   res.json(rows.map(r => ({
-    appointmentId: r.id, date: r.date, amount: Math.max(0, Number(r.consultation_fee || 0) - Number(r.amount_paid || 0)),
+    appointmentId: r.id, date: r.date, time: r.time ?? '',
+    amount: Math.max(0, Number(r.pay_first_amount ?? r.consultation_fee ?? 0) - Number(r.amount_paid || 0)),
+    // Asked when the booking was confirmed: pay before the visit (not after it).
+    beforeVisit: r.pay_first_amount != null && r.apt_status !== 'completed',
     status: r.payment_status, ref: r.payment_ref ?? '', mode: r.consultation_type, patientName: r.patient_name, profileId: r.profile_id ?? null,
     doctorName: r.doctor_name ?? '', upiId: r.upi_id ?? '', qrUrl: r.payment_qr_url ?? '',
   })));

@@ -19,6 +19,7 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
     return;
   }
   const aptId = `BOOK-${booking.id}-${Date.now()}`;
+  let payFirstAmount: number | null = null;
   const [existingClinic] = await sql`SELECT id FROM clinics WHERE owner_id = ${userId} LIMIT 1`;
   const aptClinicId = (booking.clinic_id as string | null) ?? existingClinic?.id ?? null;
 
@@ -50,9 +51,21 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
       const [d] = await sql`SELECT COALESCE(tele_fee, consultation_fee, 0)::int AS fee FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
       fee = Number(d?.fee) || 0;
     }
+    // Doctor asks for payment first: once confirmed, the patient pays before the visit —
+    // the whole phone / video fee, or the advance for a clinic visit. Only for bookings
+    // from a patient account (that's where they see the payment and tap "I've paid").
+    let payFirst: number | null = null;
+    if (booking.account_id && recordId) {
+      const [d] = await sql`
+        SELECT advance_payment, advance_amount, upi_id, payment_qr_url FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
+      if (d?.advance_payment === true && (d.upi_id || d.payment_qr_url)) {
+        const amt = consultType === 'phone' || consultType === 'video' ? (fee || Number(d.advance_amount) || 0) : (Number(d.advance_amount) || 0);
+        if (amt > 0) payFirst = amt;
+      }
+    }
     await sql`
       INSERT INTO appointments (id, clinic_id, patient_id, patient_name, patient_age, patient_gender, doctor_id,
-        date, time, reason, status, consultation_type, google_meet_link, consultation_fee)
+        date, time, reason, status, consultation_type, google_meet_link, consultation_fee, pay_first_amount, payment_status)
       VALUES (
         ${aptId}, ${aptClinicId}, ${recordId}, ${booking.patient_name as string},
         ${booking.patient_age ? Number(booking.patient_age) : null},
@@ -64,10 +77,13 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
         'scheduled',
         ${consultType},
         ${meetLink},
-        ${fee}
+        ${fee},
+        ${payFirst},
+        ${payFirst ? 'requested' : null}
       )
       ON CONFLICT DO NOTHING
     `.catch((e) => console.error('[booking→appointment]', e));
+    payFirstAmount = payFirst;
     await sql`UPDATE booking_requests SET appointment_id = ${aptId} WHERE id = ${booking.id}`.catch(() => {});
   }
 
@@ -89,6 +105,7 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
         clinicPhone: (doc?.clinic_phone as string) || undefined,
         fee: doc?.consultation_fee ? Number(doc.consultation_fee) : null,
         mode: (booking.consultation_type as string | null) ?? 'offline', meetLink: joinLink,
+        payFirst: payFirstAmount,
       });
       sendMail(booking.patient_email as string, mail.subject, mail.html);
     }
