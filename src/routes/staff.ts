@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
 import { requireAuth, setBlocked } from '../middleware/auth';
 import sql from '../db';
 import { auditFromReq } from '../lib/audit';
@@ -192,7 +193,6 @@ router.post('/create', async (req: Request, res: Response) => {
   const clinicIds = clinics.map(c => c.id as string);
   const assignClinic = clinicIds[0] ?? null;
 
-  const bcrypt = await import('bcryptjs');
   const tempPass = Math.random().toString(36).slice(-10) + 'A1!';
   const passwordHash = await bcrypt.hash(tempPass, 10);
 

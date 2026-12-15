@@ -9,6 +9,13 @@ const router = Router();
 router.use(requireAuth);
 
 const PRICE_ROLES = ['clinic_manager', 'admin', 'billing', 'receptionist'];
+// Bills are money: nurses, lab techs and pharmacists can read them but never change them.
+const READ_ONLY_ROLES = ['nurse', 'labtech', 'pharmacist'];
+function canWriteBills(req: Request, res: Response): boolean {
+  if (!READ_ONLY_ROLES.includes(req.user!.role)) return true;
+  res.status(403).json({ error: 'Only billing, reception, the admin or the doctor can change bills' });
+  return false;
+}
 const CATEGORIES = ['consultation', 'bed', 'investigation', 'medicine', 'procedure', 'service', 'other'];
 const MODES = ['cash', 'upi', 'card', 'insurance', 'bank', 'other'];
 const num = (v: unknown, min = 0, max = 10_000_000) => {
@@ -116,6 +123,7 @@ router.get('/bills/:id', async (req: Request, res: Response) => {
 
 // ─── Create ──────────────────────────────────────────────────────────────────
 router.post('/bills', async (req: Request, res: Response) => {
+  if (!canWriteBills(req, res)) return;
   const { userId, clinicId: tokenClinic } = req.user!;
   const b = req.body ?? {};
   const id = str(b.id, 80) || `bill-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -148,6 +156,7 @@ router.post('/bills', async (req: Request, res: Response) => {
 
 // ─── Edit items / discount / notes / cancel ──────────────────────────────────
 router.patch('/bills/:id', async (req: Request, res: Response) => {
+  if (!canWriteBills(req, res)) return;
   const { userId, clinicId } = req.user!;
   const cur = await findBill(String(req.params.id), userId, clinicId);
   if (!cur) return res.status(404).json({ error: 'Bill not found' });
@@ -168,6 +177,7 @@ router.patch('/bills/:id', async (req: Request, res: Response) => {
 
 // ─── Payments ────────────────────────────────────────────────────────────────
 router.post('/bills/:id/payments', async (req: Request, res: Response) => {
+  if (!canWriteBills(req, res)) return;
   const { userId, clinicId, name } = req.user!;
   const cur = await findBill(String(req.params.id), userId, clinicId);
   if (!cur) return res.status(404).json({ error: 'Bill not found' });
@@ -189,6 +199,7 @@ router.post('/bills/:id/payments', async (req: Request, res: Response) => {
 
 // Remove a payment entered by mistake.
 router.delete('/bills/:id/payments/:pid', async (req: Request, res: Response) => {
+  if (!canWriteBills(req, res)) return;
   const { userId, clinicId } = req.user!;
   const cur = await findBill(String(req.params.id), userId, clinicId);
   if (!cur) return res.status(404).json({ error: 'Bill not found' });

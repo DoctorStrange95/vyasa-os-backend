@@ -33,6 +33,17 @@ function pharmacy(req: Request, res: Response): number | null {
 }
 
 /** "2027-03" → last day of that month; '' → null. */
+/** A DATE column as YYYY-MM-DD — the database driver hands DATEs back as JS Dates. */
+function isoDate(v: unknown): string | null {
+  if (v == null || v === '') return null;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return null;
+    return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+  }
+  const m = String(v).match(/^\d{4}-\d{2}-\d{2}/);
+  return m ? m[0] : null;
+}
+
 function expiryDate(v: unknown): string | null {
   const m = /^(\d{4})-(\d{2})$/.exec(str(v, 7));
   if (!m) return null;
@@ -55,14 +66,14 @@ function itemFields(b: Record<string, unknown>) {
 
 function itemToApi(i: Record<string, any>, batches: Record<string, any>[] = []) {
   const live = batches.filter(b => Number(b.qty) > 0);
-  const nearest = live.map(b => b.expiry).filter(Boolean).sort()[0] ?? null;
+  const nearest = live.map(b => isoDate(b.expiry)).filter((x): x is string => !!x).sort()[0] ?? null;
   return {
     id: i.id, name: i.name, brand: i.brand ?? '', salt: i.salt ?? '', form: i.form ?? '', strength: i.strength ?? '', unit: i.unit ?? '',
     barcode: i.barcode ?? '', hsn: i.hsn ?? '', gstPct: i.gst_pct == null ? null : Number(i.gst_pct), mrp: i.mrp == null ? null : Number(i.mrp),
     rack: i.rack ?? '', reorderLevel: Number(i.reorder_level ?? 0),
-    stock: live.reduce((t, b) => t + Number(b.qty), 0), nearestExpiry: nearest ? String(nearest).slice(0, 10) : null,
+    stock: live.reduce((t, b) => t + Number(b.qty), 0), nearestExpiry: nearest,
     batches: batches.map(b => ({
-      id: b.id, batchNo: b.batch_no, expiry: b.expiry ? String(b.expiry).slice(0, 10) : null, qty: Number(b.qty),
+      id: b.id, batchNo: b.batch_no, expiry: isoDate(b.expiry), qty: Number(b.qty),
       purchasePrice: b.purchase_price == null ? null : Number(b.purchase_price), mrp: b.mrp == null ? null : Number(b.mrp),
       supplier: b.supplier ?? '', receivedAt: b.received_at,
     })),
