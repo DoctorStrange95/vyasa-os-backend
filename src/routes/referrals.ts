@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { drName } from '../lib/mailer';
 
 const router = Router();
 router.use(requireAuth);
@@ -120,7 +121,7 @@ router.post('/', async (req: Request, res: Response) => {
       Number(receivingDoctorId),
       'referral_received',
       'Patient Referral',
-      `Dr. ${refDoc?.name ?? 'A colleague'} has referred a patient to you: ${patientName.trim()}. Reason: ${reason.trim().slice(0, 100)}`,
+      `${refDoc?.name ? drName(refDoc.name as string) : 'A colleague'} has referred a patient to you: ${patientName.trim()}. Reason: ${reason.trim().slice(0, 100)}`,
       'referral',
       String(referral.id),
     );
@@ -214,7 +215,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       const [recDoc] = await sql`SELECT name FROM users WHERE id = ${userId}`;
       await notify(
         Number(referral.referring_doctor_id), 'referral_accepted', 'Referral Accepted',
-        `Dr. ${recDoc?.name ?? 'The doctor'} has accepted your referral for ${referral.patient_name as string}.`,
+        `${recDoc?.name ? drName(recDoc.name as string) : 'The doctor'} has accepted your referral for ${referral.patient_name as string}.`,
         'referral', String(referralId),
       );
     } else if (action === 'decline') {
@@ -226,7 +227,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       const [recDoc] = await sql`SELECT name FROM users WHERE id = ${userId}`;
       await notify(
         Number(referral.referring_doctor_id), 'referral_declined', 'Referral Declined',
-        `Dr. ${recDoc?.name ?? 'The doctor'} has declined your referral for ${referral.patient_name as string}.${declinedReason ? ` Reason: ${declinedReason}` : ''}`,
+        `${recDoc?.name ? drName(recDoc.name as string) : 'The doctor'} has declined your referral for ${referral.patient_name as string}.${declinedReason ? ` Reason: ${declinedReason}` : ''}`,
         'referral', String(referralId),
       );
     } else {

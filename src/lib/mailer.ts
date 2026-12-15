@@ -231,7 +231,7 @@ export function partnerApplicationNotification(application: {
 export function approvalEmail(doctorName: string): { subject: string; html: string } {
   return {
     subject: '🎉 Your Vyasa account is verified — welcome aboard!',
-    html: layout('Congratulations, Dr. ' + doctorName + '!', `
+    html: layout('Congratulations, ' + drName(doctorName) + '!', `
       <p style="color:#475569;font-size:14px;line-height:1.7">
         Your medical registration has been <strong>verified</strong> and your account is now active.
         You can sign in and start using the full Vyasa Health OS platform — digital prescriptions,
@@ -255,7 +255,7 @@ export function rejectionEmail(doctorName: string, reason: string, rejectedAt?: 
   return {
     subject: 'Your Vyasa registration — updates needed',
     html: layout('Registration update needed', `
-      <p style="color:#475569;font-size:14px;line-height:1.7">Hi Dr. ${doctorName},</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${drName(doctorName)},</p>
       <p style="color:#475569;font-size:14px;line-height:1.7">
         Thank you for registering with Vyasa Integrated Healthcare. Your account requires updates before approval.
       </p>
@@ -279,7 +279,7 @@ export function approvalEmailWithTime(doctorName: string, approvedAt?: Date): { 
 
   return {
     subject: '🎉 Your Vyasa account is verified — welcome aboard!',
-    html: layout('Congratulations, Dr. ' + doctorName + '!', `
+    html: layout('Congratulations, ' + drName(doctorName) + '!', `
       <p style="color:#475569;font-size:14px;line-height:1.7">
         Your medical registration has been <strong>verified</strong> and your account is now active.
         You can sign in and start using the full Vyasa Health OS platform — digital prescriptions,
@@ -303,7 +303,7 @@ export function newUserRegistrationEmail(d: {
   degrees: string; regNumber: string; regState: string; city?: string; state?: string;
 }): { subject: string; html: string } {
   return {
-    subject: `📝 New doctor registration: Dr. ${d.doctorName}`,
+    subject: `📝 New doctor registration: ${drName(d.doctorName)}`,
     html: layout('New Registration Pending Review', `
       <p style="color:#475569;font-size:14px;line-height:1.7">
         A new doctor has registered and is awaiting verification. Please review their details below.
@@ -328,18 +328,25 @@ export function newUserRegistrationEmail(d: {
   };
 }
 
+/** A doctor's name with "Dr." written once, however it was stored ("Dr. Asha", "Dr Asha" or "Asha"). */
+export function drName(name: string | null | undefined): string {
+  return `Dr. ${String(name ?? '').replace(/^\s*(dr\.?\s+)+/i, '').trim()}`;
+}
+
 export function newBookingDoctorEmail(d: {
   doctorName: string; patientName: string; patientPhone: string;
-  date: string; time: string; clinicName?: string; reason?: string;
+  date: string; time: string; clinicName?: string; reason?: string; consultType?: 'offline' | 'phone' | 'video';
 }): { subject: string; html: string } {
+  const kind = d.consultType === 'phone' ? 'Phone consult' : d.consultType === 'video' ? 'Video consult' : '';
   return {
-    subject: `🩺 New booking request — ${d.patientName}, ${d.date} ${d.time}`,
+    subject: `🩺 New ${kind ? kind.toLowerCase() : 'booking'} request — ${d.patientName}, ${d.date} ${d.time}`,
     html: layout('New appointment request', `
-      <p style="color:#475569;font-size:14px;line-height:1.7">Dr. ${d.doctorName}, a patient just requested an appointment:</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">${drName(d.doctorName)}, a patient just requested ${kind ? `a <strong>${kind.toLowerCase()}</strong>` : 'an appointment'}:</p>
       <table cellpadding="6" style="font-size:14px;color:#0f172a">
         <tr><td style="color:#94a3b8">Patient</td><td><strong>${d.patientName}</strong></td></tr>
         <tr><td style="color:#94a3b8">Phone</td><td>+91 ${d.patientPhone}</td></tr>
         <tr><td style="color:#94a3b8">When</td><td><strong>${d.date} at ${d.time}</strong></td></tr>
+        ${kind ? `<tr><td style="color:#94a3b8">Type</td><td><strong>${kind}</strong>${d.consultType === 'phone' ? ' — please call the patient at this time' : ''}</td></tr>` : ''}
         ${d.clinicName ? `<tr><td style="color:#94a3b8">Clinic</td><td>${d.clinicName}</td></tr>` : ''}
         ${d.reason ? `<tr><td style="color:#94a3b8">Reason</td><td>${d.reason}</td></tr>` : ''}
       </table>

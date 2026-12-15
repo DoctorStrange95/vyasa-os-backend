@@ -778,14 +778,19 @@ router.post('/bookings', requireAuth, handle(async (req, res) => {
   const slug = str(b.doctorSlug, 120);
   const date = str(b.date, 10), time = str(b.time, 5);
   const reason = str(b.reason, 300);
+  // At the clinic, or a phone / video call at that time (only what the doctor takes).
+  const consultType = b.consultationType === 'phone' ? 'phone' : b.consultationType === 'video' ? 'video' : 'offline';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) fail('Choose a date and time');
   if (date < todayIST()) fail('That date has passed — choose another');
   const [profile] = await sql`SELECT * FROM patient_profiles WHERE id = ${str(b.profileId, 80)} AND account_id = ${accountId}`;
   if (!profile) fail('Choose who the visit is for');
   const [doctor] = await sql`
-    SELECT id, name, email, phone FROM users
+    SELECT id, name, email, phone, remote_phone, remote_video FROM users
     WHERE profile_slug = ${slug} AND public_profile_enabled = true AND accepting_patients = true AND approval_status = 'approved'`;
   if (!doctor) { res.status(404).json({ error: 'This doctor is not taking bookings right now' }); return; }
+  if ((consultType === 'phone' && doctor.remote_phone === false) || (consultType === 'video' && doctor.remote_video === false)) {
+    fail(`This doctor isn't taking ${consultType} consults right now. Please book a clinic visit.`);
+  }
   let clinicId: string | null = null;
   const wanted = str(b.clinicId, 80);
   if (wanted) {
@@ -810,21 +815,21 @@ router.post('/bookings', requireAuth, handle(async (req, res) => {
   const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
   const [row] = await sql`
     INSERT INTO booking_requests (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender,
-                                  reason, preferred_date, preferred_time, account_id, profile_id)
+                                  reason, preferred_date, preferred_time, account_id, profile_id, consultation_type)
     VALUES (${doctor.id}, ${clinicId}, ${name}, ${phone.replace(/\D/g, '').slice(-10)}, ${acct?.email ?? ''}, ${age},
-            ${profile.sex ?? 'M'}, ${reason}, ${date}, ${time}, ${accountId}, ${profile.id})
+            ${profile.sex ?? 'M'}, ${reason}, ${date}, ${time}, ${accountId}, ${profile.id}, ${consultType})
     RETURNING *`;
   try {
     const [c] = clinicId ? await sql`SELECT name FROM clinics WHERE id = ${clinicId}` : [];
     if (doctor.email) {
       const mail = newBookingDoctorEmail({ doctorName: doctor.name, patientName: name, patientPhone: phone, date, time,
-        clinicName: (c?.name as string) || undefined, reason: reason || undefined });
+        clinicName: (c?.name as string) || undefined, reason: reason || undefined, consultType });
       sendMail(doctor.email as string, mail.subject, mail.html);
     }
     if (doctor.phone) waNewBookingDoctor(doctor.phone as string, { patientName: name, patientPhone: phone, date, time });
   } catch (e) { console.error('[portal booking notify]', e); }
   await addNotification(Number(doctor.id), {
-    type: 'booking_request', title: `New booking — ${name}`, message: `${date} at ${time}${reason ? ` · ${reason}` : ''}`,
+    type: 'booking_request', title: `New ${consultType === 'phone' ? 'phone consult' : consultType === 'video' ? 'video consult' : 'booking'} — ${name}`, message: `${date} at ${time}${reason ? ` · ${reason}` : ''}`,
     entityType: 'booking', entityId: String(row.id), link: '/app/bookings',
   });
   await notifyClinicDesk(clinicId, Number(doctor.id), {

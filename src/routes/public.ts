@@ -92,7 +92,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              u.years_experience, u.consultation_fee, u.tele_fee, u.profile_slug,
              u.public_profile_enabled, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v, u.clinic_id,
              u.education, u.services, u.awards,
-             u.advance_payment, u.advance_amount, u.payment_qr_url, u.remote_phone, u.remote_video,
+             u.advance_payment, u.advance_amount, u.payment_qr_url, u.upi_id, u.remote_phone, u.remote_video,
              p.doctor_name, p.email, p.timings,
              -- A doctor in a clinic is listed with the clinic's own details.
              -- The clinic they work at, shown openly: organisation, else the clinic they belong to (once it is set up), else their pad.
@@ -150,6 +150,8 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       advancePayment: r.advance_payment === true && Number(r.advance_amount) > 0,
       advanceAmount: r.advance_payment === true ? (r.advance_amount ?? null) : null,
       paymentQrUrl: r.advance_payment === true ? (r.payment_qr_url || '') : '',
+      // Only while the doctor asks for an advance: the UPI ID the patient pays it to.
+      upiId: r.advance_payment === true ? (r.upi_id || '') : '',
       // Primary clinic (from pad_settings for display)
       clinicName: r.clinic_name || '',
       clinicAddress: r.address || '',
@@ -400,6 +402,7 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
           date: preferred_date, time: preferred_time,
           clinicName: (doc.clinic_name as string) || undefined,
           reason: reason?.trim() || undefined,
+          consultType,
         });
         sendMail(doc.email as string, mail.subject, mail.html);
       }
