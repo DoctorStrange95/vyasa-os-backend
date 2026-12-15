@@ -87,7 +87,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              CASE WHEN u.show_reg_number = true THEN COALESCE(u.reg_number, u.license_number, p.reg_number) ELSE '' END AS reg_number,
              (COALESCE(u.reg_number, u.license_number, p.reg_number) IS NOT NULL AND COALESCE(u.reg_number, u.license_number, p.reg_number) != '') AS nmc_verified,
              u.bio, u.languages, u.accepting_patients, u.gbp_url,
-             u.years_experience, u.consultation_fee, u.profile_slug,
+             u.years_experience, u.consultation_fee, u.tele_fee, u.profile_slug,
              u.public_profile_enabled, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url, CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v, u.clinic_id,
              u.education, u.services, u.awards,
              u.advance_payment, u.advance_amount, u.payment_qr_url, u.remote_phone, u.remote_video,
@@ -137,6 +137,8 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       gbpUrl: r.gbp_url || '',
       yearsExperience: r.years_experience || 0,
       consultationFee: r.consultation_fee || null,
+      // Phone / video consult fee (null when not set).
+      teleFee: r.tele_fee == null ? null : Number(r.tele_fee),
       profileSlug: r.profile_slug,
       profilePhotoUrl: photoUrl(req, r),
       education: r.education || '',

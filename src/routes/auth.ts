@@ -33,6 +33,9 @@ const RegisterSchema = z.object({
   profilePhotoUrl: z.string().optional(),
   clinicIds: z.string().optional(),
   clinicName: z.string().optional(),
+  // A doctor's own fees, typed at sign-up (clinic visit; phone / video).
+  consultationFee: z.union([z.string(), z.number()]).optional(),
+  onlineFee: z.union([z.string(), z.number()]).optional(),
   invitedByUserId: z.number().optional(),
   refCode: z.string().max(20).optional(),
   refSource: z.string().max(10).optional(),
@@ -173,10 +176,14 @@ router.post('/register', async (req: Request, res: Response) => {
     || (effectiveRole === 'doctor' && !joiningExistingClinic);
   if (ownsTheirPractice && !clinicId) {
     clinicId = `clinic_${user.id}`;
-    const clinicName = `${name}'s Clinic`;
+    // Their own clinic's name and fees as typed at sign-up (defaults otherwise).
+    const clinicName = (!joiningExistingClinic && invitedClinicName?.trim().slice(0, 120)) || `${name}'s Clinic`;
+    const fee = (v: unknown) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n > 0 && n <= 100000 ? n : null; };
+    const visitFee = fee(parsed.data.consultationFee), teleFee = fee(parsed.data.onlineFee);
+    await sql`UPDATE users SET consultation_fee = COALESCE(${visitFee}, consultation_fee), tele_fee = COALESCE(${teleFee}, tele_fee) WHERE id = ${user.id}`;
     await sql`
       INSERT INTO clinics (id, owner_id, name, address, fee, max_patients)
-      VALUES (${clinicId}, ${user.id}, ${clinicName}, '', 200, 30)
+      VALUES (${clinicId}, ${user.id}, ${clinicName}, '', ${visitFee ?? 200}, 30)
       ON CONFLICT DO NOTHING
     `;
     await sql`UPDATE users SET clinic_id = ${clinicId} WHERE id = ${user.id}`;
