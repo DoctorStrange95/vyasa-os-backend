@@ -596,6 +596,16 @@ app.patch('/booking-requests/:id', requireAuth, async (req, res) => {
     // Confirmed: OPD appointment, patient record (app bookings) and the patient's confirmation.
     if (status === 'confirmed') await onBookingConfirmed(booking, userId);
 
+    // A booking from a patient account that the clinic declines: in the patient's bell too.
+    if (status === 'cancelled' && booking.account_id) {
+      const [doc] = await sql`SELECT name FROM users WHERE id = ${booking.doctor_id}`;
+      const { addNotification } = await import('./lib/notify');
+      const kind = booking.consultation_type === 'phone' ? 'phone consult' : booking.consultation_type === 'video' ? 'video consult' : 'booking';
+      await addNotification(Number(booking.account_id), { type: 'booking_cancelled',
+        title: `${(doc?.name as string) || 'The doctor'} cancelled your ${kind}`,
+        message: `${booking.patient_name as string} · ${booking.preferred_date as string} at ${booking.preferred_time as string}${booking.notes ? ` · “${String(booking.notes).slice(0, 120)}”` : ''}. You can book another time.`,
+        entityType: 'booking', entityId: String(booking.id), link: '/patient' });
+    }
     // A booking from a patient account that the clinic declines: tell the patient.
     if (status === 'cancelled' && booking.account_id && booking.patient_email) {
       try {

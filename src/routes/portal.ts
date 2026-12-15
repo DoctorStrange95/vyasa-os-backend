@@ -382,6 +382,70 @@ router.post('/google-signup', handle(async (req, res) => {
  * and opens their records. No account yet? One is made from the hospital record
  * (or the patient account with the same mobile is used). Works once, 30 days.
  */
+/** What a prescription link is for, without using it up: lets a signed-in patient add this person to their family. */
+router.get('/link/:token/peek', handle(async (req, res) => {
+  const hash = createHash('sha256').update(String(req.params.token ?? '')).digest('hex');
+  const [l] = await sql`SELECT patient_id, used_at, expires_at FROM patient_login_links WHERE token_hash = ${hash}`;
+  if (!l) { res.json({ status: 'invalid' }); return; }
+  if (l.used_at) { res.json({ status: 'used' }); return; }
+  if (new Date(l.expires_at).getTime() < Date.now()) { res.json({ status: 'expired' }); return; }
+  const [p] = await sql`
+    SELECT p.name, p.age, p.gender, c.name AS clinic_name FROM patients p LEFT JOIN clinics c ON c.id = p.clinic_id
+    WHERE p.id = ${l.patient_id} AND p.deleted_at IS NULL`;
+  if (!p) { res.json({ status: 'invalid' }); return; }
+  res.json({ status: 'ok', name: maybeDecrypt(p.name as string | null) ?? 'Patient', age: p.age == null ? null : Number(p.age),
+    sex: p.gender ?? null, clinicName: (p.clinic_name as string) ?? '' });
+}));
+
+/**
+ * A signed-in patient opens a family member's prescription link: the record joins THEIR account
+ * (an existing family member, or a new one) instead of signing them into a separate account.
+ */
+router.post('/link/:token/add-to-family', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const me = req.user!.userId;
+  const hash = createHash('sha256').update(String(req.params.token ?? '')).digest('hex');
+  const [l] = await sql`SELECT * FROM patient_login_links WHERE token_hash = ${hash}`;
+  if (!l) { res.status(404).json({ error: 'This link is not valid. Ask the clinic to send it again.' }); return; }
+  if (l.used_at) { res.status(410).json({ error: 'This link was already used. Ask the clinic to send a new one.', used: true }); return; }
+  if (new Date(l.expires_at).getTime() < Date.now()) { res.status(410).json({ error: 'This link has expired. Ask the clinic to send a new one.' }); return; }
+  const [p] = await sql`SELECT id, clinic_id, name, phone, age, gender, blood_group, allergies FROM patients WHERE id = ${l.patient_id} AND deleted_at IS NULL`;
+  if (!p) { res.status(404).json({ error: 'This record is no longer available.' }); return; }
+  const name = maybeDecrypt(p.name as string | null) ?? 'Patient';
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  // Already in this account: just open it.
+  const [have] = await sql`SELECT profile_id FROM patient_links WHERE account_id = ${me} AND patient_id = ${p.id}`;
+  let profileId = (have?.profile_id as string | null) ?? null;
+  let isNew = false;
+  if (!profileId) {
+    const wanted = str(b.profileId, 80);
+    if (wanted) {
+      const [pr] = await sql`SELECT id FROM patient_profiles WHERE id = ${wanted} AND account_id = ${me}`;
+      if (!pr) fail('Choose someone in your family');
+      profileId = String(pr.id);
+    } else {
+      const relation = RELATIONS.includes(str(b.relation, 20)) && str(b.relation, 20) !== 'self' ? str(b.relation, 20) : 'other';
+      const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM patient_profiles WHERE account_id = ${me}`;
+      if (n >= MAX_PROFILES) fail(`An account can hold up to ${MAX_PROFILES} people`);
+      profileId = `pp-${randomUUID()}`;
+      isNew = true;
+      const sex = ['M', 'F', 'Other'].includes(String(p.gender)) ? String(p.gender) : null;
+      const phone = digits(maybeDecrypt(p.phone as string | null) ?? '').slice(-10);
+      await sql`
+        INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, blood_group, allergies, phone)
+        VALUES (${profileId}, ${me}, ${relation}, ${maybeEncrypt(name)}, ${p.age == null ? null : Number(p.age)}, ${sex},
+                ${(p.blood_group as string | null) ?? null}, ${JSON.stringify(Array.isArray(p.allergies) ? p.allergies : [])}::jsonb, ${maybeEncrypt(phone || null)})`;
+    }
+    await sql`
+      INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id, moved_by_hand)
+      VALUES (${me}, ${p.id}, ${profileId}, ${p.clinic_id}, true) ON CONFLICT DO NOTHING`;
+  }
+  const used = await sql`UPDATE patient_login_links SET used_at = NOW(), account_id = ${me} WHERE token_hash = ${hash} AND used_at IS NULL RETURNING token_hash`;
+  if (!used.length) { res.status(410).json({ error: 'This link was already used.', used: true }); return; }
+  const [pr] = await sql`SELECT id, relation, name FROM patient_profiles WHERE id = ${profileId}`;
+  res.json({ profile: { id: String(pr.id), name: maybeDecrypt(pr.name as string | null) ?? name, relation: String(pr.relation), isNew } });
+}));
+
 router.post('/link/:token', handle(async (req, res) => {
   const hash = createHash('sha256').update(String(req.params.token ?? '')).digest('hex');
   const [l] = await sql`SELECT * FROM patient_login_links WHERE token_hash = ${hash}`;
@@ -868,6 +932,13 @@ router.post('/bookings/:id/cancel', requireAuth, handle(async (req, res) => {
     RETURNING *`;
   if (!row) { res.status(404).json({ error: 'This booking can no longer be cancelled here — please call the clinic.' }); return; }
   if (row.appointment_id) await sql`UPDATE appointments SET status = 'cancelled' WHERE id = ${row.appointment_id} AND status = 'scheduled'`;
+  // The doctor and the front desk see it in their bell, so the slot can be given to someone else.
+  const kind = row.consultation_type === 'phone' ? 'phone consult' : row.consultation_type === 'video' ? 'video consult' : 'booking';
+  const note = { type: 'booking_cancelled', title: `Cancelled by patient — ${row.patient_name as string}`,
+    message: `${kind[0].toUpperCase()}${kind.slice(1)} on ${row.preferred_date as string} at ${row.preferred_time as string}`,
+    entityType: 'booking', entityId: String(row.id), link: '/app/bookings' };
+  await addNotification(Number(row.doctor_id), note);
+  await notifyClinicDesk(row.clinic_id as string | null, Number(row.doctor_id), note);
   res.json({ ok: true });
 }));
 
@@ -1417,7 +1488,10 @@ async function tellPatient(o: Record<string, any>, headline: string, detail: str
   if (o.source === 'doctor') await tellDoctor(o, headline);
   if (!o.account_id) return; // sent by the doctor for a patient without a Vyasa account
   notifyUser(Number(o.account_id), 'order_update', { id: o.id, status: o.status });
-  void sendPush(Number(o.account_id), { title: `${o.partner_name ?? (o.kind === 'lab' ? 'Your lab' : 'Your pharmacy')} — ${headline}`.slice(0, 80), body: 'Tap to see your order', link: '/patient/orders', tag: `order:${o.id}` });
+  // In their bell (and a phone alert): declined, quoted, ready …
+  await addNotification(Number(o.account_id), { type: 'order_update',
+    title: `${o.partner_name ?? (o.kind === 'lab' ? 'Your lab' : 'Your pharmacy')} — ${headline}`.slice(0, 80), message: detail,
+    entityType: 'order', entityId: String(o.id), link: '/patient/orders' });
   try {
     const [u] = await sql`SELECT email, name FROM users WHERE id = ${o.account_id}`;
     if (u?.email) {
@@ -1812,6 +1886,8 @@ router.post('/orders/:id/cancel', requireAuth, handle(async (req, res) => {
     WHERE id = ${req.params.id} AND account_id = ${req.user!.userId} AND status IN ('sent', 'quoted', 'confirmed') RETURNING partner_id`;
   if (!o) { res.status(409).json({ error: 'This order is already on its way and can no longer be cancelled here — please call them' }); return; }
   notifyUser(Number(o.partner_id), 'partner_order', { id: req.params.id });
+  await addNotification(Number(o.partner_id), { type: 'partner_update', title: 'An order was cancelled by the patient',
+    message: `Order ${String(req.params.id).slice(0, 8)} — no need to prepare it.`, entityType: 'order', entityId: String(req.params.id), link: '/partner/orders' });
   res.json(orderToApi((await orderById(req.params.id))!, 'patient'));
 }));
 
