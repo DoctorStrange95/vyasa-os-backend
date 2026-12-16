@@ -423,9 +423,13 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
     const ap  = accepting_patients   != null ? Boolean(accepting_patients)   : null;
     const ppe = public_profile_enabled != null ? Boolean(public_profile_enabled) : null;
     const ye  = years_experience      != null ? Math.round(Number(years_experience)) : null;
-    const cf  = consultation_fee      != null ? Math.round(Number(consultation_fee)) : null;
+    const body = req.body as Record<string, unknown>;
+    // A fee box sent empty means "no fee"; a box not sent at all means "leave it".
+    const feeOf = (v: unknown) => (v == null || v === '' ? null : Math.max(0, Math.round(Number(v) || 0)));
+    const hasCf = 'consultation_fee' in body, hasTele = 'tele_fee' in body, hasAdva = 'advance_amount' in body;
+    const cf  = feeOf(consultation_fee);
     const adv = advance_payment       != null ? Boolean(advance_payment) : null;
-    const adva = advance_amount       != null ? Math.round(Number(advance_amount)) : null;
+    const adva = feeOf(advance_amount);
     const srn = show_reg_number       != null ? Boolean(show_reg_number) : null;
     const rows = await sql`
       UPDATE users SET
@@ -435,7 +439,7 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
         public_profile_enabled = COALESCE(${ppe}::boolean,  public_profile_enabled),
         gbp_url                = COALESCE(${(gbp_url        ?? null) as string | null}::text,    gbp_url),
         years_experience       = COALESCE(${ye}::integer,   years_experience),
-        consultation_fee       = COALESCE(${cf}::integer,   consultation_fee),
+        consultation_fee       = CASE WHEN ${hasCf}::boolean THEN ${cf}::integer ELSE consultation_fee END,
         profile_photo_url      = COALESCE(${(profile_photo_url ?? null) as string | null}::text, profile_photo_url),
         education              = COALESCE(${(education      ?? null) as string | null}::text,    education),
         services               = COALESCE(${(services       ?? null) as string | null}::text,    services),
@@ -443,14 +447,14 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
         state                  = COALESCE(${(state          ?? null) as string | null}::text,    state),
         city                   = COALESCE(${(city           ?? null) as string | null}::text,    city),
         advance_payment        = COALESCE(${adv}::boolean,  advance_payment),
-        advance_amount         = COALESCE(${adva}::integer, advance_amount),
+        advance_amount         = CASE WHEN ${hasAdva}::boolean THEN ${adva}::integer ELSE advance_amount END,
         payment_qr_url         = COALESCE(${(payment_qr_url ?? null) as string | null}::text,    payment_qr_url),
         show_reg_number        = COALESCE(${srn}::boolean,  show_reg_number),
         video_meet_link        = COALESCE(${(video_meet_link ?? null) as string | null}::text,   video_meet_link),
         remote_phone           = COALESCE(${remote_phone != null ? Boolean(remote_phone) : null}::boolean, remote_phone),
         remote_video           = COALESCE(${remote_video != null ? Boolean(remote_video) : null}::boolean, remote_video),
         upi_id                 = COALESCE(${typeof upi_id === 'string' ? upi_id.trim().slice(0, 80) : null}::text, upi_id),
-        tele_fee               = COALESCE(${tele_fee != null && tele_fee !== '' ? Math.max(0, Math.round(Number(tele_fee) || 0)) : null}::integer, tele_fee)
+        tele_fee               = CASE WHEN ${hasTele}::boolean THEN ${feeOf(tele_fee)}::integer ELSE tele_fee END
       WHERE id = ${userId}
       RETURNING profile_slug, accepting_patients, public_profile_enabled, bio,
                 gbp_url, languages, years_experience, consultation_fee, profile_photo_url,
