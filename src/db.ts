@@ -1384,6 +1384,27 @@ export async function runMigrations() {
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quote_items JSONB`;
   // A lab's typed values with its report (one per test / parameter).
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS report_values JSONB`;
+  // Ward supplies (gloves, strips, cannulas…) asked by nurses, issued by the hospital pharmacy, billed.
+  await sql`
+    CREATE TABLE IF NOT EXISTS ward_supplies (
+      id SERIAL PRIMARY KEY,
+      clinic_id TEXT NOT NULL,
+      patient_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'requested',
+      items JSONB NOT NULL DEFAULT '[]',
+      issued_items JSONB,
+      note TEXT,
+      pharmacy_note TEXT,
+      requested_by INTEGER,
+      requested_by_name TEXT,
+      issued_by INTEGER,
+      issued_by_name TEXT,
+      issued_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS ward_supplies_patient ON ward_supplies (patient_id)`;
+  await sql`CREATE INDEX IF NOT EXISTS ward_supplies_clinic_status ON ward_supplies (clinic_id, status)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_group ON partner_orders(group_id) WHERE group_id IS NOT NULL`;
   // A pharmacy's stock: medicines, their batches (expiry, quantity, prices)
   // and a log of every change, so the count on the shelf can be explained.

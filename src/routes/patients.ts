@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { autoAssignBed } from '../lib/autoBed';
 import { createHash, randomBytes } from 'crypto';
 import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
@@ -176,7 +177,10 @@ router.post('/', async (req: Request, res: Response) => {
       name = EXCLUDED.name, age = EXCLUDED.age, gender = EXCLUDED.gender,
       phone = EXCLUDED.phone, email = EXCLUDED.email, blood_group = EXCLUDED.blood_group,
       status = EXCLUDED.status, priority = EXCLUDED.priority,
-      ward = EXCLUDED.ward, bed = EXCLUDED.bed, admit_date = EXCLUDED.admit_date,
+      -- Still admitted but saved without a bed (an older copy on a device): keep the bed it has.
+      ward = CASE WHEN EXCLUDED.bed IS NULL AND EXCLUDED.status IN ('IPD', 'Critical') AND patients.bed IS NOT NULL THEN patients.ward ELSE EXCLUDED.ward END,
+      bed = CASE WHEN EXCLUDED.bed IS NULL AND EXCLUDED.status IN ('IPD', 'Critical') THEN patients.bed ELSE EXCLUDED.bed END,
+      admit_date = EXCLUDED.admit_date,
       discharge_date = EXCLUDED.discharge_date, diagnosis = EXCLUDED.diagnosis,
       allergies = EXCLUDED.allergies, insurance = EXCLUDED.insurance,
       attending_doctor = EXCLUDED.attending_doctor, attending_doctor_id = EXCLUDED.attending_doctor_id,
@@ -196,7 +200,9 @@ router.post('/', async (req: Request, res: Response) => {
   }
 
   auditFromReq(req, 'patient.create', 'patient', d.id, { mrn: patient.mrn, status: d.status });
-  res.status(201).json(mapPatient(patient as Record<string, unknown>));
+  // Admitted with no bed: give the first free one and tell the doctor.
+  const given = await autoAssignBed(String(patient.id), userId).catch(e => { console.error('[auto bed]', e); return null; });
+  res.status(201).json(mapPatient({ ...(patient as Record<string, unknown>), ...(given ?? {}) }));
 });
 
 // ─── Update patient ───────────────────────────────────────────────────────────
@@ -315,7 +321,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
   auditFromReq(req, 'patient.update', 'patient', req.params.id, {
     fields: Object.keys(d).filter(k => d[k] != null),
   });
-  res.json(mapPatient(patient as Record<string, unknown>));
+  const given = await autoAssignBed(String(patient.id), req.user!.userId).catch(e => { console.error('[auto bed]', e); return null; });
+  res.json(mapPatient({ ...(patient as Record<string, unknown>), ...(given ?? {}) }));
 });
 
 // ─── Delete patient ───────────────────────────────────────────────────────────

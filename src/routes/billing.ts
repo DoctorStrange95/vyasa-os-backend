@@ -16,7 +16,7 @@ function canWriteBills(req: Request, res: Response): boolean {
   res.status(403).json({ error: 'Only billing, reception, the admin or the doctor can change bills' });
   return false;
 }
-const CATEGORIES = ['consultation', 'bed', 'investigation', 'medicine', 'procedure', 'service', 'other'];
+const CATEGORIES = ['consultation', 'bed', 'investigation', 'medicine', 'consumable', 'procedure', 'service', 'other'];
 const MODES = ['cash', 'upi', 'card', 'insurance', 'bank', 'other'];
 const num = (v: unknown, min = 0, max = 10_000_000) => {
   const n = Number(v);

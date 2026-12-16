@@ -39,6 +39,8 @@ function pushText(n: { type: string; title: string; message: string }): { title:
     case 'clinic_partner_order': return { title: n.title, body: 'Tap to send a quote', urgent: true };
     // Lock screens: no names. The doctor's side and the patient's side say the same plain thing.
     case 'booking_cancelled': return { title: 'A booking was cancelled', body: 'Tap to see which one' };
+    case 'bed_assigned': return { title: n.title, body: n.message };
+    case 'bed_needed': return { title: n.title, body: n.message, urgent: true };
     case 'order_update': return { title: n.title, body: 'Tap to see your order' };
     case 'followup_reminder': return { title: 'Your follow-up visit is due', body: 'Tap to book a time with your doctor' };
     default: return { title: 'New update in Vyasa', body: 'Tap to open' };
