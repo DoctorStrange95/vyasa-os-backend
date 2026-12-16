@@ -980,6 +980,11 @@ export async function runMigrations() {
   // production: create/delete/create every minute). Deleted rows stay, marked,
   // so they can refuse resurrection and so other devices can learn of them.
   await sql`ALTER TABLE patients ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
+  // Intake & output (ml), charted with the vitals.
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS intake_oral NUMERIC`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS intake_iv NUMERIC`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS urine_output NUMERIC`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS drain_output NUMERIC`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
   // Server-issued MRNs: one running number per organisation / solo doctor.
   await sql`CREATE TABLE IF NOT EXISTS mrn_counters (scope TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)`;
@@ -1377,6 +1382,8 @@ export async function runMigrations() {
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS group_size INTEGER`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS quote_items JSONB`;
+  // A lab's typed values with its report (one per test / parameter).
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS report_values JSONB`;
   await sql`CREATE INDEX IF NOT EXISTS idx_partner_orders_group ON partner_orders(group_id) WHERE group_id IS NOT NULL`;
   // A pharmacy's stock: medicines, their batches (expiry, quantity, prices)
   // and a log of every change, so the count on the shelf can be explained.

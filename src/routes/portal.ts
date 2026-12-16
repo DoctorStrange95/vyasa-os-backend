@@ -2013,8 +2013,13 @@ router.post('/partner/orders/:id/report', requireAuth, handle(async (req, res) =
   if (!REPORT_RE.test(dataUrl)) fail('Upload the report as a PDF or a photo (JPG/PNG)');
   if (dataUrl.length > 8_000_000) fail('The report is too large — keep it under 6 MB');
   const name = str(req.body?.fileName, 120) || 'Lab report';
+  // Optional: the values, one per test or parameter, so they land in the doctor's lab table.
+  const values = (Array.isArray(req.body?.values) ? req.body.values : []).slice(0, 60)
+    .map((v: Record<string, unknown>) => ({ name: str(v?.name, 80), value: str(v?.value, 40), unit: str(v?.unit, 30), ref: str(v?.ref, 40) }))
+    .filter((v: { name: string; value: string }) => v.name && v.value);
+  const valuesJson = values.length ? JSON.stringify(values) : null;
   const [u] = await sql`
-    UPDATE partner_orders SET report_data_url = ${dataUrl}, report_name = ${name}, status = 'completed', completed_at = NOW(), updated_at = NOW()
+    UPDATE partner_orders SET report_data_url = ${dataUrl}, report_name = ${name}, report_values = ${valuesJson}::jsonb, status = 'completed', completed_at = NOW(), updated_at = NOW()
     WHERE id = ${o.id} AND status = ${o.status} RETURNING id`;
   if (!u) fail('The order changed meanwhile — refresh and try again');
   // Into the patient's clinic record too: the doctor sees it in the Labs tab
@@ -2023,12 +2028,14 @@ router.post('/partner/orders/:id/report', requireAuth, handle(async (req, res) =
     const tests = (Array.isArray(o.items) ? o.items : []).map((i: Record<string, any>) => i.name).filter(Boolean).join(', ').slice(0, 300) || 'Lab tests';
     const now = new Date();
     await sql`
-      INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, report_data_url, lab_name, report_date, notes)
+      INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, report_data_url, lab_name, report_date, notes, params, result)
       VALUES (${`lab-${o.id}`}, ${o.patient_record_id}, ${o.clinic_id}, ${o.doctor_id ?? null}, ${tests}, ${o.doctor_name ?? null},
               ${new Date(o.created_at).toISOString()}, 'resulted', ${now.toISOString()}, ${dataUrl}, ${o.partner_name ?? null},
-              ${now.toISOString().slice(0, 10)}, ${`Report uploaded by ${o.partner_name ?? 'the lab'} through Vyasa`})
+              ${now.toISOString().slice(0, 10)}, ${`Report uploaded by ${o.partner_name ?? 'the lab'} through Vyasa`},
+              ${valuesJson}::jsonb, ${values.length ? values.map((v: { name: string; value: string; unit: string }) => `${v.name} ${v.value}${v.unit ? ' ' + v.unit : ''}`).join('; ').slice(0, 1000) : null})
       ON CONFLICT (id) DO UPDATE SET report_data_url = EXCLUDED.report_data_url, result_time = EXCLUDED.result_time,
-        report_date = EXCLUDED.report_date, status = 'resulted'`;
+        report_date = EXCLUDED.report_date, status = 'resulted', params = COALESCE(EXCLUDED.params, lab_orders.params),
+        result = COALESCE(EXCLUDED.result, lab_orders.result)`;
     if (o.doctor_id) notifyUser(Number(o.doctor_id), 'lab_report', { patientId: o.patient_record_id, labName: o.partner_name ?? '' });
   }
   const n = (await orderById(o.id))!;
