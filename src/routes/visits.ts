@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { ensurePatient } from '../lib/ensurePatient';
+import { issuersFor } from './portal';
 
 const router = Router();
 router.use(requireAuth);
@@ -178,7 +179,7 @@ router.post('/', async (req: Request, res: Response) => {
   await ensurePatient(patient, clinicId, userId, name);
   const [visit] = await sql`
     INSERT INTO visits (id, patient_id, clinic_id, date, doctor_name, doctor_id, data)
-    VALUES (${id}, ${patientId}, ${clinicId}, ${date}, ${doctorName}, ${doctorId ?? null}, ${JSON.stringify(visitData)})
+    VALUES (${id}, ${patientId}, ${clinicId}, ${date}, ${doctorName}, ${doctorId ?? (['doctor', 'clinic_admin'].includes(req.user!.role) ? userId : null)}, ${JSON.stringify(visitData)})
     ON CONFLICT (id) DO NOTHING
     RETURNING *
   `;
@@ -245,6 +246,31 @@ router.patch('/:id', async (req: Request, res: Response) => {
 });
 
 // ─── Earlier versions of a visit ─────────────────────────────────────────────
+
+const DR_PREFIX = String.raw`^[Dd][Rr]\.?\s*`;
+
+// The doctor who wrote this prescription: their pad, clinic letterhead, signature and booking link —
+// so reception or a colleague printing it gives the patient the same paper the doctor printed.
+router.get('/:id/issuer', async (req: Request, res: Response) => {
+  const { userId, clinicId } = req.user!;
+  const v = await findVisit(String(req.params.id), userId, clinicId);
+  if (!v) return res.status(404).json({ error: 'Consultation not found' });
+  let doctorId = Number(v.doctor_id);
+  if (!doctorId && v.doctor_name) {
+    // Older consultations kept only the doctor's name: find that doctor among this clinic's people.
+    const bare = String(v.doctor_name).replace(/^dr\.?\s*/i, '').trim();
+    const [d] = await sql`
+      SELECT u.id FROM users u LEFT JOIN pad_settings p ON p.user_id = u.id
+      WHERE u.role IN ('doctor', 'clinic_admin')
+        AND (regexp_replace(u.name, ${DR_PREFIX}, '') = ${bare} OR regexp_replace(COALESCE(p.doctor_name, ''), ${DR_PREFIX}, '') = ${bare})
+        AND (u.clinic_id = ${v.clinic_id} OR ${v.clinic_id} IN (SELECT visible_clinics(u.id)))
+      LIMIT 1`;
+    doctorId = Number(d?.id) || 0;
+  }
+  if (!doctorId) return res.json(null);
+  const issuers = await issuersFor([doctorId]);
+  res.json(issuers[String(doctorId)] ?? null);
+});
 
 router.get('/:id/history', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;

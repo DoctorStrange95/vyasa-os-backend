@@ -159,12 +159,13 @@ router.get('/doctors', requireAuth, async (req: Request, res: Response) => {
     const rows = orgId
       ? await sql`
           SELECT u.id, u.name, u.specialty, COALESCE(NULLIF(om.department, ''), u.department) AS department,
+                 u.consultation_fee AS fee, u.tele_fee,
                  COALESCE((SELECT array_agg(sc.clinic_id) FROM staff_clinics sc WHERE sc.user_id = u.id), '{}') AS clinic_ids
           FROM org_members om JOIN users u ON u.id = om.user_id
           WHERE om.org_id = ${orgId} AND u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
           ORDER BY u.name`
       : await sql`
-          SELECT id, name, specialty, department FROM users
+          SELECT id, name, specialty, department, consultation_fee AS fee, tele_fee FROM users
           WHERE role IN ('doctor', 'clinic_admin') AND approval_status = 'approved'
             AND (id = ${userId} OR clinic_id = ${clinicId}
                  OR id IN (SELECT owner_id FROM clinics WHERE id = ${clinicId}))

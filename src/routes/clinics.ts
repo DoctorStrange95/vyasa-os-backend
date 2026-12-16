@@ -8,7 +8,12 @@ router.use(requireAuth);
 // ─── Get clinics for this user ────────────────────────────────────────────────
 
 router.get('/', async (req: Request, res: Response) => {
-  const rows = await sql`SELECT * FROM clinics WHERE owner_id = ${req.user!.userId}`;
+  // Doctors and owners: the clinics they own. Staff (nurse, reception, billing, lab, pharmacy,
+  // manager) own none — they get the clinics they work at, so beds, wards and prices show for them.
+  const staff = !['doctor', 'clinic_admin', 'admin', 'super_admin'].includes(req.user!.role);
+  const rows = staff
+    ? await sql`SELECT * FROM clinics WHERE owner_id = ${req.user!.userId} OR id IN (SELECT visible_clinics(${req.user!.userId}::int)) ORDER BY created_at NULLS LAST`
+    : await sql`SELECT * FROM clinics WHERE owner_id = ${req.user!.userId}`;
   res.json(rows.map(r => ({
     id: r.id, name: r.name, address: r.address, phone: r.phone,
     fee: Number(r.fee), maxPatients: r.max_patients, timings: r.timings,

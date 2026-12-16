@@ -980,7 +980,8 @@ export async function issuersFor(doctorIds: number[]): Promise<Record<string, un
   const issuers: Record<string, unknown> = {};
   if (!ids.length) return issuers;
   const docs = await sql`
-    SELECT u.id AS uid, u.profile_slug, u.ref_code, u.org_id AS user_org, ps.*
+    SELECT u.id AS uid, u.profile_slug, u.ref_code, u.org_id AS user_org, ps.*,
+           u.name AS u_name, u.degrees AS u_degrees, u.specialty AS u_specialty, u.reg_number AS u_reg
     FROM users u LEFT JOIN pad_settings ps ON ps.user_id = u.id
     WHERE u.id = ANY(${ids}::int[])`;
   const orgs = await sql`
@@ -993,7 +994,7 @@ export async function issuersFor(doctorIds: number[]): Promise<Record<string, un
     if (typeof customFields === 'string') { try { customFields = JSON.parse(customFields); } catch { customFields = []; } }
     issuers[String(d.uid)] = {
       pad: {
-        doctorName: d.doctor_name ?? '', degrees: d.degrees ?? '', specialty: d.specialty ?? '', regNumber: d.reg_number ?? '',
+        doctorName: d.doctor_name || d.u_name || '', degrees: d.degrees || d.u_degrees || '', specialty: d.specialty || d.u_specialty || '', regNumber: d.reg_number || d.u_reg || '',
         address: d.address ?? '', phone: d.phone ?? '', email: d.email ?? '', timings: d.timings ?? '', clinicName: d.clinic_name ?? '',
         footerNote: d.footer_note ?? '', quote: d.quote ?? '', showQuote: d.show_quote ?? undefined, showTimings: d.show_timings ?? undefined,
         showEmail: d.show_email ?? undefined, theme: d.theme ?? undefined, customFields,

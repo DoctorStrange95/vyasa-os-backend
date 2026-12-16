@@ -84,7 +84,9 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
 router.get('/', async (req: Request, res: Response) => {
   const u = req.user!;
   const rows = await sql`
-    SELECT s.*, pt.name AS p_name, pt.mrn AS p_mrn, pt.ward AS p_ward, pt.bed AS p_bed
+    SELECT s.*, pt.name AS p_name, pt.mrn AS p_mrn, pt.ward AS p_ward,
+           COALESCE((SELECT b->>'number' FROM clinics c, jsonb_array_elements(COALESCE(c.beds, '[]'::jsonb)) b
+                     WHERE c.id = pt.clinic_id AND b->>'id' = pt.bed LIMIT 1), pt.bed) AS p_bed
     FROM ward_supplies s JOIN patients pt ON pt.id = s.patient_id
     WHERE (s.status = 'requested' OR s.updated_at > NOW() - INTERVAL '2 days')
       AND (s.clinic_id = ${u.clinicId ?? ''} OR s.clinic_id IN (SELECT visible_clinics(${u.userId}::int))

@@ -10,7 +10,11 @@ import { maybeDecrypt } from './crypto';
  */
 export async function alertWard(kind: 'pharmacy' | 'lab', patientId: string, what: string, by: string, heading?: string): Promise<void> {
   try {
-    const [p] = await sql`SELECT name, mrn, ward, bed, clinic_id, status FROM patients WHERE id = ${patientId}`;
+    const [p] = await sql`
+      SELECT name, mrn, ward, clinic_id, status,
+             COALESCE((SELECT b->>'number' FROM clinics c, jsonb_array_elements(COALESCE(c.beds, '[]'::jsonb)) b
+                       WHERE c.id = patients.clinic_id AND b->>'id' = patients.bed LIMIT 1), bed) AS bed
+      FROM patients WHERE id = ${patientId}`;
     if (!p || !['IPD', 'Critical'].includes(String(p.status))) return; // OPD medicines go through "Send to pharmacy"
     const clinicId = String(p.clinic_id ?? '');
     if (!clinicId) return;
