@@ -31,7 +31,7 @@ function istToday(): { start: string; date: string } {
   return { start: new Date(Date.parse(`${date}T00:00:00Z`) - 5.5 * 3_600_000).toISOString(), date };
 }
 
-interface Scope { me: number; clinicIds: string[]; orgId: string; clinics: { id: string; name: string }[] }
+interface Scope { me: number; clinicIds: string[]; orgId: string; clinics: { id: string; name: string; listed: boolean }[] }
 
 /** The clinics this manager runs: ones they own, plus their organisation's. */
 async function scopeOf(req: Request): Promise<Scope | null> {
@@ -39,11 +39,11 @@ async function scopeOf(req: Request): Promise<Scope | null> {
   if (!MANAGERS.includes(req.user!.role)) return null;
   const orgId = (await resolveOrgId(me)) ?? '';
   const clinics = await sql`
-    SELECT id, name FROM clinics
+    SELECT id, name, COALESCE(address, '') <> '' AS listed FROM clinics
     WHERE owner_id = ${me}
        OR (${orgId} <> '' AND owner_id = (SELECT owner_id FROM organizations WHERE id = ${orgId}))
     ORDER BY created_at ASC`;
-  return { me, orgId, clinicIds: clinics.map(c => String(c.id)), clinics: clinics.map(c => ({ id: String(c.id), name: String(c.name ?? 'Clinic') })) };
+  return { me, orgId, clinicIds: clinics.map(c => String(c.id)), clinics: clinics.map(c => ({ id: String(c.id), name: String(c.name ?? 'Clinic'), listed: !!c.listed })) };
 }
 
 /** Everyone in this manager's team (or just one person, when id is given). */
@@ -53,6 +53,9 @@ async function teamRows(s: Scope, id: number | null = null) {
     SELECT u.id, u.name, u.email, u.phone, u.role, u.approval_status, u.last_seen_at, u.created_at, u.specialty, u.degrees,
            u.show_in_directory, u.public_profile_enabled, u.accepting_patients, u.remote_phone, u.remote_video, u.profile_slug,
            u.clinic_id, c.name AS clinic_name, c.owner_id AS clinic_owner,
+           COALESCE(NULLIF(u.department, ''), (SELECT m.department FROM org_members m WHERE m.user_id = u.id AND m.org_id = ${s.orgId} LIMIT 1), '') AS department,
+           COALESCE((SELECT array_agg(sc.clinic_id ORDER BY sc.clinic_id) FROM staff_clinics sc
+                     WHERE sc.user_id = u.id AND sc.clinic_id = ANY(${s.clinicIds}::text[])), '{}') AS branch_ids,
            (SELECT MAX(s.logged_in_at) FROM login_sessions s WHERE s.user_id = u.id) AS last_login,
            (SELECT COUNT(*)::int FROM visits v WHERE v.doctor_id = u.id AND v.created_at >= ${start}) AS consults,
            (SELECT COUNT(*)::int FROM prescriptions p WHERE p.doctor_id = u.id AND p.created_at >= ${start}) AS rx,
@@ -74,6 +77,10 @@ const toMember = (r: Row, s: Scope) => ({
   id: Number(r.id), name: r.name ?? '', email: r.email ?? '', phone: r.phone ?? '', role: r.role,
   status: r.approval_status as 'approved' | 'pending' | 'suspended',
   specialty: r.specialty ?? '', degrees: r.degrees ?? '', clinicId: r.clinic_id ?? '', clinicName: r.clinic_name ?? '',
+  department: r.department ?? '',
+  // The branches they work at: their postings, or else the clinic their account belongs to.
+  clinicIds: (Array.isArray(r.branch_ids) && r.branch_ids.length ? r.branch_ids.map(String)
+    : r.clinic_id && s.clinicIds.includes(String(r.clinic_id)) ? [String(r.clinic_id)] : []) as string[],
   lastSeen: r.last_seen_at ?? null, lastLogin: r.last_login ?? null, joinedAt: r.created_at,
   online: !!r.last_seen_at && Date.now() - new Date(r.last_seen_at).getTime() < 10 * 60_000,
   // How patients can reach a doctor: listed in search, clinic bookings, phone and video consults.
@@ -219,6 +226,39 @@ router.patch('/:id', async (req: Request, res: Response) => {
   } catch (e) { console.error('[team role]', e); res.status(500).json({ error: 'Could not change the role' }); }
 });
 
+/** Put someone's postings in place: the branches they work at (at least one). */
+async function postAt(s: Scope, userId: number, clinicIds: string[]): Promise<void> {
+  await sql`DELETE FROM staff_clinics WHERE user_id = ${userId} AND clinic_id = ANY(${s.clinicIds}::text[])`;
+  for (const c of clinicIds) await sql`INSERT INTO staff_clinics (user_id, clinic_id) VALUES (${userId}, ${c}) ON CONFLICT DO NOTHING`;
+  await sql`UPDATE users SET clinic_id = ${clinicIds[0]} WHERE id = ${userId} AND (clinic_id IS NULL OR NOT (clinic_id = ANY(${clinicIds}::text[])))`;
+}
+const branchesFrom = (s: Scope, v: unknown): string[] =>
+  [...new Set(Array.isArray(v) ? v.filter((c): c is string => typeof c === 'string' && s.clinicIds.includes(c)) : [])];
+
+/** Department (e.g. OPD, ICU, Ward 2) and the branches someone works at. */
+router.patch('/:id/details', async (req: Request, res: Response) => {
+  try {
+    const t = await manageable(req, res); if (!t) return;
+    const b = req.body ?? {};
+    const changes: Record<string, unknown> = {};
+    if (typeof b.department === 'string') {
+      const department = b.department.trim().slice(0, 60);
+      await sql`UPDATE users SET department = ${department} WHERE id = ${t.m.id}`;
+      if (t.s.orgId) await sql`UPDATE org_members SET department = ${department} WHERE org_id = ${t.s.orgId} AND user_id = ${t.m.id}`;
+      changes.department = { from: t.m.department, to: department };
+    }
+    if (b.clinicIds !== undefined) {
+      const chosen = branchesFrom(t.s, b.clinicIds);
+      if (!chosen.length) { res.status(400).json({ error: 'Choose at least one branch they work at' }); return; }
+      await postAt(t.s, t.m.id, chosen);
+      changes.branches = { from: t.m.clinicIds, to: chosen };
+    }
+    auditFromReq(req, 'settings.update', 'user', String(t.m.id), changes);
+    const [r] = await teamRows(t.s, t.m.id);
+    res.json({ ok: true, member: toMember(r, t.s) });
+  } catch (e) { console.error('[team details]', e); res.status(500).json({ error: 'Could not save' }); }
+});
+
 /** Remove from the clinic: they lose access to its patients at once. */
 router.delete('/:id', async (req: Request, res: Response) => {
   try {
@@ -258,8 +298,11 @@ router.post('/', async (req: Request, res: Response) => {
   try {
     const s = await scopeOf(req);
     if (!s) { res.status(403).json({ error: 'Only the clinic owner or manager can add people' }); return; }
-    const clinicId = s.clinicIds.includes(str(b.clinicId, 80)) ? str(b.clinicId, 80) : s.clinicIds[0];
-    if (!clinicId) { res.status(400).json({ error: 'Add your clinic first (Settings → My Clinics)' }); return; }
+    // The branches they work at: several can be chosen; the first is their main one.
+    const branches = branchesFrom(s, b.clinicIds);
+    const clinicId = branches[0] ?? (s.clinicIds.includes(str(b.clinicId, 80)) ? str(b.clinicId, 80) : s.clinicIds[0]);
+    const department = str(b.department, 60);
+    if (!clinicId) { res.status(400).json({ error: 'Add your clinic first (My Clinic → Clinics & branches)' }); return; }
     let login: { email: string; phone: string };
     try { login = await loginFor(b.email, b.phone); }
     catch (e) {
@@ -269,16 +312,17 @@ router.post('/', async (req: Request, res: Response) => {
     const password = randomBytes(6).toString('base64url');
     const [u] = await sql`
       INSERT INTO users (name, email, password_hash, role, phone, clinic_id, invited_by_user_id, approval_status, approved_at, org_id, password_set,
-                         license_number, medical_council, reg_state)
+                         license_number, medical_council, reg_state, department)
       VALUES (${name}, ${login.email}, ${await bcrypt.hash(password, 10)}, ${role}, ${login.phone || str(b.phone, 20)}, ${clinicId}, ${s.me}, 'approved', NOW(), ${s.orgId || null}, false,
-              ${role === 'doctor' ? regNo : null}, ${role === 'doctor' ? str(b.council, 120) || null : null}, ${role === 'doctor' ? str(b.regState, 80) || null : null})
+              ${role === 'doctor' ? regNo : null}, ${role === 'doctor' ? str(b.council, 120) || null : null}, ${role === 'doctor' ? str(b.regState, 80) || null : null}, ${department})
       RETURNING id`;
     if (s.orgId) {
-      await sql`INSERT INTO org_members (org_id, user_id, role) VALUES (${s.orgId}, ${u.id}, ${role}) ON CONFLICT (org_id, user_id) DO NOTHING`;
+      await sql`INSERT INTO org_members (org_id, user_id, role, department) VALUES (${s.orgId}, ${u.id}, ${role}, ${department}) ON CONFLICT (org_id, user_id) DO NOTHING`;
     }
+    if (branches.length) await postAt(s, Number(u.id), branches);
     // A doctor gets a public page (vyasaa.com/dr/…) and shows in the doctor list with this clinic's name.
     if (role === 'doctor') await ensureProfileSlug(Number(u.id));
-    auditFromReq(req, 'staff.create', 'user', String(u.id), { role, clinicId });
+    auditFromReq(req, 'staff.create', 'user', String(u.id), { role, clinicId, branches, department });
     const signInWith = login.email.endsWith('.invalid') ? login.phone : login.email;
     res.status(201).json({ id: Number(u.id), name, email: signInWith, login: signInWith, tempPassword: password });
   } catch (e) { console.error('[team add]', e); res.status(500).json({ error: 'Could not add them' }); }

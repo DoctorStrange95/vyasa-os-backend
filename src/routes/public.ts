@@ -462,7 +462,7 @@ router.get('/rx/:token', async (req: Request, res: Response) => {
 router.get('/clinic/:id', async (req: Request, res: Response) => {
   try {
     const [c] = await sql`
-      SELECT c.id, c.name, c.address, c.city, c.state, c.pincode, c.phone, c.schedule, c.fee, c.lat, c.lng,
+      SELECT c.id, c.owner_id, c.name, c.address, c.city, c.state, c.pincode, c.phone, c.schedule, c.fee, c.lat, c.lng,
              o.name AS org_name, o.type AS org_type
       FROM clinics c LEFT JOIN organizations o ON o.owner_id = c.owner_id
       WHERE c.id = ${String(req.params.id)} AND c.public_enabled IS NOT false`;
@@ -481,7 +481,13 @@ router.get('/clinic/:id', async (req: Request, res: Response) => {
       SELECT p.user_id, p.kind, p.name, p.home_service, p.hours FROM partners p JOIN users u ON u.id = p.user_id
       WHERE p.clinic_id = ${String(c.id)} AND p.patient_orders IS NOT FALSE AND u.approval_status IN ('approved', 'pending')`;
     const open = Array.isArray(c.schedule) && (c.schedule as { open?: boolean }[]).some(d => d.open);
+    // Every branch of the same clinic / hospital, so one shared link shows them all.
+    const branches = await sql`
+      SELECT id, name, address, city FROM clinics
+      WHERE owner_id = ${c.owner_id} AND public_enabled IS NOT false AND COALESCE(address, '') <> ''
+      ORDER BY created_at NULLS LAST, name`;
     res.json({
+      branches: branches.length > 1 ? branches.map(b => ({ id: String(b.id), name: String(b.name ?? ''), area: [b.address, b.city].filter(Boolean).join(', ') })) : [],
       id: c.id, name: c.org_name || c.name, branch: c.org_name && c.org_name !== c.name ? c.name : '', type: c.org_type ?? 'clinic',
       address: [c.address, c.city, c.state, c.pincode].filter(Boolean).join(', '), phone: c.phone ?? '',
       schedule: Array.isArray(c.schedule) ? c.schedule : [], fee: c.fee == null ? null : Number(c.fee),

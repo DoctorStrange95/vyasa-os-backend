@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { resolveOrgId } from './org';
 
 const router = Router();
 router.use(requireAuth);
@@ -25,10 +26,25 @@ router.get('/', async (req: Request, res: Response) => {
   })));
 });
 
+// ─── Who may change a clinic ─────────────────────────────────────────────────
+// Its owner; and a hospital's manager or admin for the hospital's own clinics
+// (they are owned by the organisation's owner). Nobody else, whatever id they send.
+async function orgOwnerFor(req: Request): Promise<number> {
+  if (!['clinic_manager', 'admin'].includes(req.user!.role)) return 0;
+  const orgId = await resolveOrgId(req.user!.userId);
+  if (!orgId) return 0;
+  const [o] = await sql`SELECT owner_id FROM organizations WHERE id = ${orgId}`;
+  return Number(o?.owner_id) || 0;
+}
+
 // ─── Create clinic ────────────────────────────────────────────────────────────
 
 router.post('/', async (req: Request, res: Response) => {
   const d = req.body;
+  if (typeof d?.id !== 'string' || !d.id.trim() || typeof d?.name !== 'string') { res.status(400).json({ error: 'Clinic details are missing' }); return; }
+  const me = req.user!.userId;
+  const orgOwner = await orgOwnerFor(req);
+  // An existing clinic is updated only by someone allowed to change it (see above).
   const [row] = await sql`
     INSERT INTO clinics (id, owner_id, name, address, phone, fee, max_patients, timings, schedule, color, beds,
                          state, city, pincode, lat, lng)
@@ -44,8 +60,10 @@ router.post('/', async (req: Request, res: Response) => {
       schedule = EXCLUDED.schedule, color = EXCLUDED.color, beds = EXCLUDED.beds,
       state = EXCLUDED.state, city = EXCLUDED.city, pincode = EXCLUDED.pincode,
       lat = EXCLUDED.lat, lng = EXCLUDED.lng
+    WHERE clinics.owner_id = ${me} OR (${orgOwner}::int > 0 AND clinics.owner_id = ${orgOwner}::int)
     RETURNING *
   `;
+  if (!row) { res.status(403).json({ error: 'This clinic belongs to another account' }); return; }
   res.status(201).json(row);
 });
 
@@ -53,6 +71,7 @@ router.post('/', async (req: Request, res: Response) => {
 
 router.patch('/:id', async (req: Request, res: Response) => {
   const d = req.body;
+  const orgOwner = await orgOwnerFor(req);
   const [row] = await sql`
     UPDATE clinics SET
       name = COALESCE(${d.name ?? null}, name),
@@ -64,7 +83,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
       schedule = COALESCE(${d.schedule ? JSON.stringify(d.schedule) : null}::jsonb, schedule),
       color = COALESCE(${d.color ?? null}, color),
       beds = COALESCE(${d.beds != null ? JSON.stringify(d.beds) : null}::jsonb, beds)
-    WHERE id = ${req.params.id} AND owner_id = ${req.user!.userId}
+    WHERE id = ${req.params.id}
+      AND (owner_id = ${req.user!.userId} OR (${orgOwner}::int > 0 AND owner_id = ${orgOwner}::int))
     RETURNING *
   `;
   if (!row) { res.status(404).json({ error: 'Clinic not found' }); return; }
