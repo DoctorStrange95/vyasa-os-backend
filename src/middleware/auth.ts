@@ -29,7 +29,8 @@ declare global {
 // only their own portal API and the sign-in endpoints.
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
 // '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
-const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push'];
+// '/pro': pharmacies and labs pay for their own plan; '/announcements': popups from Vyasa.
+const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push', '/pro', '/announcements'];
 // A doctor whose registration is waiting or was not accepted reaches only their
 // application: see why, fix the details, send a certificate, apply again.
 const DOCTOR_ROLES_NEEDING_APPROVAL = ['clinic_admin', 'doctor'];

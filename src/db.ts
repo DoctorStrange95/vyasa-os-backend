@@ -1363,6 +1363,35 @@ export async function runMigrations() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `;
+  // Popups the super admin writes for doctors, clinics, staff, shops, labs or patients.
+  await sql`
+    CREATE TABLE IF NOT EXISTS announcements (
+      id SERIAL PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      image_url TEXT,
+      cta_label TEXT,
+      cta_url TEXT,
+      audience JSONB NOT NULL DEFAULT '[]'::jsonb,
+      only_free BOOLEAN NOT NULL DEFAULT FALSE,
+      repeat TEXT NOT NULL DEFAULT 'once',
+      starts_on DATE,
+      ends_on DATE,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS announcement_views (
+      announcement_id INTEGER NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      closed_at TIMESTAMPTZ,
+      clicked_at TIMESTAMPTZ,
+      PRIMARY KEY (announcement_id, user_id)
+    )
+  `;
   // When the "add your clinic" reminder was emailed to a doctor (sent once).
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_nudge_at TIMESTAMPTZ`;
   // "Coming soon to your area": patients who asked to hear when a pharmacy / lab joins near them.

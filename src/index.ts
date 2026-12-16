@@ -39,6 +39,7 @@ import { doctorSide as doctorPartners, partnerSide as partnerLinks, inviteSide a
 import { startFollowUpReminders } from './lib/followups';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
+import { announcements, adminAnnouncements } from './routes/announcements';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
 import { storageReady } from './lib/storage';
@@ -320,6 +321,7 @@ app.use('/admin/crm/campaigns', crmCampaigns);
 app.use('/admin/crm/approvals', crmApprovals);
 app.use('/admin/crm/ops', crmOps);
 app.use('/admin/crm/clinics', crmClinics);
+app.use('/admin/crm/announcements', adminAnnouncements);
 app.use('/admin/crm', crmRouter);  // before /admin (its own super-admin check)
 app.use('/t', crmTracking);       // public: email open / click / unsubscribe
 app.use('/admin', adminRouter);
@@ -340,6 +342,7 @@ app.use('/doctor-partners', doctorPartners);
 app.use('/portal/partner-links', partnerLinks);
 app.post('/pro/webhook', proWebhook);
 app.use('/pro', pro);
+app.use('/announcements', announcements);
 app.use('/org', orgRouter);
 app.use('/prescriptions', prescriptionsRouter);
 app.use('/labs', labsRouter);
