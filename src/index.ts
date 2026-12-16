@@ -349,6 +349,7 @@ app.use('/ward-supplies', wardSuppliesRouter);
 app.use('/referrals', referralsRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
+app.use('/portal/ward-supplies', wardSuppliesRouter); // the hospital's own pharmacy shop, on its own login
 app.use('/portal', portalFiles);          // the patient's files (before the portal router)
 app.use('/patient-files', doctorFiles);   // files patients sent, for doctors
 app.use('/portal', readingsRouter);      // home readings (BP, sugar…) — before the portal router

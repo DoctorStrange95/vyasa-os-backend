@@ -11,6 +11,8 @@ import { maybeDecrypt } from '../lib/crypto';
 // is priced and goes on the patient's bill by itself.
 const router = Router();
 router.use(requireAuth);
+// Of the portal accounts only a pharmacy shop works here (patients and labs do not).
+router.use((req, res, next) => { if (['patient', 'lab'].includes(req.user!.role)) { res.status(403).json({ error: 'Not available for this account' }); return; } next(); });
 
 const ASK = ['nurse', 'doctor', 'clinic_admin', 'clinic_manager', 'admin', 'receptionist'];
 const ISSUE = ['pharmacist', 'clinic_admin', 'clinic_manager', 'admin'];
@@ -118,7 +120,7 @@ router.post('/', async (req: Request, res: Response) => {
         RETURNING *`;
   if (!issueNow) {
     const what = items.map(i => `${i.name} × ${i.qty}`).join(', ');
-    await alertWard('pharmacy', String(p.id), `Supplies: ${what}`.slice(0, 200), req.user!.name ?? '');
+    await alertWard('pharmacy', String(p.id), what.slice(0, 200), req.user!.name ?? '', 'Ward supplies needed');
   }
   res.status(201).json(toApi(row));
 });
