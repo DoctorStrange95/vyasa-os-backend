@@ -7,7 +7,8 @@ import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
 import { putFile, sniffType, storageReady, fileLink } from '../lib/storage';
-import { storeVisitFile, FileProblem } from '../lib/visitFiles';
+import { storeVisitFile, FileProblem, docToApi, deleteVisitFile, DOC_KINDS } from '../lib/visitFiles';
+import { addNotification } from '../lib/notify';
 import { readingsFor } from '../lib/readings';
 
 /**
@@ -274,6 +275,8 @@ router.post('/:id/attachments', async (req: Request, res: Response) => {
       patientId: String(p.id), clinicId: p.clinic_id ? String(p.clinic_id) : null, by: req.user!.userId,
       visitId: typeof req.body?.visitId === 'string' ? req.body.visitId.slice(0, 120) : null,
       dataUrl: file, fileName: typeof req.body?.fileName === 'string' ? req.body.fileName : '',
+      // A consultation photo: on the record's documents, not shown to the patient unless the doctor chooses.
+      doc: { title: '', kind: '', docDate: '', forPatient: false, byName: req.user!.name },
     });
     res.status(201).json({ fileId: f.id, mime: f.mime, size: f.size, fileName: f.fileName });
   } catch (e) {
@@ -287,10 +290,82 @@ router.get('/:id/attachments/:fileId/link', async (req: Request, res: Response) 
   if (!storageReady()) return res.status(503).json({ error: 'Photo storage is not set up yet' });
   const p = await patientInScope(req, String(req.params.id));
   if (!p) return res.status(404).json({ error: 'Patient not found' });
-  const [f] = await sql`SELECT file_key, mime, file_name FROM visit_files WHERE id = ${req.params.fileId} AND patient_id = ${p.id}`;
+  const [f] = await sql`SELECT file_key, mime, file_name FROM visit_files WHERE id = ${req.params.fileId} AND patient_id = ${p.id} AND deleted_at IS NULL`;
   if (!f) return res.status(404).json({ error: 'File not found' });
   res.json({ url: await fileLink(String(f.file_key), String(f.file_name), String(f.mime), 900), mime: f.mime });
 });
+
+// ─── Documents on the record: uploaded by the doctor any time ────────────────
+
+router.get('/:id/documents', async (req: Request, res: Response) => {
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const rows = await sql`SELECT * FROM visit_files WHERE patient_id = ${p.id} AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 300`;
+  res.json(rows.map(r => docToApi(r, req.user!)));
+});
+
+router.post('/:id/documents', async (req: Request, res: Response) => {
+  if (!ATTACH_ROLES.includes(req.user!.role)) return res.status(403).json({ error: 'Not allowed' });
+  if (!storageReady()) return res.status(503).json({ error: 'File storage is not set up yet' });
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const b = req.body ?? {};
+  const kind = (DOC_KINDS as readonly string[]).includes(b.kind) ? String(b.kind) : 'other';
+  const docDate = typeof b.docDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.docDate) ? b.docDate : '';
+  const fileName = typeof b.fileName === 'string' ? b.fileName : '';
+  const title = (typeof b.title === 'string' ? b.title.trim() : '').slice(0, 120) || fileName.replace(/\.[a-z0-9]+$/i, '').slice(0, 120);
+  try {
+    const f = await storeVisitFile({
+      patientId: String(p.id), clinicId: p.clinic_id ? String(p.clinic_id) : null, by: req.user!.userId,
+      dataUrl: typeof b.file === 'string' ? b.file : '', fileName,
+      doc: { title, kind, docDate, forPatient: b.forPatient !== false, byName: req.user!.name },
+    });
+    const [row] = await sql`SELECT * FROM visit_files WHERE id = ${f.id}`;
+    if (row.for_patient) await tellPatientOfDocument(String(p.id), title, req.user!.name);
+    res.status(201).json(docToApi(row, req.user!));
+  } catch (e) {
+    if (e instanceof FileProblem) return res.status(400).json({ error: e.message });
+    throw e;
+  }
+});
+
+/** Show or hide a document in the patient's app; rename or re-type it. */
+router.patch('/:id/documents/:fileId', async (req: Request, res: Response) => {
+  if (!ATTACH_ROLES.includes(req.user!.role)) return res.status(403).json({ error: 'Not allowed' });
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const b = req.body ?? {};
+  const [before] = await sql`SELECT * FROM visit_files WHERE id = ${req.params.fileId} AND patient_id = ${p.id} AND deleted_at IS NULL`;
+  if (!before) return res.status(404).json({ error: 'Document not found' });
+  const title = typeof b.title === 'string' && b.title.trim() ? b.title.trim().slice(0, 120) : before.title;
+  const kind = (DOC_KINDS as readonly string[]).includes(b.kind) ? String(b.kind) : before.kind;
+  const forPatient = typeof b.forPatient === 'boolean' ? b.forPatient : !!before.for_patient;
+  const [row] = await sql`UPDATE visit_files SET title = ${title}, kind = ${kind}, for_patient = ${forPatient} WHERE id = ${before.id} RETURNING *`;
+  if (forPatient && !before.for_patient) await tellPatientOfDocument(String(p.id), String(title || before.file_name), req.user!.name);
+  res.json(docToApi(row, req.user!));
+});
+
+/** Uploaded by mistake: the file is removed from storage. */
+router.delete('/:id/documents/:fileId', async (req: Request, res: Response) => {
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const [row] = await sql`SELECT * FROM visit_files WHERE id = ${req.params.fileId} AND patient_id = ${p.id} AND deleted_at IS NULL`;
+  if (!row) return res.status(404).json({ error: 'Document not found' });
+  if (!docToApi(row, req.user!).canDelete) return res.status(403).json({ error: 'Only the person who uploaded it, or a doctor of the clinic, can delete it' });
+  await deleteVisitFile(row, req.user!.name);
+  res.json({ ok: true });
+});
+
+/** The patient's app account(s) hear that a document was added to their records. */
+async function tellPatientOfDocument(patientId: string, title: string, by: string) {
+  const accounts = await sql`SELECT DISTINCT account_id FROM patient_links WHERE patient_id = ${patientId}`;
+  for (const a of accounts) {
+    await addNotification(Number(a.account_id), {
+      type: 'record_document', title: `New in your records: ${title}`.slice(0, 120), message: `Added by ${by}`,
+      entityType: 'patient', entityId: patientId, link: '/patient/records',
+    }).catch(() => {});
+  }
+}
 
 router.post('/:id/rx-pdf', async (req: Request, res: Response) => {
   if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {

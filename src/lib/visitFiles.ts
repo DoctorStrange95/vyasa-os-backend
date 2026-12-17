@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto';
 import sql from '../db';
-import { putFile, sniffType, storageReady } from './storage';
+import { putFile, sniffType, storageReady, deleteFile } from './storage';
 
 // ─── Files attached to a consultation ────────────────────────────────────────
 // Photos, X-rays, ECG strips and reports a doctor attaches while consulting.
@@ -14,7 +14,11 @@ export const MAX_VISIT_FILE = 8 * 1024 * 1024;
 export class FileProblem extends Error {}
 
 /** Store one file for a patient; returns its id, type and size. */
-export async function storeVisitFile(p: { patientId: string; clinicId: string | null; visitId?: string | null; by: number | null; dataUrl: string; fileName: string }) {
+export async function storeVisitFile(p: {
+  patientId: string; clinicId: string | null; visitId?: string | null; by: number | null; dataUrl: string; fileName: string;
+  /** Documents uploaded to the record (not a consultation photo). */
+  doc?: { title: string; kind: string; docDate: string; forPatient: boolean; byName: string };
+}) {
   const body = Buffer.from(p.dataUrl.replace(/^data:[^,]*,/, ''), 'base64');
   if (!body.length) throw new FileProblem('The file is empty');
   if (body.length > MAX_VISIT_FILE) throw new FileProblem('The file is too large — keep it under 8 MB');
@@ -25,8 +29,9 @@ export async function storeVisitFile(p: { patientId: string; clinicId: string | 
   await putFile(key, body, mime);
   const name = (p.fileName || `attachment.${EXT[mime]}`).replace(/[^\w.\- ]/g, '_').slice(0, 120);
   await sql`
-    INSERT INTO visit_files (id, patient_id, clinic_id, visit_id, file_key, mime, file_name, size, created_by)
-    VALUES (${id}, ${p.patientId}, ${p.clinicId}, ${p.visitId ?? null}, ${key}, ${mime}, ${name}, ${body.length}, ${p.by})`;
+    INSERT INTO visit_files (id, patient_id, clinic_id, visit_id, file_key, mime, file_name, size, created_by, title, kind, doc_date, for_patient, uploaded_by)
+    VALUES (${id}, ${p.patientId}, ${p.clinicId}, ${p.visitId ?? null}, ${key}, ${mime}, ${name}, ${body.length}, ${p.by},
+            ${p.doc?.title || null}, ${p.doc?.kind || null}, ${p.doc?.docDate || null}, ${p.doc?.forPatient ?? false}, ${p.doc?.byName || null})`;
   return { id, mime, size: body.length, fileName: name };
 }
 
@@ -95,4 +100,37 @@ export async function externalizeAttachments(data: Record<string, unknown>, p: {
     }
   }
   data.attachments = next;
+}
+
+// ─── Documents on a patient's record ─────────────────────────────────────────
+
+export const DOC_KINDS = ['lab', 'scan', 'prescription', 'discharge', 'photo', 'other'] as const;
+
+export function docToApi(r: Record<string, any>, me?: { userId: number; role: string }) {
+  return {
+    id: String(r.id), title: r.title || r.file_name, fileName: r.file_name, mime: r.mime, size: Number(r.size) || 0,
+    kind: r.kind || (String(r.mime).startsWith('image/') ? 'photo' : 'other'), docDate: r.doc_date ?? '',
+    forPatient: !!r.for_patient, visitId: r.visit_id ?? null, uploadedAt: r.created_at, uploadedBy: r.uploaded_by ?? '',
+    // Deleting a mistake: whoever uploaded it, or the clinic's doctors / admins.
+    ...(me ? { canDelete: Number(r.created_by) === me.userId || ['doctor', 'clinic_admin', 'clinic_manager'].includes(me.role) } : {}),
+  };
+}
+
+/** Remove a file from storage and mark its row deleted; drop it from its consultation too. */
+export async function deleteVisitFile(row: Record<string, any>, by: string) {
+  try { await deleteFile(String(row.file_key)); } catch (e) { console.warn('[visit files] storage delete failed', row.id, e instanceof Error ? e.message : e); }
+  await sql`UPDATE visit_files SET deleted_at = NOW(), deleted_by = ${by} WHERE id = ${row.id}`;
+  // Any consultation of this patient that carries it (a photo may be attached before the consultation is first saved).
+  await sql`
+    UPDATE visits SET data = jsonb_set(data, '{attachments}', COALESCE((
+      SELECT jsonb_agg(a) FROM jsonb_array_elements(data->'attachments') a WHERE COALESCE(a->>'fileId', '') <> ${String(row.id)}), '[]'::jsonb))
+    WHERE patient_id = ${row.patient_id} AND jsonb_typeof(data->'attachments') = 'array'
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(data->'attachments') a WHERE a->>'fileId' = ${String(row.id)})`;
+}
+
+/** Files a saved consultation carries belong to it (shown as "From a consultation" in the documents). */
+export async function linkVisitFiles(data: Record<string, unknown>, visitId: string, patientId: string) {
+  const ids = (Array.isArray(data.attachments) ? data.attachments : [])
+    .map((a: Record<string, unknown>) => (typeof a?.fileId === 'string' ? a.fileId : '')).filter(Boolean);
+  if (ids.length) await sql`UPDATE visit_files SET visit_id = ${visitId} WHERE id = ANY(${ids}::text[]) AND patient_id = ${patientId} AND visit_id IS NULL`;
 }

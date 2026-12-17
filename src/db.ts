@@ -801,6 +801,17 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`;
   await sql`CREATE INDEX IF NOT EXISTS idx_visit_files_patient ON visit_files(patient_id)`;
+  // The same table holds documents a doctor uploads to a patient's record any
+  // time (reports, scans, papers from elsewhere): a title, a type, the date on
+  // it, and whether the patient sees it in their app. Deleting one removes the
+  // file from storage and keeps the row, marked deleted, for the record.
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS title TEXT`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS kind TEXT`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS doc_date TEXT`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS for_patient BOOLEAN NOT NULL DEFAULT false`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS uploaded_by TEXT`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE visit_files ADD COLUMN IF NOT EXISTS deleted_by TEXT`;
   // A prescription PDF sent on WhatsApp: a private link (unguessable, 90 days) instead of an attachment.
   await sql`
     CREATE TABLE IF NOT EXISTS rx_pdf_shares (

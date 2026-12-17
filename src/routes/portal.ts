@@ -1062,9 +1062,20 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     FROM discharge_summaries d
     JOIN patient_links pl ON pl.patient_id = d.patient_id AND pl.account_id = ${me}
     ORDER BY d.discharge_date DESC LIMIT 50`;
+  // Documents the doctor added to the record and chose to show the patient.
+  const docs = await sql`
+    SELECT f.id, f.title, f.file_name, f.kind, f.mime, f.doc_date, f.created_at, f.uploaded_by, pl.profile_id
+    FROM visit_files f
+    JOIN patient_links pl ON pl.patient_id = f.patient_id AND pl.account_id = ${me}
+    WHERE f.for_patient AND f.deleted_at IS NULL
+    ORDER BY f.created_at DESC LIMIT 200`;
 
   res.json({
     issuers,
+    documents: docs.map(d => ({
+      id: String(d.id), profileId: d.profile_id, title: d.title || d.file_name, kind: d.kind || 'other', mime: d.mime,
+      docDate: d.doc_date ?? '', uploadedAt: d.created_at, uploadedBy: d.uploaded_by ?? '',
+    })),
     discharges: discharges.filter(d => d.data?.doc).map(d => ({
       id: d.id, profileId: d.profile_id, admitDate: d.admit_date ?? '', dischargeDate: d.discharge_date, finalDiagnosis: d.final_diagnosis ?? '', doc: d.data.doc,
     })),
@@ -1111,6 +1122,17 @@ router.post('/records/:patientId/owner', requireAuth, handle(async (req, res) =>
   await sql`UPDATE patient_links SET profile_id = ${profileId}, moved_by_hand = true WHERE account_id = ${me} AND patient_id = ${link.patient_id}`;
   const [row] = await sql`SELECT * FROM patient_profiles WHERE id = ${profileId}`;
   res.json({ ok: true, profile: profileToApi(row) });
+}));
+
+/** Open a document the doctor shared: a short-lived link to the file. */
+router.get('/records/documents/:id/link', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [f] = await sql`
+    SELECT f.file_key, f.file_name, f.mime FROM visit_files f
+    JOIN patient_links pl ON pl.patient_id = f.patient_id AND pl.account_id = ${req.user!.userId}
+    WHERE f.id = ${req.params.id} AND f.for_patient AND f.deleted_at IS NULL`;
+  if (!f) { res.status(404).json({ error: 'Document not found' }); return; }
+  res.json({ url: await fileLink(String(f.file_key), String(f.file_name), String(f.mime), 600) });
 }));
 
 router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {

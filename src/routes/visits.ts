@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
-import { externalizeAttachments } from '../lib/visitFiles';
+import { externalizeAttachments, linkVisitFiles } from '../lib/visitFiles';
 import { syncConsultTests } from '../lib/consultTests';
 import { ensurePatient } from '../lib/ensurePatient';
 import { issuersFor } from './portal';
@@ -178,6 +178,7 @@ router.post('/', async (req: Request, res: Response) => {
     }
     const row = await applyEdit(existing, visitData);
     await syncConsultTests(row);
+    await linkVisitFiles(row.data ?? {}, String(row.id), String(row.patient_id));
     return res.status(200).json(toApi(row));
   }
 
@@ -191,6 +192,7 @@ router.post('/', async (req: Request, res: Response) => {
   // The id exists but is outside this user's clinic: never overwrite it.
   if (!visit) return res.status(403).json({ error: 'This consultation belongs to another clinic.', code: 'visit_locked' });
   await syncConsultTests(visit);
+  await linkVisitFiles(visit.data ?? {}, String(visit.id), String(visit.patient_id));
   const todayIst = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
   // A phone / video consult with a fee: ask the patient to pay, and hold the
   // prescription from their app until the doctor confirms the payment.
@@ -250,6 +252,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
   await externalizeAttachments(patch, { patientId: String(v.patient_id), clinicId: v.clinic_id ? String(v.clinic_id) : clinicId, visitId: String(v.id), by: userId });
   const row = await applyEdit(v, { ...((v.data as Record<string, unknown>) ?? {}), ...patch });
   await syncConsultTests(row);
+  await linkVisitFiles(row.data ?? {}, String(row.id), String(row.patient_id));
   res.json(toApi(row));
 });
 
