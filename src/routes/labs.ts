@@ -32,12 +32,20 @@ function toApi(r: Record<string, any>) {
     labName: r.lab_name ?? undefined,
     reportDate: r.report_date ?? undefined,
     hasReport: !!r.has_report,
+    // Approved by a lab on Vyasa: its printed report can be opened (GET /lab-bench/report?lab=).
+    releasedAt: r.released_at ?? undefined, reportNo: r.report_no ?? undefined,
+    sampleId: r.sample_id ?? undefined, collectedAt: r.collected_at ?? undefined,
   };
 }
 
 // ─── Create lab order ─────────────────────────────────────────────────────────
 
+// Tests are ordered by doctors and worked in the lab's own workspace
+// (/lab-bench): a lab tech neither orders tests nor types into the chart.
+const LAB_WORKSPACE = 'Results are entered in the lab’s work list. They reach the patient’s record when the lab approves them.';
+
 router.post('/', async (req: Request, res: Response) => {
+  if (req.user!.role === 'labtech') return res.status(403).json({ error: LAB_WORKSPACE });
   const doctorId = req.user!.userId;
   const clinicId = req.user!.clinicId;
   const { id, patientId, testName, panel, orderedBy, orderedAt, status, urgency } = req.body as Record<string, string>;
@@ -63,7 +71,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;
   const rows = await sql`
     SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
-      critical, result_time, params, notes, lab_name, report_date,
+      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
     WHERE (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
@@ -79,7 +87,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;
   const rows = await sql`
     SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
-      critical, result_time, params, notes, lab_name, report_date,
+      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
     WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
@@ -104,6 +112,10 @@ router.get('/:id/report', async (req: Request, res: Response) => {
 // not wipe the uploaded report. Send reportDataUrl: null to remove a report.
 
 router.patch('/:id/result', async (req: Request, res: Response) => {
+  if (req.user!.role === 'labtech') return res.status(403).json({ error: LAB_WORKSPACE });
+  // A result the lab approved is the lab's signed report: only the lab corrects it (in its work list).
+  const [approved] = await sql`SELECT 1 FROM lab_orders WHERE id = ${req.params.id} AND released_at IS NOT NULL`;
+  if (approved) return res.status(409).json({ error: 'The lab approved this result. Ask the lab to correct it in its work list.' });
   const b = req.body as Record<string, any>;
   const has = (k: string) => Object.prototype.hasOwnProperty.call(b, k);
   const { userId, clinicId } = req.user!;

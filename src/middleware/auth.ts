@@ -30,7 +30,13 @@ declare global {
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
 // '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
 // '/pro': pharmacies and labs pay for their own plan; '/announcements': popups from Vyasa.
-const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push', '/pro', '/announcements'];
+const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push', '/pro', '/announcements', '/lab-bench'];
+// A clinic's lab tech works from the lab's work list (/lab-bench), which shows
+// only the patient's name, age, sex, MRN and bed. The rest of the record —
+// consultations, prescriptions, nursing, bills, admissions — is not theirs.
+// (/patients and /labs limit them inside the routes.)
+const LABTECH_BLOCKED = ['/visits', '/vitals', '/prescriptions', '/discharge', '/ipd', '/referrals', '/patient-files',
+  '/nursing-notes', '/mar', '/billing', '/appointments', '/booking-requests', '/care-requests', '/ward-supplies'];
 // A doctor whose registration is waiting or was not accepted reaches only their
 // application: see why, fix the details, send a certificate, apply again.
 const DOCTOR_ROLES_NEEDING_APPROVAL = ['clinic_admin', 'doctor'];
@@ -69,6 +75,10 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     const url = `${req.baseUrl || ''}${req.path || ''}`;
     if (PORTAL_ROLES.includes(payload.role) && !PORTAL_PATHS.some(p => url === p || url.startsWith(`${p}/`))) {
       res.status(403).json({ error: 'Not available for this account' });
+      return;
+    }
+    if (payload.role === 'labtech' && LABTECH_BLOCKED.some(p => url === p || url.startsWith(`${p}/`))) {
+      res.status(403).json({ error: 'Not available for lab staff' });
       return;
     }
     if (DOCTOR_ROLES_NEEDING_APPROVAL.includes(payload.role) && (payload.approvalStatus === 'pending' || payload.approvalStatus === 'rejected')

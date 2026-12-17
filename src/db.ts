@@ -1743,6 +1743,42 @@ export async function runMigrations() {
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS notes TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_name TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS report_date TEXT`;
+  // The lab's own work on a test: the sample, the values it is entering (seen
+  // only by the lab) and when it approved them. On approval the values are
+  // copied into params/result, which is what the doctor and patient see.
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS sample_id TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS collected_at TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS collected_by TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS processing_at TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_values JSONB`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS lab_notes TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS released_at TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS released_by TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS report_no TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS bench_key TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS amended_at TEXT`;
+  // A lab's own settings: its report header (logo, pathologist…), printing on
+  // its own pad, and the tests it runs with their parameters and normal ranges.
+  // key: 'partner:<lab account id>' or 'clinic:<clinic id>' (a clinic lab tech
+  // without a separate lab account).
+  await sql`
+    CREATE TABLE IF NOT EXISTS lab_benches (
+      key TEXT PRIMARY KEY,
+      settings JSONB NOT NULL DEFAULT '{}',
+      formats JSONB NOT NULL DEFAULT '{}',
+      report_seq INTEGER NOT NULL DEFAULT 0,
+      sample_seq INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  // The same work on a test order a patient or doctor sent to a lab on Vyasa.
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS lab_values JSONB`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS lab_notes TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS sample_id TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS processing_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS released_by TEXT`;
+  await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS report_no TEXT`;
 
   // ── Backfill: every practising user gets a tenant id ──────────────────────
   // Runs before the row-level backfill below, so rescued records are filed

@@ -54,6 +54,11 @@ router.post('/mar', requireAuth, async (req: Request, res: Response) => {
   const status = STATUSES.includes(b.status) ? b.status : 'given';
   if (!id || !patientId || !drug) return res.status(400).json({ error: 'id, patientId and drug are required' });
   const givenAt = typeof b.givenTime === 'string' && !Number.isNaN(Date.parse(b.givenTime)) ? b.givenTime : new Date().toISOString();
+  // Doses are charted on the ward. An OPD patient takes the prescription home,
+  // so no one records a dose for them. (A patient discharged after a dose was
+  // charted offline still has it saved when the device reconnects.)
+  const [pt] = await sql`SELECT status FROM patients WHERE id = ${patientId}`;
+  if (pt && pt.status === 'OPD') return res.status(409).json({ error: 'Medicines are charted for admitted patients only' });
   await sql`
     INSERT INTO mar_records (id, patient_id, clinic_id, rx_id, drug, dose, route, status, note, given_at, given_by, given_by_id)
     VALUES (${id}, ${patientId}, ${clinicId}, ${str(b.rxId, 120) || null}, ${drug}, ${str(b.dose, 80)}, ${str(b.route, 40)},

@@ -18,6 +18,8 @@ import { creditSignup } from '../lib/referrals';
 import { sendPush } from '../lib/push';
 import { alertClinicTeam } from './clinicPartners';
 import { fileLink, putFile, sniffType, storageReady } from '../lib/storage';
+import { istDateStr } from './appointments';
+import { cleanRows, summary, saveFormat, nextReportNo, nextSampleNo, loadBench, headerOf, benchFor, type LabRow } from '../lib/labBench';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -1041,7 +1043,8 @@ router.get('/records', requireAuth, handle(async (req, res) => {
   const visits = await accountVisits(me);
   const labs = await sql`
     SELECT l.id, l.patient_id, l.test_name, l.ordered_at, l.status, l.result, l.unit, l.ref_range, l.params, l.result_time,
-           l.report_date, l.lab_name, (l.report_data_url IS NOT NULL) AS has_report, pl.profile_id
+           l.report_date, l.lab_name, (l.report_data_url IS NOT NULL) AS has_report, pl.profile_id,
+           (l.released_at IS NOT NULL AND l.bench_key IS NOT NULL) AS lab_report
     FROM lab_orders l
     JOIN patient_links pl ON pl.patient_id = l.patient_id AND pl.account_id = ${me}
     ORDER BY l.ordered_at DESC LIMIT 300`;
@@ -1069,7 +1072,7 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     labs: labs.map(l => ({
       id: l.id, profileId: l.profile_id, testName: l.test_name, orderedAt: l.ordered_at, status: l.status, result: l.result ?? '',
       unit: l.unit ?? '', refRange: l.ref_range ?? '', params: l.params ?? null, resultTime: l.result_time ?? l.report_date ?? null,
-      labName: l.lab_name ?? '', hasReport: !!l.has_report,
+      labName: l.lab_name ?? '', hasReport: !!l.has_report, labReport: !!l.lab_report,
     })),
     clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r), name: maybeDecrypt(r.p_name as string | null) ?? '' })),
   });
@@ -1419,6 +1422,7 @@ export async function orderById(id: string) {
            o.visit_date, o.patient_name, o.patient_age, o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status,
            o.quote_total, o.partner_note, o.slot, o.report_name, (o.report_data_url IS NOT NULL) AS has_report, o.picked,
            o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
+           o.lab_values, o.lab_notes, o.sample_id, o.collected_at, o.processing_at, o.released_at, o.released_by, o.report_no,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.id = ${id}`;
@@ -1445,6 +1449,8 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     address: maybeDecrypt(o.address as string | null) ?? '', phone: maybeDecrypt(o.phone as string | null) ?? '',
     quoteTotal: o.quote_total == null ? null : Number(o.quote_total), partnerNote: o.partner_note ?? '', slot: o.slot ?? '',
     hasReport: !!o.has_report, reportName: o.report_name ?? '',
+    // A lab's report made on Vyasa (values approved by the lab), printable by the lab and the patient.
+    releasedAt: o.released_at ?? null, reportNo: o.report_no ?? '',
     // Sent by the doctor (the patient agreed in the clinic): no quote to confirm, the doctor follows each step.
     source: o.source === 'doctor' ? 'doctor' : o.source === 'upload' ? 'upload' : o.source === 'self' ? 'self' : o.source === 'written' ? 'written' : 'patient',
     // A prescription the patient uploaded (opened through a short-lived link).
@@ -1459,7 +1465,12 @@ export function orderToApi(o: Record<string, any>, view: 'patient' | 'partner') 
     patient: { name: maybeDecrypt(o.patient_name as string | null) ?? '', age: o.patient_age ?? null, sex: o.patient_sex ?? '' },
     partner: { id: Number(o.partner_id), name: o.partner_name ?? '', phone: o.partner_phone ?? '', address: o.partner_address ?? '', city: o.partner_city ?? '', hours: o.partner_hours ?? '' },
     // The pharmacy works from the prescription itself, exactly as the doctor printed it.
-    ...(view === 'partner' ? { rx: o.rx ?? null, picked: o.picked ?? null } : {}),
+    ...(view === 'partner' ? {
+      rx: o.rx ?? null, picked: o.picked ?? null,
+      // The lab's work on it: sample number, when collected / processing, and the values it has entered.
+      sampleId: o.sample_id ?? '', collectedAt: o.collected_at ?? null, processingAt: o.processing_at ?? null,
+      labValues: Array.isArray(o.lab_values) ? o.lab_values : [],
+    } : {}),
   };
 }
 
@@ -1849,6 +1860,7 @@ router.get('/orders', requireAuth, handle(async (req, res) => {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.status, o.quote_total, o.partner_note, o.slot, o.report_name,
            (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
+           o.lab_values, o.lab_notes, o.sample_id, o.collected_at, o.processing_at, o.released_at, o.released_by, o.report_no,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.account_id = ${req.user!.userId}
@@ -1914,6 +1926,7 @@ router.get('/partner/orders', requireAuth, handle(async (req, res) => {
     SELECT o.id, o.kind, o.account_id, o.profile_id, o.partner_id, o.visit_id, o.doctor_name, o.visit_date, o.patient_name, o.patient_age,
            o.patient_sex, o.phone, o.address, o.fulfilment, o.note, o.items, o.rx, o.status, o.quote_total, o.partner_note, o.slot, o.report_name, o.picked,
            (o.report_data_url IS NOT NULL) AS has_report, o.group_id, o.group_size, o.quote_items, o.created_at, o.updated_at, o.completed_at, o.source, o.sent_by, o.consent_at, o.consent_how, o.upload_name, (o.upload_key IS NOT NULL) AS has_upload, o.delivery_lat, o.delivery_lng,
+           o.lab_values, o.lab_notes, o.sample_id, o.collected_at, o.processing_at, o.released_at, o.released_by, o.report_no,
            p.name AS partner_name, p.phone AS partner_phone, p.address AS partner_address, p.city AS partner_city, p.hours AS partner_hours
     FROM partner_orders o LEFT JOIN partners p ON p.user_id = o.partner_id
     WHERE o.partner_id = ${req.user!.userId}
@@ -1994,8 +2007,10 @@ router.post('/partner/orders/:id/status', requireAuth, handle(async (req, res) =
   const o = await myOrder(req, res); if (!o) return;
   const next = str(req.body?.status, 30);
   if (!nextStatuses(o).includes(next)) fail('That step is not possible for this order now');
+  const sampleId = next === 'sample_collected' ? await nextSampleNo(`partner:${o.partner_id}`) : null;
   const [u] = await sql`
-    UPDATE partner_orders SET status = ${next}, updated_at = NOW(), completed_at = CASE WHEN ${next} = 'completed' THEN NOW() ELSE completed_at END
+    UPDATE partner_orders SET status = ${next}, updated_at = NOW(), completed_at = CASE WHEN ${next} = 'completed' THEN NOW() ELSE completed_at END,
+      sample_id = COALESCE(${sampleId}, sample_id), collected_at = CASE WHEN ${next} = 'sample_collected' THEN NOW() ELSE collected_at END
     WHERE id = ${o.id} AND status = ${o.status} RETURNING id`;
   if (!u) fail('The order changed meanwhile — refresh and try again');
   const n = (await orderById(o.id))!;
@@ -2041,6 +2056,83 @@ router.post('/partner/orders/:id/report', requireAuth, handle(async (req, res) =
   }
   const n = (await orderById(o.id))!;
   await tellPatient(n, 'your test report is ready', 'Your report has been uploaded. It is in My orders and My records, and your doctor can see it too.');
+  res.json(orderToApi(n, 'partner'));
+}));
+
+// ─── A lab's report made on Vyasa ────────────────────────────────────────────
+// After collecting the sample the lab enters the values for each test in its
+// own screen (kept with the lab) and approves them. Approving completes the
+// order, puts the values into the patient's record (the doctor's lab table and
+// My records) and gives the report a number; the lab prints it on its letterhead
+// or its own pad, and the patient can open it too. Uploading a PDF still works.
+
+type TestValues = { testName: string; values: LabRow[]; notes: string };
+function cleanTests(raw: unknown): TestValues[] {
+  return (Array.isArray(raw) ? raw : []).slice(0, 20).map((t: Record<string, unknown>) => ({
+    testName: str(t?.testName, 120), values: cleanRows(t?.values), notes: str(t?.notes, 1000),
+  })).filter(t => t.testName);
+}
+
+router.post('/partner/orders/:id/processing', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  if (o.kind !== 'lab' || o.status !== 'sample_collected') fail('Collect the sample first');
+  await sql`UPDATE partner_orders SET processing_at = COALESCE(processing_at, NOW()), updated_at = NOW() WHERE id = ${o.id}`;
+  res.json(orderToApi((await orderById(o.id))!, 'partner'));
+}));
+
+router.put('/partner/orders/:id/values', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  if (o.kind !== 'lab') fail('Only labs enter results');
+  if (o.status !== 'sample_collected') fail('Collect the sample first');
+  const tests = cleanTests(req.body?.tests);
+  await sql`
+    UPDATE partner_orders SET lab_values = ${JSON.stringify(tests)}::jsonb, processing_at = COALESCE(processing_at, NOW()), updated_at = NOW()
+    WHERE id = ${o.id}`;
+  if (req.body?.saveFormat) {
+    for (const t of tests) await saveFormat(`partner:${o.partner_id}`, t.testName, t.values.map(v => ({ name: v.name, unit: v.unit, ref: v.ref })));
+  }
+  res.json(orderToApi((await orderById(o.id))!, 'partner'));
+}));
+
+router.post('/partner/orders/:id/release', requireAuth, handle(async (req, res) => {
+  if (!partnerOnly(req, res)) return;
+  const o = await myOrder(req, res); if (!o) return;
+  if (o.kind !== 'lab') fail('Only labs send reports');
+  if (o.status !== 'sample_collected') fail('Collect the sample first');
+  const tests = cleanTests(o.lab_values);
+  if (!tests.some(t => t.values.some(v => v.value))) fail('Enter the results first');
+  const key = `partner:${o.partner_id}`;
+  const reportNo = await nextReportNo(key);
+  const flat = tests.flatMap(t => t.values.filter(v => v.value));
+  const by = String(req.user!.actorName || req.user!.name || o.partner_name || 'Lab');
+  const [u] = await sql`
+    UPDATE partner_orders SET status = 'completed', completed_at = NOW(), updated_at = NOW(), released_at = NOW(), released_by = ${by},
+      report_no = ${reportNo}, report_values = ${JSON.stringify(flat)}::jsonb, report_name = COALESCE(report_name, ${`Lab report ${reportNo}`})
+    WHERE id = ${o.id} AND status = 'sample_collected' RETURNING id`;
+  if (!u) fail('The order changed meanwhile — refresh and try again');
+  // Into the patient's clinic record: one row per test, all on this report.
+  if (o.patient_record_id && o.clinic_id) {
+    const header = headerOf(await benchFor({ userId: Number(o.partner_id), role: 'lab', clinicId: '' }), (await loadBench(key)).settings);
+    const now = new Date().toISOString();
+    for (const [i, t] of tests.entries()) {
+      const vals = t.values.filter(v => v.value);
+      if (!vals.length) continue;
+      await sql`
+        INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, lab_name, report_date,
+                                notes, params, result, sample_id, collected_at, released_at, released_by, report_no, bench_key)
+        VALUES (${`lab-${o.id}-${i}`}, ${o.patient_record_id}, ${o.clinic_id}, ${o.doctor_id ?? null}, ${t.testName}, ${o.doctor_name ?? null},
+                ${new Date(o.created_at).toISOString()}, 'resulted', ${now}, ${header.name}, ${istDateStr(0)},
+                ${t.notes || null}, ${JSON.stringify(vals)}::jsonb, ${summary(vals) || null}, ${o.sample_id ?? null},
+                ${o.collected_at ? new Date(o.collected_at).toISOString() : null}, ${now}, ${by}, ${reportNo}, ${key})
+        ON CONFLICT (id) DO UPDATE SET params = EXCLUDED.params, result = EXCLUDED.result, notes = EXCLUDED.notes, result_time = EXCLUDED.result_time,
+          released_at = EXCLUDED.released_at, released_by = EXCLUDED.released_by, report_no = EXCLUDED.report_no, status = 'resulted'`;
+    }
+    if (o.doctor_id) notifyUser(Number(o.doctor_id), 'lab_report', { patientId: o.patient_record_id, labName: header.name });
+  }
+  const n = (await orderById(o.id))!;
+  await tellPatient(n, 'your test report is ready', 'Your report is ready. Open it in My orders or My records; your doctor can see it too.');
   res.json(orderToApi(n, 'partner'));
 }));
 

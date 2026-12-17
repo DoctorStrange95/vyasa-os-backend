@@ -23,6 +23,28 @@ export function allergyList(v: unknown): string[] {
 const router = Router();
 router.use(requireAuth);
 
+// A lab tech sees only the patients whose tests the lab has to do, and only who
+// they are (name, age, sex, MRN, bed) — never the clinical record. The lab's
+// work list (/lab-bench) is where they work; nothing here may change a record.
+router.use(async (req: Request, res: Response, next) => {
+  if (req.user!.role !== 'labtech') return next();
+  if (req.method === 'GET' && req.path === '/deleted') return next();
+  if (req.method !== 'GET' || req.path !== '/') return res.status(403).json({ error: 'Not available for lab staff' });
+  const { userId, clinicId } = req.user!;
+  const rows = await sql`
+    SELECT DISTINCT p.id, p.clinic_id, p.name, p.age, p.gender, p.mrn, p.status, p.ward, p.bed, p.created_at
+    FROM patients p JOIN lab_orders l ON l.patient_id = p.id
+    WHERE (l.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR l.clinic_id = ${clinicId})
+      AND p.deleted_at IS NULL AND COALESCE(l.panel, '') <> 'Ward chart'
+      AND l.ordered_at >= ${new Date(Date.now() - 90 * 86_400_000).toISOString()}
+    ORDER BY p.created_at DESC
+    LIMIT 500`;
+  res.json(rows.map(p => ({
+    id: p.id, clinicId: p.clinic_id, name: maybeDecrypt(p.name as string), age: p.age, gender: p.gender, mrn: p.mrn,
+    status: p.status, ward: p.ward, bed: p.bed,
+  })));
+});
+
 function mapPatient(p: Record<string, unknown>): Record<string, unknown> {
   return {
     id: p.id,
