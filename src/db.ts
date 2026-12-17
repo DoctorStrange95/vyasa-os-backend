@@ -785,6 +785,22 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       expires_at TIMESTAMPTZ NOT NULL
     )`;
+  // Photos, X-rays and reports attached to a consultation. The file itself is
+  // in Cloudflare R2; the consultation keeps only { fileId, label, type }.
+  await sql`
+    CREATE TABLE IF NOT EXISTS visit_files (
+      id TEXT PRIMARY KEY,
+      patient_id TEXT NOT NULL,
+      clinic_id TEXT,
+      visit_id TEXT,
+      file_key TEXT NOT NULL,
+      mime TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_visit_files_patient ON visit_files(patient_id)`;
   // A prescription PDF sent on WhatsApp: a private link (unguessable, 90 days) instead of an attachment.
   await sql`
     CREATE TABLE IF NOT EXISTS rx_pdf_shares (

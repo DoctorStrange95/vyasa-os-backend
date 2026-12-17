@@ -6,7 +6,8 @@ import { createHash, randomBytes } from 'crypto';
 import { nextMrn } from '../lib/mrn';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { auditFromReq } from '../lib/audit';
-import { putFile, sniffType, storageReady } from '../lib/storage';
+import { putFile, sniffType, storageReady, fileLink } from '../lib/storage';
+import { storeVisitFile, FileProblem } from '../lib/visitFiles';
 import { readingsFor } from '../lib/readings';
 
 /**
@@ -251,6 +252,46 @@ router.get('/:id/home-readings', async (req: Request, res: Response) => {
  * The prescription PDF, kept so it can go on WhatsApp as a link (WhatsApp links can't carry a file).
  * Body: { file: "data:application/pdf;base64,…", fileName }. Returns { url } — a private page, 90 days.
  */
+// ─── Photos and reports attached to a consultation (stored in R2) ────────────
+const ATTACH_ROLES = ['doctor', 'clinic_admin', 'clinic_manager', 'nurse', 'admin', 'receptionist'];
+
+async function patientInScope(req: Request, id: string) {
+  const [p] = await sql`
+    SELECT id, clinic_id FROM patients
+    WHERE id = ${id} AND deleted_at IS NULL
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)) OR attending_doctor_id = ${req.user!.userId})`;
+  return p;
+}
+
+router.post('/:id/attachments', async (req: Request, res: Response) => {
+  if (!ATTACH_ROLES.includes(req.user!.role)) return res.status(403).json({ error: 'Not allowed' });
+  if (!storageReady()) return res.status(503).json({ error: 'Photo storage is not set up yet' });
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const file = typeof req.body?.file === 'string' ? req.body.file : '';
+  try {
+    const f = await storeVisitFile({
+      patientId: String(p.id), clinicId: p.clinic_id ? String(p.clinic_id) : null, by: req.user!.userId,
+      visitId: typeof req.body?.visitId === 'string' ? req.body.visitId.slice(0, 120) : null,
+      dataUrl: file, fileName: typeof req.body?.fileName === 'string' ? req.body.fileName : '',
+    });
+    res.status(201).json({ fileId: f.id, mime: f.mime, size: f.size, fileName: f.fileName });
+  } catch (e) {
+    if (e instanceof FileProblem) return res.status(400).json({ error: e.message });
+    throw e;
+  }
+});
+
+/** A short-lived link to open one attached file. */
+router.get('/:id/attachments/:fileId/link', async (req: Request, res: Response) => {
+  if (!storageReady()) return res.status(503).json({ error: 'Photo storage is not set up yet' });
+  const p = await patientInScope(req, String(req.params.id));
+  if (!p) return res.status(404).json({ error: 'Patient not found' });
+  const [f] = await sql`SELECT file_key, mime, file_name FROM visit_files WHERE id = ${req.params.fileId} AND patient_id = ${p.id}`;
+  if (!f) return res.status(404).json({ error: 'File not found' });
+  res.json({ url: await fileLink(String(f.file_key), String(f.file_name), String(f.mime), 900), mime: f.mime });
+});
+
 router.post('/:id/rx-pdf', async (req: Request, res: Response) => {
   if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {
     return res.status(403).json({ error: 'Not allowed' });

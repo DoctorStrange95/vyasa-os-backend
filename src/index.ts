@@ -63,6 +63,7 @@ import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES, loadBlocked 
 import { recordEvent } from './lib/events';
 import ipdCareRouter from './routes/ipdCare';
 import wardSuppliesRouter from './routes/wardSupplies';
+import { moveOldVisitFiles } from './lib/visitFiles';
 
 const app = express();
 const server = http.createServer(app);
@@ -868,7 +869,17 @@ app.post('/api/drugs', requireAuth, async (req, res) => {
   res.status(201).json({ saved: true });
 });
 
-app.use((err: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: Error & { status?: number; type?: string }, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  // A request the body reader refused (too large, broken JSON) is the sender's
+  // problem, not a server fault: say so, so the app does not keep retrying it.
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    if (!res.headersSent) res.status(413).json({ error: 'This is too large to save. Remove large photos or files and save again.' });
+    return;
+  }
+  if (err.type === 'entity.parse.failed' || (typeof err.status === 'number' && err.status >= 400 && err.status < 500)) {
+    if (!res.headersSent) res.status(err.status ?? 400).json({ error: 'The request could not be read. Please try again.' });
+    return;
+  }
   console.error('[unhandled route error]', err);
   recordEvent('server_error', `${req.method} ${req.path.replace(/\/\d+(?=\/|$)/g, '/:id')}: ${err.message}`.slice(0, 300));
   if (res.headersSent) return;
@@ -913,6 +924,8 @@ async function start() {
 
   server.listen(PORT, () => {
     console.log(`🚀 Vyasa backend running on port ${PORT}`);
+    // Pictures older consultations kept inside the database move to file storage (in the background).
+    setTimeout(() => { moveOldVisitFiles().catch(e => console.error('[visit files]', e)); }, 15_000);
   });
 }
 

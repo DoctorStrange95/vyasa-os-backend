@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
+import { externalizeAttachments } from '../lib/visitFiles';
 import { ensurePatient } from '../lib/ensurePatient';
 import { issuersFor } from './portal';
 
@@ -162,6 +163,8 @@ router.post('/', async (req: Request, res: Response) => {
   const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, patient, ...visitData } = d;
   void createdAt; void updatedAt; void editCount; void addenda;
   if (!id || !patientId) return res.status(400).json({ error: 'id and patientId required' });
+  // Pictures belong in file storage, not in the database.
+  await externalizeAttachments(visitData, { patientId: String(patientId), clinicId, visitId: String(id), by: userId });
 
   const existing = await findVisit(id, userId, clinicId);
   if (existing) {
@@ -241,6 +244,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
   if (block) return res.status(403).json({ error: block, code: 'visit_locked' });
   const { id, patientId, date, doctorName, doctorId, createdAt, updatedAt, editCount, addenda, patient, ...patch } = req.body ?? {};
   void id; void patientId; void date; void doctorName; void doctorId; void createdAt; void updatedAt; void editCount; void addenda; void patient;
+  await externalizeAttachments(patch, { patientId: String(v.patient_id), clinicId: v.clinic_id ? String(v.clinic_id) : clinicId, visitId: String(v.id), by: userId });
   const row = await applyEdit(v, { ...((v.data as Record<string, unknown>) ?? {}), ...patch });
   res.json(toApi(row));
 });
