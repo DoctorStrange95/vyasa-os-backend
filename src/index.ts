@@ -64,6 +64,7 @@ import { recordEvent } from './lib/events';
 import ipdCareRouter from './routes/ipdCare';
 import wardSuppliesRouter from './routes/wardSupplies';
 import { moveOldVisitFiles } from './lib/visitFiles';
+import { tidyOldMedicines } from './lib/rxCourse';
 
 const app = express();
 const server = http.createServer(app);
@@ -926,6 +927,7 @@ async function start() {
     console.log(`🚀 Vyasa backend running on port ${PORT}`);
     // Pictures older consultations kept inside the database move to file storage (in the background).
     setTimeout(() => { moveOldVisitFiles().catch(e => console.error('[visit files]', e)); }, 15_000);
+    setTimeout(() => { tidyOldMedicines().catch(e => console.error('[medicines]', e)); }, 20_000);
   });
 }
 

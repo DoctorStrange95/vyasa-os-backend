@@ -745,6 +745,14 @@ export async function runMigrations() {
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_by TEXT`;
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ`;
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS replaces TEXT`;
+  // OPD courses end by themselves: the last day of a course ("5 days"); NULL = long-term / ward order.
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS ends_on DATE`;
+  // 'opd' — written in a consultation; ward orders are left blank.
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS kind TEXT`;
+  // Rows from before courses ended by themselves are tidied once (lib/rxCourse); new rows need nothing.
+  await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS course_checked BOOLEAN NOT NULL DEFAULT false`;
+  await sql`ALTER TABLE prescriptions ALTER COLUMN course_checked SET DEFAULT true`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_rx_course_end ON prescriptions(ends_on) WHERE status = 'active' AND ends_on IS NOT NULL`;
   // A sign-in link the clinic sends with the prescription: it opens that
   // patient's records once (the token is stored hashed), within 30 days.
   await sql`
@@ -982,6 +990,16 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_referring ON referrals(referring_doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_receiving ON referrals(receiving_doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_status ON referrals(receiving_doctor_id, status)`;
+  // Continuity of care: what the referring doctor sent along (chosen items, with the patient's agreement),
+  // the specialist's own record of the patient, and their reply back.
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS packet JSONB`;
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS file_ids TEXT[] NOT NULL DEFAULT '{}'`;
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS consent BOOLEAN NOT NULL DEFAULT false`;
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS receiving_patient_id TEXT`;
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS reply JSONB`;
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS replied_at TIMESTAMPTZ`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_referrals_patient ON referrals(patient_id)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_referrals_rec_patient ON referrals(receiving_patient_id)`;
 
   // ── In-app notifications ───────────────────────────────────────────────────
   await sql`
