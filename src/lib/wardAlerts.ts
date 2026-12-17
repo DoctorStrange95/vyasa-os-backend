@@ -8,14 +8,16 @@ import { maybeDecrypt } from './crypto';
  * hospital's own pharmacy / lab (its staff and its workspace account) gets a
  * popup, a bell note and a phone alert at once.
  */
-export async function alertWard(kind: 'pharmacy' | 'lab', patientId: string, what: string, by: string, heading?: string): Promise<void> {
+export async function alertWard(kind: 'pharmacy' | 'lab', patientId: string, what: string, by: string, heading?: string, opts?: { anyPatient?: boolean }): Promise<void> {
   try {
     const [p] = await sql`
       SELECT name, mrn, ward, clinic_id, status,
              COALESCE((SELECT b->>'number' FROM clinics c, jsonb_array_elements(COALESCE(c.beds, '[]'::jsonb)) b
                        WHERE c.id = patients.clinic_id AND b->>'id' = patients.bed LIMIT 1), bed) AS bed
       FROM patients WHERE id = ${patientId}`;
-    if (!p || !['IPD', 'Critical'].includes(String(p.status))) return; // OPD medicines go through "Send to pharmacy"
+    if (!p) return;
+    // OPD medicines go through "Send to pharmacy"; a doctor sending OPD tests to the clinic's own lab says anyPatient.
+    if (!opts?.anyPatient && !['IPD', 'Critical'].includes(String(p.status))) return;
     const clinicId = String(p.clinic_id ?? '');
     if (!clinicId) return;
     const staffRole = kind === 'pharmacy' ? 'pharmacist' : 'labtech';

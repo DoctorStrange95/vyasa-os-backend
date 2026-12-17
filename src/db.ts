@@ -1773,6 +1773,12 @@ export async function runMigrations() {
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS report_no TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS bench_key TEXT`;
   await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS amended_at TEXT`;
+  // Tests written in a consultation's Investigations box (panel 'Consultation')
+  // wait as "Ordered" until the patient comes to the lab, or the doctor sends
+  // them to the lab (sent_at: then they are to be collected).
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS visit_id TEXT`;
+  await sql`ALTER TABLE lab_orders ADD COLUMN IF NOT EXISTS sent_at TEXT`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_labs_visit ON lab_orders(visit_id) WHERE visit_id IS NOT NULL`;
   // A lab's own settings: its report header (logo, pathologist…), printing on
   // its own pad, and the tests it runs with their parameters and normal ranges.
   // key: 'partner:<lab account id>' or 'clinic:<clinic id>' (a clinic lab tech

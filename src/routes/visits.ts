@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { externalizeAttachments } from '../lib/visitFiles';
+import { syncConsultTests } from '../lib/consultTests';
 import { ensurePatient } from '../lib/ensurePatient';
 import { issuersFor } from './portal';
 
@@ -176,6 +177,7 @@ router.post('/', async (req: Request, res: Response) => {
       return res.status(403).json({ error: block, code: 'visit_locked' });
     }
     const row = await applyEdit(existing, visitData);
+    await syncConsultTests(row);
     return res.status(200).json(toApi(row));
   }
 
@@ -188,6 +190,7 @@ router.post('/', async (req: Request, res: Response) => {
   `;
   // The id exists but is outside this user's clinic: never overwrite it.
   if (!visit) return res.status(403).json({ error: 'This consultation belongs to another clinic.', code: 'visit_locked' });
+  await syncConsultTests(visit);
   const todayIst = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
   // A phone / video consult with a fee: ask the patient to pay, and hold the
   // prescription from their app until the doctor confirms the payment.
@@ -246,6 +249,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
   void id; void patientId; void date; void doctorName; void doctorId; void createdAt; void updatedAt; void editCount; void addenda; void patient;
   await externalizeAttachments(patch, { patientId: String(v.patient_id), clinicId: v.clinic_id ? String(v.clinic_id) : clinicId, visitId: String(v.id), by: userId });
   const row = await applyEdit(v, { ...((v.data as Record<string, unknown>) ?? {}), ...patch });
+  await syncConsultTests(row);
   res.json(toApi(row));
 });
 
@@ -316,6 +320,7 @@ router.post('/:id/void', async (req: Request, res: Response) => {
   const [row] = await sql`
     UPDATE visits SET voided_at = COALESCE(voided_at, NOW()), voided_by = ${userId}, voided_by_name = ${name}, voided_reason = ${reason}
     WHERE id = ${v.id} RETURNING *`;
+  await syncConsultTests(row); // a duplicate's tests leave the lab's list
   res.json(toApi(row));
 });
 
@@ -326,6 +331,7 @@ router.post('/:id/unvoid', async (req: Request, res: Response) => {
   if (!isAuthor(v, userId, name) && v.voided_by !== userId) return res.status(403).json({ error: 'Only the doctor who wrote this consultation can restore it.' });
   const [row] = await sql`
     UPDATE visits SET voided_at = NULL, voided_by = NULL, voided_by_name = NULL, voided_reason = NULL WHERE id = ${v.id} RETURNING *`;
+  await syncConsultTests(row);
   res.json(toApi(row));
 });
 

@@ -5,6 +5,8 @@ import { maybeDecrypt } from '../lib/crypto';
 import { addNotification } from '../lib/notify';
 import { notifyUser } from '../lib/realtime';
 import { istDateStr } from './appointments';
+import { alertWard } from '../lib/wardAlerts';
+import { myClinics } from '../lib/partnerStaff';
 import {
   benchFor, loadBench, headerOf, saveSettings, saveFormat, cleanSettings, cleanRows, summary, nextReportNo, nextSampleNo,
   type LabRow,
@@ -39,6 +41,8 @@ function orderToApi(r: Record<string, any>) {
     sampleId: r.sample_id ?? '', collectedAt: r.collected_at ?? '', collectedBy: r.collected_by ?? '', processingAt: r.processing_at ?? '',
     values: Array.isArray(r.lab_values) ? r.lab_values : [], notes: r.lab_notes ?? '',
     releasedAt: r.released_at ?? '', releasedBy: r.released_by ?? '', reportNo: r.report_no ?? '', amendedAt: r.amended_at ?? '',
+    // Written in a consultation: waits as "Ordered" until the patient comes, unless the doctor sent it (sentAt).
+    fromConsult: r.panel === 'Consultation', sentAt: r.sent_at ?? '',
     patient: {
       name: maybeDecrypt(r.p_name as string | null) ?? '', age: r.p_age ?? null, gender: r.p_gender ?? '', mrn: r.p_mrn ?? '',
       status: r.p_status ?? '', ward: r.p_ward ?? '', bed: r.p_bed ?? '',
@@ -75,7 +79,7 @@ router.get('/', async (req: Request, res: Response) => {
     const rows = await sql`
       SELECT l.id, l.patient_id, l.test_name, l.panel, l.ordered_by, l.ordered_at, l.status, l.urgency, l.critical,
              l.sample_id, l.collected_at, l.collected_by, l.processing_at, l.lab_values, l.lab_notes,
-             l.released_at, l.released_by, l.report_no, l.amended_at,
+             l.released_at, l.released_by, l.report_no, l.amended_at, l.sent_at,
              p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.status AS p_status, p.ward AS p_ward, p.bed AS p_bed
       FROM lab_orders l JOIN patients p ON p.id = l.patient_id AND p.deleted_at IS NULL
       WHERE (l.clinic_id IN (SELECT visible_clinics(${u.userId}::int)) OR l.clinic_id = ${u.clinicId} OR l.doctor_id = ${u.userId})
@@ -106,6 +110,45 @@ router.put('/formats', async (req: Request, res: Response) => {
   const bench = await benchFor(u);
   await saveFormat(bench.key, testName, cleanRows(req.body?.params).map(r => ({ name: r.name, unit: r.unit, ref: r.ref })));
   res.json({ ok: true, formats: (await loadBench(bench.key)).formats });
+});
+
+// ─── For doctors: the clinic's own lab ───────────────────────────────────────
+
+const SENDERS = ['doctor', 'clinic_admin', 'clinic_manager', 'admin'];
+
+/** Whether this doctor's clinic has a lab of its own (a lab account, or lab technicians). */
+router.get('/has-lab', async (req: Request, res: Response) => {
+  const u = req.user!;
+  if (!SENDERS.includes(u.role)) return res.json({ lab: false, name: '' });
+  const clinics = await myClinics(u.userId);
+  const ids = clinics.length ? clinics : [u.clinicId];
+  const [shop] = await sql`SELECT 1 FROM partners WHERE kind = 'lab' AND clinic_id = ANY(${ids}::text[]) LIMIT 1`;
+  const [tech] = shop ? [shop] : await sql`
+    SELECT 1 FROM users WHERE role = 'labtech' AND approval_status = 'approved'
+      AND (clinic_id = ANY(${ids}::text[]) OR id IN (SELECT user_id FROM staff_clinics WHERE clinic_id = ANY(${ids}::text[]))) LIMIT 1`;
+  if (!tech) return res.json({ lab: false, name: '' });
+  const bench = await benchFor(u);
+  res.json({ lab: true, name: headerOf(bench, (await loadBench(bench.key)).settings).name });
+});
+
+/** The doctor sends a consultation's tests to the clinic's lab: they move to "To collect" and the lab is alerted. */
+router.post('/send', async (req: Request, res: Response) => {
+  const u = req.user!;
+  if (!SENDERS.includes(u.role)) return res.status(403).json({ error: 'For doctors' });
+  const visitId = typeof req.body?.visitId === 'string' ? req.body.visitId : '';
+  if (!visitId) return res.status(400).json({ error: 'Which consultation?' });
+  const rows = await sql`
+    UPDATE lab_orders SET sent_at = ${new Date().toISOString()},
+      urgency = CASE WHEN ${req.body?.urgent === true} THEN 'urgent' ELSE urgency END
+    WHERE visit_id = ${visitId} AND status = 'ordered' AND sent_at IS NULL
+      AND (clinic_id IN (SELECT visible_clinics(${u.userId}::int)) OR clinic_id = ${u.clinicId} OR doctor_id = ${u.userId})
+    RETURNING patient_id, test_name`;
+  if (!rows.length) {
+    const [any] = await sql`SELECT 1 FROM lab_orders WHERE visit_id = ${visitId} LIMIT 1`;
+    return res.status(400).json({ error: any ? 'These tests are already with the lab' : 'Save the prescription first — it has no tests yet' });
+  }
+  void alertWard('lab', String(rows[0].patient_id), rows.map(r => r.test_name).join(', '), u.name, 'Tests sent to the lab', { anyPatient: true });
+  res.json({ ok: true, sent: rows.length });
 });
 
 // ─── Steps on clinic orders ──────────────────────────────────────────────────

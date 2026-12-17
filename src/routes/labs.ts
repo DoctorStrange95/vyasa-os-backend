@@ -35,6 +35,7 @@ function toApi(r: Record<string, any>) {
     // Approved by a lab on Vyasa: its printed report can be opened (GET /lab-bench/report?lab=).
     releasedAt: r.released_at ?? undefined, reportNo: r.report_no ?? undefined,
     sampleId: r.sample_id ?? undefined, collectedAt: r.collected_at ?? undefined,
+    sentAt: r.sent_at ?? undefined, visitId: r.visit_id ?? undefined,
   };
 }
 
@@ -71,7 +72,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;
   const rows = await sql`
     SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
-      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at,
+      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at, sent_at, visit_id,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
     WHERE (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
@@ -87,7 +88,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
   const { userId, clinicId } = req.user!;
   const rows = await sql`
     SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
-      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at,
+      critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at, sent_at, visit_id,
       (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
     FROM lab_orders
     WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
