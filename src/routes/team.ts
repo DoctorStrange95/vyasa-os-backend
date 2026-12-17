@@ -59,7 +59,7 @@ async function teamRows(s: Scope, id: number | null = null) {
            (SELECT MAX(s.logged_in_at) FROM login_sessions s WHERE s.user_id = u.id) AS last_login,
            (SELECT COUNT(*)::int FROM visits v WHERE v.doctor_id = u.id AND v.created_at >= ${start}) AS consults,
            (SELECT COUNT(*)::int FROM prescriptions p WHERE p.doctor_id = u.id AND p.created_at >= ${start}) AS rx,
-           (SELECT COUNT(*)::int FROM vitals vt WHERE vt.recorded_by = u.name AND vt.clinic_id = ANY(${s.clinicIds}::text[]) AND vt.time >= ${start}) AS vitals,
+           (SELECT COUNT(*)::int FROM vitals vt WHERE vt.deleted_at IS NULL AND vt.recorded_by = u.name AND vt.clinic_id = ANY(${s.clinicIds}::text[]) AND vt.time >= ${start}) AS vitals,
            (SELECT COUNT(*)::int FROM audit_log a WHERE a.actor_id = u.id AND a.action = 'patient.create' AND a.created_at >= ${start}) AS registered,
            (SELECT COUNT(*)::int FROM audit_log a WHERE a.actor_id = u.id AND a.created_at >= ${start}) AS actions
     FROM users u LEFT JOIN clinics c ON c.id = u.clinic_id

@@ -13,7 +13,8 @@ const amt = (v: unknown) => { const n = Number(v); return v == null || v === '' 
 router.get('/patient/:patientId', async (req: Request, res: Response) => {
   const rows = await sql`
     SELECT * FROM vitals
-    WHERE patient_id = ${req.params.patientId} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
+    WHERE patient_id = ${req.params.patientId} AND deleted_at IS NULL
+      AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))
     ORDER BY time DESC
     LIMIT 50
   `;
@@ -23,6 +24,8 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
     weight: num(r.weight), height: num(r.height), gcs: num(r.gcs), sugar: num(r.sugar),
     intakeOral: num(r.intake_oral), intakeIv: num(r.intake_iv), urineOutput: num(r.urine_output), drainOutput: num(r.drain_output),
     notes: r.notes, alert: r.alert,
+    // For "delete within 24 hours": when it was entered and by whom.
+    createdAt: r.created_at ?? undefined, recordedById: r.recorded_by_id ?? undefined,
   })));
 });
 
@@ -31,10 +34,10 @@ router.post('/', async (req: Request, res: Response) => {
   const clinicId = req.user!.clinicId;
 
   const [row] = await sql`
-    INSERT INTO vitals (id, patient_id, clinic_id, time, recorded_by, bp, pulse, temp, spo2, rr, weight, height, gcs, sugar,
+    INSERT INTO vitals (id, patient_id, clinic_id, time, recorded_by, recorded_by_id, bp, pulse, temp, spo2, rr, weight, height, gcs, sugar,
       intake_oral, intake_iv, urine_output, drain_output, notes, alert)
     VALUES (
-      ${d.id}, ${d.patientId}, ${clinicId}, ${d.time}, ${d.recordedBy ?? ''},
+      ${d.id}, ${d.patientId}, ${clinicId}, ${d.time}, ${d.recordedBy ?? ''}, ${req.user!.userId},
       ${d.bp ?? null}, ${d.pulse ?? null}, ${d.temp ?? null}, ${d.spo2 ?? null}, ${d.rr ?? null},
       ${amt(d.weight)}, ${amt(d.height)}, ${amt(d.gcs)}, ${amt(d.sugar)},
       ${amt(d.intakeOral)}, ${amt(d.intakeIv)}, ${amt(d.urineOutput)}, ${amt(d.drainOutput)},
@@ -52,8 +55,24 @@ router.post('/', async (req: Request, res: Response) => {
   res.status(201).json(row);
 });
 
+// A reading entered by mistake: the doctors of the clinic, or whoever entered
+// it, may remove it within 24 hours of entering it. It is kept, marked deleted,
+// so the record still shows what happened.
+const DELETE_ROLES = ['doctor', 'clinic_admin', 'clinic_manager'];
 router.delete('/:id', async (req: Request, res: Response) => {
-  await sql`DELETE FROM vitals WHERE id = ${req.params.id} AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${req.user!.userId}::int)))`;
+  const { userId, clinicId, role, name } = req.user!;
+  const [v] = await sql`
+    SELECT id, created_at, recorded_by_id FROM vitals
+    WHERE id = ${req.params.id} AND deleted_at IS NULL
+      AND (clinic_id = ${clinicId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)))`;
+  if (!v) return res.status(404).json({ error: 'Reading not found' });
+  if (!DELETE_ROLES.includes(role) && Number(v.recorded_by_id) !== userId) {
+    return res.status(403).json({ error: 'Only a doctor, or whoever entered this reading, can delete it' });
+  }
+  if (!v.created_at || Date.now() - new Date(v.created_at).getTime() > 24 * 3_600_000) {
+    return res.status(403).json({ error: 'Readings can be deleted only within 24 hours of entering them' });
+  }
+  await sql`UPDATE vitals SET deleted_at = NOW(), deleted_by = ${name} WHERE id = ${v.id}`;
   res.json({ ok: true });
 });
 

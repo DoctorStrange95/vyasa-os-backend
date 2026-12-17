@@ -1001,6 +1001,13 @@ export async function runMigrations() {
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS intake_iv NUMERIC`;
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS urine_output NUMERIC`;
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS drain_output NUMERIC`;
+  // Who recorded a reading and when, so a reading entered by mistake can be
+  // removed within 24 hours (older rows have no created_at and stay as they are).
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE vitals ALTER COLUMN created_at SET DEFAULT NOW()`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS recorded_by_id INTEGER`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS deleted_by TEXT`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
   // Server-issued MRNs: one running number per organisation / solo doctor.
   await sql`CREATE TABLE IF NOT EXISTS mrn_counters (scope TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)`;
