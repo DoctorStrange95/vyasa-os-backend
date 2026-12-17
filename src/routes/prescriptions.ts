@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { ensurePatient, type PatientSnapshot } from '../lib/ensurePatient';
-import { alertWard } from '../lib/wardAlerts';
+import { alertNurses, alertWard } from '../lib/wardAlerts';
 import { courseLastDay, drugKey, finishCourses } from '../lib/rxCourse';
 import { randomUUID } from 'crypto';
 
@@ -179,6 +179,129 @@ router.post('/consult', async (req: Request, res: Response) => {
     WHERE patient_id = ${patientId} AND (clinic_id = ${clinicId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)))
     ORDER BY prescribed_at DESC`;
   res.json(rows.map(rxToApi));
+});
+
+/**
+ * A ward round, saved together. The running orders are the chart: the doctor
+ * continues them (nothing to send), changes one (the old order stops, a new one
+ * starts and points back to it), holds, resumes or stops it, and adds new ones.
+ * A new medicine already running at the same dose is a continue; at a different
+ * dose it is a change, so an order is never running twice. Saving again (a retry)
+ * changes nothing twice. The pharmacy hears about new, changed and stopped
+ * medicines, the nurses about every change and the round's orders: one alert each.
+ */
+router.post('/round', async (req: Request, res: Response) => {
+  if (!['doctor', 'clinic_admin'].includes(req.user!.role)) return res.status(403).json({ error: 'Only a doctor can prescribe' });
+  const { userId, clinicId, name } = req.user!;
+  const b = (req.body ?? {}) as Row;
+  const patientId = txt(b.patientId, 120), visitId = txt(b.visitId, 120);
+  if (!patientId || !visitId) return res.status(400).json({ error: 'patientId and visitId are required' });
+  await ensurePatient(b.patient as PatientSnapshot | undefined, clinicId, userId, name);
+  const by = txt(b.prescribedBy, 120) || name;
+  const t = new Date(txt(b.time, 40));
+  const at = Number.isNaN(t.getTime()) ? new Date() : t;
+  const med = (m: Row | undefined) => ({
+    drug: txt(m?.drug, 200), dose: txt(m?.dose, 80), route: txt(m?.route, 40), frequency: txt(m?.frequency, 60),
+    duration: txt(m?.duration, 60), instructions: txt(m?.instructions, 300),
+  });
+  const current = await sql`
+    SELECT * FROM prescriptions
+    WHERE patient_id = ${patientId} AND status IN ('active', 'held')
+      AND (clinic_id = ${clinicId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)))
+    ORDER BY prescribed_at DESC`;
+  const live = new Map(current.map(r => [String(r.id), r]));
+  const done = { started: [] as string[], changed: [] as string[], held: [] as string[], resumed: [] as string[], stopped: [] as string[] };
+  const label = (m: { drug: unknown; dose?: unknown; route?: unknown; frequency?: unknown }) =>
+    [m.drug, m.dose, m.route, m.frequency].map(x => String(x ?? '').trim()).filter(Boolean).join(' ');
+  const setStatus = async (r: Row, status: string, note: string) => {
+    await sql`UPDATE prescriptions SET status = ${status}, status_note = ${note || null}, status_by = ${by}, status_at = NOW() WHERE id = ${String(r.id)}`;
+    live.delete(String(r.id));
+  };
+  const insert = async (id: string, m: ReturnType<typeof med>, replaces: string | null) => {
+    const [row] = await sql`
+      INSERT INTO prescriptions
+        (id, patient_id, visit_id, clinic_id, doctor_id, doctor_name, drug, dose, route, frequency, duration,
+         instructions, status, prescribed_at, replaces, kind, ends_on, course_checked)
+      VALUES
+        (${id}, ${patientId}, ${visitId}, ${clinicId}, ${userId}, ${by}, ${m.drug}, ${m.dose}, ${m.route}, ${m.frequency},
+         ${m.duration}, ${m.instructions || null}, 'active', ${at.toISOString()}, ${replaces}, 'ipd', NULL, true)
+      ON CONFLICT (id) DO NOTHING
+      RETURNING id`;
+    return Boolean(row);
+  };
+  const change = async (old: Row, m: ReturnType<typeof med>) => {
+    const to = [m.dose, m.route !== String(old.route ?? '') ? m.route : '', m.frequency].filter(Boolean).join(' ');
+    await setStatus(old, 'discontinued', `Changed on ${day(at)} to ${to}`.trim());
+    if (await insert(`rx-${visitId}-c-${String(old.id)}`.slice(0, 200), m, String(old.id))) done.changed.push(`${String(old.drug)} → ${to}`);
+  };
+
+  for (const a of (Array.isArray(b.actions) ? b.actions as Row[] : []).slice(0, 80)) {
+    const r = live.get(txt(a?.id, 200));
+    if (!r) continue; // already changed (a retry, or someone else got there first)
+    const note = txt(a?.note, 200);
+    switch (a?.act) {
+      case 'hold': if (r.status === 'active') { await setStatus(r, 'held', note); done.held.push(String(r.drug)); } break;
+      case 'resume': if (r.status === 'held') { await setStatus(r, 'active', note || 'Resumed'); done.resumed.push(String(r.drug)); } break;
+      case 'stop': await setStatus(r, 'discontinued', note || `Stopped on the round, ${day(at)}`); done.stopped.push(String(r.drug)); break;
+      case 'change': {
+        const m = { ...med(r as Row), ...Object.fromEntries(Object.entries(med(a)).filter(([k, v]) => k !== 'drug' && v)) };
+        m.drug = String(r.drug);
+        if (m.dose === String(r.dose ?? '') && m.route === String(r.route ?? '') && m.frequency === String(r.frequency ?? '')
+          && m.duration === String(r.duration ?? '') && m.instructions === String(r.instructions ?? '')) break;
+        await change(r, m);
+        break;
+      }
+    }
+  }
+  for (const raw of (Array.isArray(b.meds) ? b.meds as Row[] : []).slice(0, 60)) {
+    const m = med(raw);
+    if (!m.drug) continue;
+    const k = drugKey(m.drug);
+    const running = [...live.values()].find(r => drugKey(r.drug) === k);
+    if (running) {
+      const same = String(running.dose ?? '').toLowerCase() === m.dose.toLowerCase() && String(running.frequency ?? '').toLowerCase() === m.frequency.toLowerCase();
+      if (same) continue; // already running as written: it simply continues
+      await change(running, m);
+      continue;
+    }
+    if (await insert(`rx-${visitId}-n-${k.replace(/\s+/g, '-')}`.slice(0, 200), m, null)) done.started.push(label(m));
+  }
+
+  const lines = [
+    done.started.length && `Start: ${done.started.join(', ')}`,
+    done.changed.length && `Change: ${done.changed.join(', ')}`,
+    done.held.length && `Hold: ${done.held.join(', ')}`,
+    done.resumed.length && `Resume: ${done.resumed.join(', ')}`,
+    done.stopped.length && `Stop: ${done.stopped.join(', ')}`,
+  ].filter(Boolean) as string[];
+  const forPharmacy = [
+    done.started.length && `New: ${done.started.join(', ')}`,
+    done.changed.length && `Changed: ${done.changed.join(', ')}`,
+    done.resumed.length && `Resumed: ${done.resumed.join(', ')}`,
+    done.stopped.length && `Stopped: ${done.stopped.join(', ')}`,
+  ].filter(Boolean) as string[];
+  if (forPharmacy.length) void alertWard('pharmacy', patientId, forPharmacy.join(' · ').slice(0, 600), by, 'Medicines changed on the ward round');
+  // New orders are told once per round: a retry (or saving the round again unchanged) stays quiet.
+  const orders = txt(b.orders, 600);
+  let newOrders = false;
+  if (orders && b.ordersChanged === true) {
+    const [row] = await sql`
+      INSERT INTO ward_round_orders (visit_id, patient_id, orders) VALUES (${visitId}, ${patientId}, ${orders})
+      ON CONFLICT (visit_id) DO UPDATE SET orders = EXCLUDED.orders, sent_at = NOW()
+        WHERE ward_round_orders.orders IS DISTINCT FROM EXCLUDED.orders
+      RETURNING visit_id`;
+    newOrders = Boolean(row);
+  }
+  if (lines.length || newOrders) {
+    const what = [lines.join(' · '), newOrders && `Orders: ${orders}`].filter(Boolean).join(' | ');
+    void alertNurses(patientId, lines.length ? 'Medicines changed on the ward round' : 'New orders from the ward round', what, by,
+      `/app/patients/${encodeURIComponent(patientId)}?tab=${lines.length ? 'prescriptions' : 'history'}`);
+  }
+  const rows = await sql`
+    SELECT * FROM prescriptions
+    WHERE patient_id = ${patientId} AND (clinic_id = ${clinicId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)))
+    ORDER BY prescribed_at DESC`;
+  res.json({ ok: true, changes: lines, prescriptions: rows.map(rxToApi) });
 });
 
 /** Stop all: every running or held medicine of the patient, with one reason. */

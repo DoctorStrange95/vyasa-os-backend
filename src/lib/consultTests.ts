@@ -1,5 +1,6 @@
 import sql from '../db';
 import { splitTests } from './partnerMatch';
+import { alertWard } from './wardAlerts';
 
 // ─── Tests written in a consultation ─────────────────────────────────────────
 // Each test in the Investigations box becomes a lab order (panel 'Consultation',
@@ -21,14 +22,19 @@ export async function syncConsultTests(v: Record<string, any>): Promise<void> {
   const typed = new Set((await sql`SELECT test_name FROM lab_orders WHERE id LIKE ${`visit-lab-${visitId}-%`}`).map(r => slug(String(r.test_name))));
   const clinicId = String(data.atClinicId || v.clinic_id || '');
   const orderedAt = v.created_at ? new Date(v.created_at).toISOString() : new Date().toISOString();
+  const added: string[] = [];
   for (const [k, name] of wanted) {
     const id = `vlab-${visitId}-${k}`;
     if (have.has(id) || typed.has(k)) continue;
-    await sql`
+    const [row] = await sql`
       INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, panel, ordered_by, ordered_at, status, urgency, visit_id)
       VALUES (${id}, ${v.patient_id}, ${clinicId}, ${v.doctor_id ?? null}, ${name}, 'Consultation', ${v.doctor_name ?? null}, ${orderedAt}, 'ordered', 'routine', ${visitId})
-      ON CONFLICT (id) DO NOTHING`;
+      ON CONFLICT (id) DO NOTHING
+      RETURNING id`;
+    if (row) added.push(name);
   }
+  // Tests written on a ward round reach the hospital's lab at once (admitted patients only).
+  if (added.length) void alertWard('lab', String(v.patient_id), added.join(', '), String(v.doctor_name ?? ''), 'New tests from the ward round');
   for (const r of rows) {
     const k = String(r.id).slice(`vlab-${visitId}-`.length);
     const untouched = r.status === 'ordered' && !r.sent_at && !r.result && !r.params;

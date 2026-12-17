@@ -753,6 +753,8 @@ export async function runMigrations() {
   await sql`ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS course_checked BOOLEAN NOT NULL DEFAULT false`;
   await sql`ALTER TABLE prescriptions ALTER COLUMN course_checked SET DEFAULT true`;
   await sql`CREATE INDEX IF NOT EXISTS idx_rx_course_end ON prescriptions(ends_on) WHERE status = 'active' AND ends_on IS NOT NULL`;
+  // The orders each ward round last sent to the nurses: a retried save never alerts them twice.
+  await sql`CREATE TABLE IF NOT EXISTS ward_round_orders (visit_id TEXT PRIMARY KEY, patient_id TEXT NOT NULL, orders TEXT NOT NULL DEFAULT '', sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
   // A sign-in link the clinic sends with the prescription: it opens that
   // patient's records once (the token is stored hashed), within 30 days.
   await sql`
