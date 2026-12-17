@@ -1348,6 +1348,9 @@ export async function runMigrations() {
       expires_at TIMESTAMPTZ NOT NULL,
       used_at TIMESTAMPTZ
     )`;
+  // How often a link was opened: it may be opened again for a short while after
+  // the first time (from WhatsApp's own browser into the phone's real browser).
+  await sql`ALTER TABLE login_links ADD COLUMN IF NOT EXISTS opens INTEGER NOT NULL DEFAULT 0`;
   // Accounts opened from such a link have no password of their own yet.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set BOOLEAN DEFAULT true`;
   // Clinic staff working in the clinic's own pharmacy / lab: who opened it, and who did what there.

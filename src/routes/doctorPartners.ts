@@ -572,12 +572,22 @@ partnerSide.post('/setup', wrap(async (req, res) => {
 // ─── One-tap login links ─────────────────────────────────────────────────────
 export const loginLinkSide = Router();
 
-/** Exchange a login link for a session: once, within 14 days. Old sign-up invites open the account the same way. */
+/**
+ * Exchange a login link for a session, within 14 days. Tapped in WhatsApp, a
+ * link usually opens in WhatsApp's own browser, which keeps the sign-in to
+ * itself; so the same link opens again, up to 3 times in all, for 30 minutes
+ * after the first time — enough to move to the phone's real browser — and then
+ * never again. Old sign-up invites open the account the same way.
+ */
+const REOPEN_MINUTES = 30, MAX_OPENS = 3;
 loginLinkSide.post('/:token', wrap(async (req, res) => {
   const token = String(req.params.token);
   let userId: number | null = null;
   const [ll] = await sql`
-    UPDATE login_links SET used_at = NOW() WHERE token = ${token} AND used_at IS NULL AND expires_at > NOW() RETURNING user_id`;
+    UPDATE login_links SET used_at = COALESCE(used_at, NOW()), opens = opens + 1
+    WHERE token = ${token} AND expires_at > NOW()
+      AND (used_at IS NULL OR (used_at > NOW() - make_interval(mins => ${REOPEN_MINUTES}) AND opens < ${MAX_OPENS}))
+    RETURNING user_id`;
   if (ll) userId = Number(ll.user_id);
   if (!userId) {
     const [inv] = await sql`SELECT * FROM doctor_partners WHERE token = ${token} AND status = 'invited'`;
