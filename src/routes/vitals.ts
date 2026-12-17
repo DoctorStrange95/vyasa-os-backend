@@ -62,14 +62,16 @@ const DELETE_ROLES = ['doctor', 'clinic_admin', 'clinic_manager'];
 router.delete('/:id', async (req: Request, res: Response) => {
   const { userId, clinicId, role, name } = req.user!;
   const [v] = await sql`
-    SELECT id, created_at, recorded_by_id FROM vitals
+    SELECT id, created_at, time, recorded_by_id FROM vitals
     WHERE id = ${req.params.id} AND deleted_at IS NULL
       AND (clinic_id = ${clinicId} OR clinic_id IN (SELECT visible_clinics(${userId}::int)))`;
   if (!v) return res.status(404).json({ error: 'Reading not found' });
   if (!DELETE_ROLES.includes(role) && Number(v.recorded_by_id) !== userId) {
     return res.status(403).json({ error: 'Only a doctor, or whoever entered this reading, can delete it' });
   }
-  if (!v.created_at || Date.now() - new Date(v.created_at).getTime() > 24 * 3_600_000) {
+  // Readings entered before this rule have no created_at: the time they were taken stands in.
+  const entered = new Date(v.created_at ?? v.time).getTime();
+  if (!Number.isFinite(entered) || Date.now() - entered > 24 * 3_600_000) {
     return res.status(403).json({ error: 'Readings can be deleted only within 24 hours of entering them' });
   }
   await sql`UPDATE vitals SET deleted_at = NOW(), deleted_by = ${name} WHERE id = ${v.id}`;
