@@ -27,6 +27,31 @@ async function ownProfile(req: Request, res: Response, profileId: unknown): Prom
   return { id: String(p.id), name: maybeDecrypt(p.name as string | null) ?? '' };
 }
 
+/**
+ * Vitals the clinic recorded on this person's records, as readings for their
+ * chart (marked source 'clinic', not deletable by the patient).
+ */
+async function clinicVitalsFor(patientIds: string[], days: number) {
+  if (!patientIds.length) return [];
+  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+  const rows = await sql`
+    SELECT v.id, v.time, v.bp, v.pulse, v.sugar, v.weight, v.spo2, v.recorded_by, c.name AS clinic_name
+    FROM vitals v LEFT JOIN clinics c ON c.id = v.clinic_id
+    WHERE v.patient_id = ANY(${patientIds}::text[]) AND v.deleted_at IS NULL AND v.time >= ${since}
+    ORDER BY v.time DESC LIMIT 300`;
+  const out: Record<string, unknown>[] = [];
+  for (const v of rows) {
+    const note = [v.clinic_name, v.recorded_by && `by ${v.recorded_by}`].filter(Boolean).join(' · ');
+    const base = { profileId: '', takenAt: v.time, note, source: 'clinic' };
+    const bp = /^(\d{2,3})\s*\/\s*(\d{2,3})$/.exec(String(v.bp ?? '').trim());
+    if (bp) out.push({ ...base, id: `c-bp-${v.id}`, kind: 'bp', systolic: Number(bp[1]), diastolic: Number(bp[2]), pulse: v.pulse == null ? null : Number(v.pulse) });
+    if (Number(v.sugar) > 0) out.push({ ...base, id: `c-sg-${v.id}`, kind: 'sugar', value: Number(v.sugar), sugarWhen: 'random' });
+    if (Number(v.weight) > 0) out.push({ ...base, id: `c-wt-${v.id}`, kind: 'weight', value: Number(v.weight) });
+    if (Number(v.spo2) > 0) out.push({ ...base, id: `c-o2-${v.id}`, kind: 'spo2', value: Number(v.spo2) });
+  }
+  return out;
+}
+
 /** Readings (last `days`, default 90) and the clinics this person's record is with, and whether each sees them live. */
 router.get('/readings', requireAuth, wrap(async (req, res) => {
   const p = await ownProfile(req, res, req.query.profileId); if (!p) return;
@@ -40,7 +65,8 @@ router.get('/readings', requireAuth, wrap(async (req, res) => {
     WHERE pl.account_id = ${req.user!.userId} AND pl.profile_id = ${p.id}
     ORDER BY pl.created_at ASC`;
   res.json({
-    readings: await readingsFor([p.id], days),
+    // The patient's own readings, and what their clinics measured (BP, sugar, weight, oxygen).
+    readings: [...await readingsFor([p.id], days), ...await clinicVitalsFor(clinics.map(c => String(c.patient_id)), days)],
     sharing: clinics.map(c => ({ patientId: String(c.patient_id), name: String(c.org_name || c.clinic_name || 'Clinic'), live: !!c.share_readings })),
   });
 }));
