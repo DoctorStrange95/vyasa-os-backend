@@ -140,12 +140,23 @@ async function prepareReferral(req: Request): Promise<{ error: string; status: n
       SELECT id FROM patients WHERE id = ${String(b.patientId)} AND deleted_at IS NULL
         AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)) OR attending_doctor_id = ${referringDoctorId})`;
     if (!own) return { error: 'Patient not found', status: 404 };
-    files = await sql`
+    // Two kinds: the clinic's own documents of this patient, and files the patient shared
+    // with this clinic ("pf:<id>") — still shared, and not taken back by the patient.
+    const clinicIds = fileIds.filter(id => !id.startsWith('pf:'));
+    const fromPatient = fileIds.filter(id => id.startsWith('pf:')).map(id => id.slice(3));
+    const clinicFiles = clinicIds.length ? await sql`
       SELECT id, COALESCE(title, file_name) AS title, kind, mime, doc_date FROM visit_files
-      WHERE id = ANY(${fileIds}::text[]) AND patient_id = ${String(b.patientId)} AND deleted_at IS NULL`;
-    if (files.length !== fileIds.length) return { error: 'Some of those documents were removed — open the referral again', status: 400 };
+      WHERE id = ANY(${clinicIds}::text[]) AND patient_id = ${String(b.patientId)} AND deleted_at IS NULL` : [];
+    const patientFiles = fromPatient.length ? await sql`
+      SELECT DISTINCT f.id, COALESCE(f.title, f.file_name) AS title, f.kind, f.mime, f.doc_date FROM patient_files f
+      JOIN patient_file_shares s ON s.file_id = f.id
+      WHERE f.id = ANY(${fromPatient}::text[]) AND f.deleted_at IS NULL AND s.revoked_at IS NULL
+        AND s.patient_id = ${String(b.patientId)}
+        AND (s.doctor_id = ${referringDoctorId} OR s.clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)))` : [];
+    files = [...clinicFiles, ...patientFiles.map(f => ({ ...f, id: `pf:${f.id}`, fromPatient: true }))];
+    if (files.length !== fileIds.length) return { error: 'Some of those documents were removed or taken back — open the referral again', status: 400 };
   }
-  const stored = packet || files.length ? { ...(packet ?? {}), files: files.map(f => ({ id: f.id, title: f.title, kind: f.kind ?? '', mime: f.mime, date: f.doc_date ?? '' })) } : null;
+  const stored = packet || files.length ? { ...(packet ?? {}), files: files.map(f => ({ id: f.id, title: f.title, kind: f.kind ?? '', mime: f.mime, date: f.doc_date ?? '', ...(f.fromPatient ? { fromPatient: true } : {}) })) } : null;
   return { ok: {
     patientId: b.patientId ? String(b.patientId) : null, patientName,
     patientAge: b.patientAge ? Number(b.patientAge) || null : null, patientGender: t(b.patientGender, 10) || 'M', patientPhone: t(b.patientPhone, 20),
@@ -352,6 +363,14 @@ router.get('/:id/files/:fileId/link', async (req: Request, res: Response) => {
   const fileId = String(req.params.fileId);
   const allowed = r && (Number(r.referring_doctor_id) === userId || (Number(r.receiving_doctor_id) === userId && r.status === 'accepted'));
   if (!allowed || !(r.file_ids ?? []).includes(fileId)) return res.status(404).json({ error: 'This document is not shared with you' });
+  if (fileId.startsWith('pf:')) {
+    // A file the patient shared: it goes on only while the patient keeps it shared.
+    const [pf] = await sql`
+      SELECT f.* FROM patient_files f JOIN patient_file_shares s ON s.file_id = f.id
+      WHERE f.id = ${fileId.slice(3)} AND f.deleted_at IS NULL AND s.revoked_at IS NULL AND s.patient_id = ${r.patient_id} LIMIT 1`;
+    if (!pf) return res.status(404).json({ error: 'The patient has taken this file back' });
+    return res.json({ url: await fileLink(String(pf.r2_key), String(pf.file_name || pf.title || 'report'), String(pf.mime)) });
+  }
   const [f] = await sql`SELECT * FROM visit_files WHERE id = ${fileId} AND patient_id = ${r.patient_id} AND deleted_at IS NULL`;
   if (!f) return res.status(404).json({ error: 'This document was removed' });
   res.json({ url: await fileLink(String(f.file_key), String(f.title || f.file_name), String(f.mime)) });
