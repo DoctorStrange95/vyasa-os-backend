@@ -5,6 +5,7 @@ import { requireAuth } from '../middleware/auth';
 import { notifyUser } from '../lib/realtime';
 import { storageReady, putFile, fileLink, deleteFile, sniffType } from '../lib/storage';
 import { addNotification } from '../lib/notify';
+import { maybeDecrypt } from '../lib/crypto';
 
 // Files a patient sends to their doctor before a visit — lab reports, old
 // prescriptions, scans, discharge summaries. Stored in R2 (lib/storage), shared
@@ -92,46 +93,88 @@ portalFiles.get('/files', requireAuth, handle(async (req, res) => {
   });
 }));
 
-/** Doctors I can send files to: my confirmed bookings (incl. accepted consult requests). */
+/**
+ * Doctors I can send files to: my confirmed bookings (incl. accepted consult requests), and the
+ * doctor of every clinic record linked to me (a visit without a booking — found by my Health ID,
+ * or a doctor I was referred to). One entry per doctor and record.
+ */
 portalFiles.get('/files/targets', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
+  const me = req.user!.userId;
   const rows = await sql`
-    SELECT br.id, br.preferred_date, br.preferred_time, br.profile_id, br.consultation_type, u.name AS doctor_name, c.name AS clinic_name
+    SELECT br.id, br.preferred_date, br.preferred_time, br.profile_id, br.consultation_type, br.patient_record_id, br.doctor_id,
+           u.name AS doctor_name, c.name AS clinic_name
     FROM booking_requests br JOIN users u ON u.id = br.doctor_id LEFT JOIN clinics c ON c.id = br.clinic_id
-    WHERE br.account_id = ${req.user!.userId} AND br.status = 'confirmed' AND br.patient_record_id IS NOT NULL
+    WHERE br.account_id = ${me} AND br.status = 'confirmed' AND br.patient_record_id IS NOT NULL
     ORDER BY br.preferred_date DESC, br.id DESC LIMIT 20`;
-  res.json(rows.map(r => ({
-    bookingId: Number(r.id), date: r.preferred_date, time: r.preferred_time ?? '', profileId: r.profile_id ?? null,
-    mode: r.consultation_type ?? 'offline', doctorName: r.doctor_name ?? '', clinicName: r.clinic_name ?? '',
-  })));
+  // The record's doctor: the attending doctor, else whoever saw them last there.
+  const records = await sql`
+    SELECT r.id, r.doctor_id AS attending_doctor_id, r.profile_id, u.name AS doctor_name, c.name AS clinic_name, r.last_visit
+    FROM (
+      SELECT p.id, p.clinic_id, pl.profile_id, pl.created_at,
+             COALESCE(p.attending_doctor_id, (SELECT v.doctor_id FROM visits v WHERE v.patient_id = p.id ORDER BY v.date DESC LIMIT 1)) AS doctor_id,
+             (SELECT MAX(v.date) FROM visits v WHERE v.patient_id = p.id) AS last_visit
+      FROM patient_links pl JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
+      WHERE pl.account_id = ${me}
+    ) r JOIN users u ON u.id = r.doctor_id LEFT JOIN clinics c ON c.id = r.clinic_id
+    ORDER BY r.created_at DESC LIMIT 30`;
+  const booked = new Set(rows.map(r => `${r.patient_record_id}|${r.doctor_id}`));
+  res.json([
+    ...rows.map(r => ({
+      bookingId: Number(r.id), patientId: null, doctorId: Number(r.doctor_id), date: r.preferred_date, time: r.preferred_time ?? '', profileId: r.profile_id ?? null,
+      mode: r.consultation_type ?? 'offline', doctorName: r.doctor_name ?? '', clinicName: r.clinic_name ?? '',
+    })),
+    ...records.filter(r => !booked.has(`${r.id}|${r.attending_doctor_id}`)).map(r => ({
+      bookingId: null, patientId: String(r.id), doctorId: Number(r.attending_doctor_id), date: r.last_visit ?? '', time: '', profileId: r.profile_id ?? null,
+      mode: 'offline', doctorName: r.doctor_name ?? '', clinicName: r.clinic_name ?? '',
+    })),
+  ]);
 }));
 
-/** Send some of my files to the doctor of one of my bookings. */
+/** Send some of my files to the doctor of one of my bookings, or of one of my clinic records. */
 portalFiles.post('/files/share', requireAuth, handle(async (req, res) => {
   if (!patient(req, res)) return;
   const me = req.user!.userId;
   const ids = Array.isArray(req.body?.fileIds) ? (req.body.fileIds as unknown[]).map(x => str(x, 80)).filter(Boolean).slice(0, 30) : [];
   if (!ids.length) fail('Choose the files to send');
-  const [b] = await sql`
-    SELECT id, doctor_id, clinic_id, patient_record_id, profile_id, patient_name, preferred_date FROM booking_requests
-    WHERE id = ${Number(req.body?.bookingId) || 0} AND account_id = ${me} AND status = 'confirmed' AND patient_record_id IS NOT NULL`;
-  if (!b) fail('That appointment is not confirmed yet');
+  const recordId = str(req.body?.patientId, 100);
+  let b: Record<string, any> | undefined;
+  if (recordId) {
+    [b] = await sql`
+      SELECT * FROM (
+        SELECT NULL::bigint AS id, p.clinic_id, p.id AS patient_record_id, pl.profile_id,
+               COALESCE(p.attending_doctor_id, (SELECT v.doctor_id FROM visits v WHERE v.patient_id = p.id ORDER BY v.date DESC LIMIT 1)) AS doctor_id,
+               p.name AS enc_name, NULL::text AS patient_name, NULL::text AS preferred_date
+        FROM patient_links pl JOIN patients p ON p.id = pl.patient_id AND p.deleted_at IS NULL
+        WHERE pl.account_id = ${me} AND pl.patient_id = ${recordId}) x
+      WHERE x.doctor_id IS NOT NULL`;
+    if (!b) fail('That doctor is not on your records any more — refresh and try again');
+    const [pp] = b!.profile_id ? await sql`SELECT name FROM patient_profiles WHERE id = ${b!.profile_id}` : [];
+    b!.patient_name = maybeDecrypt((pp?.name ?? b!.enc_name) as string | null) ?? '';
+  } else {
+    [b] = await sql`
+      SELECT id, doctor_id, clinic_id, patient_record_id, profile_id, patient_name, preferred_date FROM booking_requests
+      WHERE id = ${Number(req.body?.bookingId) || 0} AND account_id = ${me} AND status = 'confirmed' AND patient_record_id IS NOT NULL`;
+    if (!b) fail('That appointment is not confirmed yet');
+  }
+  const t = b!;
   const files = await sql`SELECT id, profile_id, kind FROM patient_files WHERE id = ANY(${ids}::text[]) AND account_id = ${me} AND deleted_at IS NULL`;
   if (files.length !== ids.length) fail('Some of those files were removed — refresh and try again');
-  // A file belongs to one person: it can't go to someone else's appointment.
-  if (b.profile_id && files.some(f => f.profile_id && f.profile_id !== b.profile_id)) fail('These files are for a different family member than this appointment');
+  // A file belongs to one person: it can't go to someone else's appointment or record.
+  if (t.profile_id && files.some(f => f.profile_id && f.profile_id !== t.profile_id)) fail(`These files are for a different family member than this ${recordId ? 'record' : 'appointment'}`);
+  const bookingId = t.id == null ? null : Number(t.id);
   await sql.transaction(files.map(f => sql`
     INSERT INTO patient_file_shares (file_id, doctor_id, clinic_id, patient_id, booking_id)
-    VALUES (${f.id}, ${b.doctor_id}, ${b.clinic_id}, ${b.patient_record_id}, ${b.id})
+    VALUES (${f.id}, ${t.doctor_id}, ${t.clinic_id}, ${t.patient_record_id}, ${bookingId})
     ON CONFLICT (file_id, doctor_id) DO UPDATE
       SET revoked_at = NULL, booking_id = EXCLUDED.booking_id, clinic_id = EXCLUDED.clinic_id, patient_id = EXCLUDED.patient_id, shared_at = NOW()`));
-  notifyUser(Number(b.doctor_id), 'patient_files', { patientId: b.patient_record_id, bookingId: Number(b.id), count: files.length });
+  notifyUser(Number(t.doctor_id), 'patient_files', { patientId: t.patient_record_id, bookingId, count: files.length });
   const KIND_WORD: Record<string, string> = { lab: 'lab report', prescription: 'old prescription', scan: 'scan', discharge: 'discharge summary', other: 'file' };
   const kinds = [...new Set(files.map(f => KIND_WORD[f.kind as string] ?? 'file'))].join(', ');
-  await addNotification(Number(b.doctor_id), {
-    type: 'patient_files', title: `${b.patient_name || 'A patient'} sent ${files.length} report${files.length === 1 ? '' : 's'}`,
-    message: `${kinds} — for the visit on ${b.preferred_date ?? ''}`.trim(),
-    entityType: 'patient', entityId: String(b.patient_record_id), link: `/app/patients/${encodeURIComponent(String(b.patient_record_id))}`,
+  await addNotification(Number(t.doctor_id), {
+    type: 'patient_files', title: `${t.patient_name || 'A patient'} sent ${files.length} report${files.length === 1 ? '' : 's'}`,
+    message: t.preferred_date ? `${kinds} — for the visit on ${t.preferred_date}` : kinds,
+    entityType: 'patient', entityId: String(t.patient_record_id), link: `/app/patients/${encodeURIComponent(String(t.patient_record_id))}`,
   });
   res.json({ ok: true, shared: files.length });
 }));

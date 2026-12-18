@@ -222,6 +222,7 @@ function profileToApi(p: Record<string, any>) {
     id: p.id, relation: p.relation, name: maybeDecrypt(p.name) ?? '', dob: p.dob ? new Date(p.dob).toISOString().slice(0, 10) : null,
     age: p.dob ? Math.floor((Date.now() - new Date(p.dob).getTime()) / (365.25 * 86_400_000)) : p.age,
     sex: p.sex, bloodGroup: p.blood_group ?? '', allergies: p.allergies ?? [], phone: maybeDecrypt(p.phone) ?? '',
+    healthId: p.health_id ?? '',
   };
 }
 

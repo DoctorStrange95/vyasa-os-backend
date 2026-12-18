@@ -114,6 +114,15 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many attempts. Please try again in a few minutes.' },
 });
+// Opening a patient by Health ID + mobile: its own allowance, so a busy reception desk never
+// uses up the clinic's sign-in attempts (and guessing numbers stays slow).
+const healthIdLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many Health ID tries. Please wait a few minutes and try again.' },
+});
 const partnerApplicationLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   limit: 8,
@@ -124,6 +133,7 @@ const partnerApplicationLimiter = rateLimit({
 app.use('/auth/login', authLimiter);
 app.use('/auth/register', authLimiter);
 app.use('/portal/mrn-login', authLimiter);
+app.use('/patients/health-id', healthIdLimiter);
 app.use('/portal/google-signup', authLimiter);
 app.use('/portal/claim-record', authLimiter);
 app.use('/portal/link', authLimiter);

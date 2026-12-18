@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from 'crypto';
 import { ensureRefCode } from '../lib/referrals';
 import { resolveOrgId } from './org';
 import { ensurePatient } from '../lib/ensurePatient';
+import { createRecordFromProfile, orgRecordFor } from '../lib/portalLink';
 import { fileLink, storageReady } from '../lib/storage';
 
 type Row = Record<string, any>;
@@ -82,6 +83,8 @@ function toApi(r: Row, userId: number) {
     packet: open && packet ? { ...packet, files } : null,
     sentAlong: packet ? { note: !!packet.note, meds: (packet.meds ?? []).length, vitals: !!packet.vitals, labs: (packet.labs ?? []).length, files: files.length } : null,
     reply: r.reply ?? null, repliedAt: r.replied_at ?? null,
+    // Each visit the specialist sent back, oldest first (one per consultation).
+    replies: Array.isArray(r.replies) ? r.replies : [],
   };
 }
 
@@ -388,7 +391,14 @@ router.post('/:id/reply', async (req: Request, res: Response) => {
   if (r.status !== 'accepted') return res.status(409).json({ error: `Referral is ${r.status}` });
   const reply = cleanReply((req.body ?? {}) as Row);
   const first = !r.replied_at;
-  await sql`UPDATE referrals SET reply = ${JSON.stringify(reply)}::jsonb, replied_at = NOW(), updated_at = NOW() WHERE id = ${r.id}`;
+  // One entry per consultation: saving the same visit again replaces its entry; a new visit adds one.
+  const entry = { ...reply, at: new Date().toISOString() };
+  await sql`
+    UPDATE referrals SET reply = ${JSON.stringify(reply)}::jsonb, replied_at = NOW(), updated_at = NOW(),
+      replies = COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(replies) e
+                          WHERE ${reply.visitId}::text = '' OR COALESCE(e->>'visitId', '') <> ${reply.visitId}::text), '[]'::jsonb)
+                || jsonb_build_array(${JSON.stringify(entry)}::jsonb)
+    WHERE id = ${r.id}`;
   const [me] = await sql`SELECT name FROM users WHERE id = ${userId}`;
   const who = me?.name ? drName(me.name as string) : 'The specialist';
   const next = reply.followUpBy === 'back' ? 'Back to you for follow-up' : reply.followUpBy === 'me' ? `${who} will follow up` : 'Shared care';
@@ -426,6 +436,40 @@ router.get('/:id', async (req: Request, res: Response) => {
 });
 
 // ─── PATCH /referrals/:id — accept or decline ────────────────────────────────
+/**
+ * The specialist's record of the referred patient.
+ * - Same hospital (the specialist can already see the referring record): that same record, so the
+ *   patient keeps one MRN in the hospital and both doctors' notes sit together.
+ * - The patient has the Vyasa app (the referring record is linked to them): the specialist's
+ *   hospital's existing record of them, or a new one made from their profile, linked to the app,
+ *   so the specialist's visit and prescription show in the patient's app.
+ * - Otherwise a new record at the specialist's clinic, as before.
+ */
+async function receivingRecord(referral: Row, userId: number, clinicId: string, userName: string): Promise<string> {
+  const [src] = await sql`SELECT id, clinic_id FROM patients WHERE id = ${String(referral.patient_id ?? '')} AND deleted_at IS NULL`;
+  if (src) {
+    const [same] = await sql`
+      SELECT 1 AS x WHERE ${String(src.clinic_id)}::text = ${clinicId}::text
+         OR ${String(src.clinic_id)}::text IN (SELECT visible_clinics(${userId}::int))`;
+    if (same) return String(src.id);
+    const [link] = await sql`
+      SELECT account_id, profile_id FROM patient_links
+      WHERE patient_id = ${String(src.id)} AND profile_id IS NOT NULL ORDER BY created_at ASC LIMIT 1`;
+    if (link) {
+      return (await orgRecordFor(String(link.profile_id), clinicId)) ?? await createRecordFromProfile({
+        accountId: Number(link.account_id), profileId: String(link.profile_id), clinicId, doctorId: userId,
+        fallback: { name: referral.patient_name, age: referral.patient_age, gender: referral.patient_gender, phone: referral.patient_phone },
+      });
+    }
+  }
+  const newId = `pt-${randomUUID()}`;
+  await ensurePatient({
+    id: newId, name: String(referral.patient_name ?? ''), age: referral.patient_age ?? undefined,
+    gender: String(referral.patient_gender ?? 'M'), phone: String(referral.patient_phone ?? ''),
+  }, clinicId, userId, userName);
+  return newId;
+}
+
 router.patch('/:id', async (req: Request, res: Response) => {
   const userId = req.user!.userId;
   const referralId = Number(req.params.id);
@@ -458,13 +502,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
     let updated;
 
     if (action === 'accept') {
-      // The specialist gets their own record of the patient (their consultations are theirs);
-      // the referring doctor's record stays with them.
-      const newId = `pt-${randomUUID()}`;
-      await ensurePatient({
-        id: newId, name: String(referral.patient_name ?? ''), age: referral.patient_age ?? undefined,
-        gender: String(referral.patient_gender ?? 'M'), phone: String(referral.patient_phone ?? ''),
-      }, req.user!.clinicId, userId, req.user!.name);
+      const newId = await receivingRecord(referral, userId, req.user!.clinicId, req.user!.name);
       [updated] = await sql`
         UPDATE referrals SET status = 'accepted', accepted_at = ${now}, updated_at = ${now}, receiving_patient_id = ${newId}
         WHERE id = ${referralId} RETURNING *

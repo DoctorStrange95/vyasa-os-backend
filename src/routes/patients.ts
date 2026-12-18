@@ -10,6 +10,7 @@ import { putFile, sniffType, storageReady, fileLink } from '../lib/storage';
 import { storeVisitFile, FileProblem, docToApi, deleteVisitFile, DOC_KINDS } from '../lib/visitFiles';
 import { addNotification } from '../lib/notify';
 import { readingsFor } from '../lib/readings';
+import { createRecordFromProfile, orgRecordFor } from '../lib/portalLink';
 
 /**
  * Allergies are a list. Accept "Penicillin, Sulfa" or a stored text value too — one oddly saved
@@ -55,6 +56,7 @@ function mapPatient(p: Record<string, unknown>): Record<string, unknown> {
     age: p.age,
     gender: p.gender,
     mrn: p.mrn,
+    healthId: p.health_id ?? null,
     phone: maybeDecrypt(p.phone as string),
     email: p.email,
     bloodGroup: p.blood_group,
@@ -140,6 +142,66 @@ router.get('/:id', async (req: Request, res: Response) => {
   if (!p) { res.status(404).json({ error: 'Patient not found' }); return; }
   auditFromReq(req, 'patient.read', 'patient', req.params.id);
   res.json(mapPatient(p as Record<string, unknown>));
+});
+
+// ─── Vyasa Health ID: find or connect a patient who has the Vyasa app ────────
+/** "vy 1234 5678", "VY12345678", "vy-1234-5678" → "VY-1234-5678"; null when it isn't one. */
+export function normHealthId(raw: unknown): string | null {
+  const d = String(raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const m = /^(?:VY)?(\d{8})$/.exec(d);
+  return m ? `VY-${m[1].slice(0, 4)}-${m[1].slice(4)}` : null;
+}
+
+/**
+ * The patient tells the clinic their Health ID and mobile number (both: a number alone never
+ * opens anyone's details). With `patientId`, that existing record of this clinic is connected to
+ * them; without it, their record here is opened, or made from their profile. Either way what this
+ * clinic writes now shows in their app, and they can send their reports to this doctor.
+ */
+router.post('/health-id', async (req: Request, res: Response) => {
+  if (!['doctor', 'clinic_admin', 'clinic_manager', 'receptionist', 'admin', 'nurse'].includes(req.user!.role)) {
+    return res.status(403).json({ error: 'Not allowed' });
+  }
+  const { userId, clinicId } = req.user!;
+  const hid = normHealthId(req.body?.healthId);
+  if (!hid) return res.status(400).json({ error: 'A Vyasa Health ID looks like VY-1234-5678' });
+  const phone = String(req.body?.phone ?? '').replace(/\D/g, '').slice(-10);
+  if (phone.length !== 10) return res.status(400).json({ error: "Enter the patient's 10-digit mobile number" });
+  const [pp] = await sql`
+    SELECT pp.id, pp.account_id, pp.name, pp.phone, u.phone AS account_phone
+    FROM patient_profiles pp JOIN users u ON u.id = pp.account_id
+    WHERE pp.health_id = ${hid} AND u.role = 'patient'`;
+  const phones = pp ? [maybeDecrypt(pp.phone as string | null), pp.account_phone as string | null] : [];
+  if (!pp || !phones.some(x => String(x ?? '').replace(/\D/g, '').slice(-10) === phone)) {
+    return res.status(404).json({ error: "That Health ID and mobile number don't match. Check both with the patient." });
+  }
+  const profileId = String(pp.id), accountId = Number(pp.account_id);
+  const scope = await sql`SELECT visible_clinics(${userId}::int) AS id`;
+  const mine = (cid: unknown) => cid === clinicId || scope.some(r => r.id === cid);
+  const here = await orgRecordFor(profileId, clinicId);
+
+  const wanted = typeof req.body?.patientId === 'string' ? req.body.patientId : '';
+  let id: string;
+  if (wanted) {
+    const [p] = await sql`SELECT id, clinic_id, health_id FROM patients WHERE id = ${wanted} AND deleted_at IS NULL`;
+    if (!p || !mine(p.clinic_id)) return res.status(404).json({ error: 'Patient not found' });
+    if (p.health_id && p.health_id !== hid) return res.status(409).json({ error: 'This record is already connected to a different Health ID', code: 'other_id' });
+    if (here && here !== wanted) {
+      const [o] = await sql`SELECT mrn FROM patients WHERE id = ${here}`;
+      return res.status(409).json({ error: `This person already has a record here${o?.mrn ? ` (${o.mrn})` : ''}. Open that record instead.`, code: 'has_record', patientId: here });
+    }
+    await sql`
+      INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id)
+      VALUES (${accountId}, ${wanted}, ${profileId}, ${p.clinic_id}) ON CONFLICT DO NOTHING`;
+    id = wanted;
+  } else {
+    id = here ?? await createRecordFromProfile({
+      accountId, profileId, clinicId, doctorId: ['doctor', 'clinic_admin'].includes(req.user!.role) ? userId : null,
+    });
+  }
+  const [row] = await sql`SELECT * FROM patients WHERE id = ${id}`;
+  auditFromReq(req, wanted || here ? 'patient.update' : 'patient.create', 'patient', id, { healthId: true, connected: !!wanted, created: !wanted && !here });
+  res.json({ patient: mapPatient(row as Record<string, unknown>), created: !wanted && !here });
 });
 
 // ─── Create / Upsert patient ──────────────────────────────────────────────────

@@ -1018,6 +1018,12 @@ export async function runMigrations() {
   await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS receiving_patient_id TEXT`;
   await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS reply JSONB`;
   await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS replied_at TIMESTAMPTZ`;
+  // Every visit the specialist sent back (reply is the latest), so the referring doctor's
+  // history shows each one, not only the last.
+  await sql`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS replies JSONB NOT NULL DEFAULT '[]'`;
+  await sql`
+    UPDATE referrals SET replies = jsonb_build_array(reply || jsonb_build_object('at', replied_at))
+    WHERE reply IS NOT NULL AND replies = '[]'::jsonb`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_patient ON referrals(patient_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_rec_patient ON referrals(receiving_patient_id)`;
 
@@ -1640,6 +1646,57 @@ export async function runMigrations() {
   await sql`ALTER TABLE patient_links ADD COLUMN IF NOT EXISTS share_readings BOOLEAN NOT NULL DEFAULT false`;
   // The patient chose whose record this is ("Whose record is this?"): never moved automatically again.
   await sql`ALTER TABLE patient_links ADD COLUMN IF NOT EXISTS moved_by_hand BOOLEAN NOT NULL DEFAULT false`;
+  // Vyasa Health ID: one number per person (a family member is their own person) for the whole
+  // platform, e.g. VY-4821-7730. Each hospital keeps its own MRN; the Health ID is how any doctor
+  // finds the same person, so their records and shared reports follow them. Never changes.
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS health_id TEXT`;
+  await sql`
+    CREATE OR REPLACE FUNCTION new_health_id() RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+    DECLARE hid text;
+    BEGIN
+      LOOP
+        hid := 'VY-' || lpad(floor(random() * 10000)::int::text, 4, '0') || '-' || lpad(floor(random() * 10000)::int::text, 4, '0');
+        EXIT WHEN NOT EXISTS (SELECT 1 FROM patient_profiles WHERE health_id = hid);
+      END LOOP;
+      RETURN hid;
+    END $$`;
+  {
+    const missing = await sql`SELECT id FROM patient_profiles WHERE health_id IS NULL`;
+    for (const r of missing) await sql`UPDATE patient_profiles SET health_id = new_health_id() WHERE id = ${r.id} AND health_id IS NULL`;
+  }
+  await sql`ALTER TABLE patient_profiles ALTER COLUMN health_id SET DEFAULT new_health_id()`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_patient_profiles_health_id ON patient_profiles(health_id)`;
+  // A clinic record carries the Health ID of the person it is linked to, so every screen that
+  // shows the MRN can show it too. Kept in step with patient_links by a trigger, whichever way
+  // the link was made (booking, MRN card, login link, referral, Health ID).
+  await sql`ALTER TABLE patients ADD COLUMN IF NOT EXISTS health_id TEXT`;
+  await sql`
+    CREATE OR REPLACE FUNCTION sync_patient_health_id() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE pid text;
+    BEGIN
+      FOREACH pid IN ARRAY (CASE TG_OP WHEN 'DELETE' THEN ARRAY[OLD.patient_id]
+                                       WHEN 'UPDATE' THEN ARRAY[OLD.patient_id, NEW.patient_id]
+                                       ELSE ARRAY[NEW.patient_id] END) LOOP
+        UPDATE patients p SET health_id = (
+          SELECT pp.health_id FROM patient_links pl JOIN patient_profiles pp ON pp.id = pl.profile_id
+          WHERE pl.patient_id = pid ORDER BY pl.created_at ASC LIMIT 1), updated_at = NOW()
+        WHERE p.id = pid AND p.health_id IS DISTINCT FROM (
+          SELECT pp.health_id FROM patient_links pl JOIN patient_profiles pp ON pp.id = pl.profile_id
+          WHERE pl.patient_id = pid ORDER BY pl.created_at ASC LIMIT 1);
+      END LOOP;
+      RETURN NULL;
+    END $$`;
+  await sql`DROP TRIGGER IF EXISTS trg_patient_links_health_id ON patient_links`;
+  await sql`
+    CREATE TRIGGER trg_patient_links_health_id AFTER INSERT OR DELETE OR UPDATE OF profile_id, patient_id ON patient_links
+    FOR EACH ROW EXECUTE FUNCTION sync_patient_health_id()`;
+  await sql`
+    UPDATE patients p SET health_id = x.health_id
+    FROM (SELECT DISTINCT ON (pl.patient_id) pl.patient_id, pp.health_id
+          FROM patient_links pl JOIN patient_profiles pp ON pp.id = pl.profile_id
+          ORDER BY pl.patient_id, pl.created_at ASC) x
+    WHERE p.id = x.patient_id AND p.health_id IS DISTINCT FROM x.health_id`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_patients_health_id ON patients(health_id)`;
   // A patient asking nearby doctors of a speciality to see them in person.
   // The first doctor to accept gets the visit (a confirmed booking).
   await sql`
