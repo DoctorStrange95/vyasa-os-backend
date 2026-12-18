@@ -69,6 +69,8 @@ function toApi(r: Row, userId: number) {
     referringDoctorSpecialty: r.referring_doctor_specialty, referringDoctorPhoto: r.referring_doctor_photo,
     receivingDoctorId: r.receiving_doctor_id, receivingDoctorName: r.receiving_doctor_name,
     receivingDoctorSpecialty: r.receiving_doctor_specialty, receivingDoctorPhoto: r.receiving_doctor_photo,
+    // Only for the doctor who referred: to message the other doctor on WhatsApp.
+    receivingDoctorPhone: mine ? (r.receiving_doctor_phone ?? '') : undefined,
     // Each doctor sees their own record of the patient, never the other's.
     patientId: mine ? r.patient_id : (r.receiving_patient_id ?? null),
     patientName: r.patient_name, patientAge: r.patient_age, patientGender: r.patient_gender, patientPhone: r.patient_phone,
@@ -99,7 +101,8 @@ router.get('/', async (req: Request, res: Response) => {
         u_ref.profile_photo_url AS referring_doctor_photo,
         u_rec.name AS receiving_doctor_name,
         u_rec.specialty AS receiving_doctor_specialty,
-        u_rec.profile_photo_url AS receiving_doctor_photo
+        u_rec.profile_photo_url AS receiving_doctor_photo,
+        u_rec.phone AS receiving_doctor_phone
       FROM referrals r
       JOIN users u_ref ON u_ref.id = r.referring_doctor_id
       JOIN users u_rec ON u_rec.id = r.receiving_doctor_id
@@ -212,10 +215,11 @@ router.post('/', async (req: Request, res: Response) => {
     if (!receivingDoctorId) return res.status(400).json({ error: 'Choose the doctor to refer to' });
     if (receivingDoctorId === referringDoctorId) return res.status(400).json({ error: 'Cannot refer a patient to yourself' });
     const [recDoc] = await sql`
-      SELECT id FROM users WHERE id = ${receivingDoctorId} AND approval_status = 'approved' AND role IN ('doctor', 'clinic_admin')`;
+      SELECT id, phone FROM users WHERE id = ${receivingDoctorId} AND approval_status = 'approved' AND role IN ('doctor', 'clinic_admin')`;
     if (!recDoc) return res.status(404).json({ error: 'Receiving doctor not found' });
     const id = await insertReferral(referringDoctorId, receivingDoctorId, prep.ok);
-    res.status(201).json({ ok: true, id });
+    // The other doctor's number, so the referring doctor can tell them on WhatsApp (chat opens directly).
+    res.status(201).json({ ok: true, id, doctorPhone: String(recDoc.phone ?? '') });
   } catch (e: any) {
     console.error('[referrals POST]', e);
     res.status(500).json({ error: e.message });
@@ -407,7 +411,7 @@ router.get('/:id', async (req: Request, res: Response) => {
         u_ref.name AS referring_doctor_name, u_ref.specialty AS referring_doctor_specialty,
         u_ref.profile_photo_url AS referring_doctor_photo,
         u_rec.name AS receiving_doctor_name, u_rec.specialty AS receiving_doctor_specialty,
-        u_rec.profile_photo_url AS receiving_doctor_photo
+        u_rec.profile_photo_url AS receiving_doctor_photo, u_rec.phone AS receiving_doctor_phone
       FROM referrals r
       JOIN users u_ref ON u_ref.id = r.referring_doctor_id
       JOIN users u_rec ON u_rec.id = r.receiving_doctor_id
