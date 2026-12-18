@@ -35,7 +35,7 @@ router.use(async (req: Request, res: Response, next) => {
   if (req.method !== 'GET' || req.path !== '/') return res.status(403).json({ error: 'Not available for lab staff' });
   const { userId, clinicId } = req.user!;
   const rows = await sql`
-    SELECT DISTINCT p.id, p.clinic_id, p.name, p.age, p.gender, p.mrn, p.status, p.ward, p.bed, p.created_at
+    SELECT DISTINCT p.id, p.clinic_id, p.name, p.age, p.gender, p.mrn, p.health_id, p.status, p.ward, p.bed, p.created_at
     FROM patients p JOIN lab_orders l ON l.patient_id = p.id
     WHERE (l.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR l.clinic_id = ${clinicId})
       AND p.deleted_at IS NULL AND COALESCE(l.panel, '') <> 'Ward chart'
@@ -44,7 +44,7 @@ router.use(async (req: Request, res: Response, next) => {
     LIMIT 500`;
   res.json(rows.map(p => ({
     id: p.id, clinicId: p.clinic_id, name: maybeDecrypt(p.name as string), age: p.age, gender: p.gender, mrn: p.mrn,
-    status: p.status, ward: p.ward, bed: p.bed,
+    healthId: p.health_id ?? null, status: p.status, ward: p.ward, bed: p.bed,
   })));
 });
 

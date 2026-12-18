@@ -176,6 +176,18 @@ function cleanProfile(b: Record<string, unknown>, partial = false) {
     if (ph && (ph.length < 10 || ph.length > 13)) fail('Enter a valid mobile number');
     out.phone = ph || null;
   }
+  // Health card: long-term conditions, someone to call, and what the QR's emergency page shows.
+  if (b.conditions !== undefined) {
+    out.conditions = Array.isArray(b.conditions) ? [...new Set(b.conditions.map(a => str(a, 80)).filter(Boolean))].slice(0, 20) : [];
+  }
+  if (b.emergencyName !== undefined) out.emergency_name = str(b.emergencyName, 80) || null;
+  if (b.emergencyPhone !== undefined) {
+    const ph = digits(b.emergencyPhone);
+    if (ph && (ph.length < 10 || ph.length > 13)) fail('Enter a valid mobile number for the emergency contact');
+    out.emergency_phone = ph || null;
+  }
+  if (b.cardMeds !== undefined) out.card_meds = b.cardMeds === true;
+  if (b.cardOff !== undefined) out.card_off = b.cardOff === true;
   return out;
 }
 
@@ -217,12 +229,15 @@ export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown
   };
 }
 
-function profileToApi(p: Record<string, any>) {
+export function profileToApi(p: Record<string, any>) {
   return {
     id: p.id, relation: p.relation, name: maybeDecrypt(p.name) ?? '', dob: p.dob ? new Date(p.dob).toISOString().slice(0, 10) : null,
     age: p.dob ? Math.floor((Date.now() - new Date(p.dob).getTime()) / (365.25 * 86_400_000)) : p.age,
     sex: p.sex, bloodGroup: p.blood_group ?? '', allergies: p.allergies ?? [], phone: maybeDecrypt(p.phone) ?? '',
     healthId: p.health_id ?? '',
+    conditions: Array.isArray(p.conditions) ? p.conditions : [],
+    emergencyName: maybeDecrypt(p.emergency_name) ?? '', emergencyPhone: maybeDecrypt(p.emergency_phone) ?? '',
+    cardMeds: p.card_meds !== false, cardOff: p.card_off === true,
   };
 }
 
@@ -793,6 +808,11 @@ router.patch('/profiles/:id', requireAuth, handle(async (req, res) => {
       blood_group = ${has('blood_group') ? (p.blood_group as string | null) : cur.blood_group},
       allergies = ${JSON.stringify(has('allergies') ? p.allergies : cur.allergies ?? [])}::jsonb,
       phone = ${has('phone') ? maybeEncrypt((p.phone as string | null) ?? null) : cur.phone},
+      conditions = ${JSON.stringify(has('conditions') ? p.conditions : cur.conditions ?? [])}::jsonb,
+      emergency_name = ${has('emergency_name') ? maybeEncrypt((p.emergency_name as string | null) ?? null) : cur.emergency_name},
+      emergency_phone = ${has('emergency_phone') ? maybeEncrypt((p.emergency_phone as string | null) ?? null) : cur.emergency_phone},
+      card_meds = ${has('card_meds') ? (p.card_meds as boolean) : cur.card_meds},
+      card_off = ${has('card_off') ? (p.card_off as boolean) : cur.card_off},
       updated_at = NOW()
     WHERE id = ${cur.id} RETURNING *`;
   if (cur.relation === 'self' && has('name')) await sql`UPDATE users SET name = ${p.name as string} WHERE id = ${userId}`;
@@ -1040,7 +1060,15 @@ export function recordVisit(v: Record<string, any>) {
 
 router.get('/records', requireAuth, handle(async (req, res) => {
   if (!patientOnly(req, res)) return;
-  const me = req.user!.userId;
+  res.json(await accountRecords(req.user!.userId));
+}));
+
+/**
+ * Everything on record for this account's people (or one person): prescriptions, lab results,
+ * discharge summaries and the documents the doctor shared with the patient. The patient's own
+ * Health records, and what a share link they make shows.
+ */
+export async function accountRecords(me: number, onlyProfile: string | null = null) {
   const visits = await accountVisits(me);
   const labs = await sql`
     SELECT l.id, l.patient_id, l.test_name, l.ordered_at, l.status, l.result, l.unit, l.ref_range, l.params, l.result_time,
@@ -1056,7 +1084,7 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     LEFT JOIN clinics c ON c.id = p.clinic_id
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     WHERE pl.account_id = ${me}`;
-  const issuers = await issuersFor(visits.map(v => Number(v.doctor_id)));
+  const issuers = await issuersFor(visits.filter(v => !onlyProfile || v.profile_id === onlyProfile).map(v => Number(v.doctor_id)));
   // Discharge summaries from hospital stays, ready to view and print.
   const discharges = await sql`
     SELECT d.id, d.patient_id, d.discharge_date, d.admit_date, d.final_diagnosis, d.data, pl.profile_id
@@ -1071,24 +1099,25 @@ router.get('/records', requireAuth, handle(async (req, res) => {
     WHERE f.for_patient AND f.deleted_at IS NULL
     ORDER BY f.created_at DESC LIMIT 200`;
 
-  res.json({
+  const keep = <T extends { profile_id?: unknown }>(xs: T[]) => (onlyProfile ? xs.filter(x => x.profile_id === onlyProfile) : xs);
+  return {
     issuers,
-    documents: docs.map(d => ({
+    documents: keep(docs).map(d => ({
       id: String(d.id), profileId: d.profile_id, title: d.title || d.file_name, kind: d.kind || 'other', mime: d.mime,
       docDate: d.doc_date ?? '', uploadedAt: d.created_at, uploadedBy: d.uploaded_by ?? '',
     })),
-    discharges: discharges.filter(d => d.data?.doc).map(d => ({
+    discharges: keep(discharges).filter(d => d.data?.doc).map(d => ({
       id: d.id, profileId: d.profile_id, admitDate: d.admit_date ?? '', dischargeDate: d.discharge_date, finalDiagnosis: d.final_diagnosis ?? '', doc: d.data.doc,
     })),
-    visits: visits.map(recordVisit),
-    labs: labs.map(l => ({
+    visits: keep(visits).map(recordVisit),
+    labs: keep(labs).map(l => ({
       id: l.id, profileId: l.profile_id, testName: l.test_name, orderedAt: l.ordered_at, status: l.status, result: l.result ?? '',
       unit: l.unit ?? '', refRange: l.ref_range ?? '', params: l.params ?? null, resultTime: l.result_time ?? l.report_date ?? null,
       labName: l.lab_name ?? '', hasReport: !!l.has_report, labReport: !!l.lab_report,
     })),
-    clinics: records.map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r), name: maybeDecrypt(r.p_name as string | null) ?? '' })),
-  });
-}));
+    clinics: keep(records).map(r => ({ patientId: r.patient_id, profileId: r.profile_id, mrn: r.mrn ?? '', clinicName: placeName(r), name: maybeDecrypt(r.p_name as string | null) ?? '' })),
+  };
+}
 
 /**
  * "Whose record is this?": the patient moves one hospital record (its prescriptions,

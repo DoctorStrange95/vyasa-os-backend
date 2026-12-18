@@ -1697,6 +1697,31 @@ export async function runMigrations() {
           ORDER BY pl.patient_id, pl.created_at ASC) x
     WHERE p.id = x.patient_id AND p.health_id IS DISTINCT FROM x.health_id`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_health_id ON patients(health_id)`;
+  // The patient's health card: what they want on it (conditions, someone to call), and the QR.
+  // The QR opens an emergency page (only what the card shows, plus current medicines if they
+  // allow) — never the records. A new QR (new card_token) makes an old printed card stop working.
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS conditions JSONB NOT NULL DEFAULT '[]'`;
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS emergency_name TEXT`;
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS emergency_phone TEXT`;
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS card_token TEXT`;
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS card_meds BOOLEAN NOT NULL DEFAULT true`;
+  await sql`ALTER TABLE patient_profiles ADD COLUMN IF NOT EXISTS card_off BOOLEAN NOT NULL DEFAULT false`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_patient_profiles_card_token ON patient_profiles(card_token)`;
+  // The full record, shared by the patient with someone for a time (1, 7 or 30 days); they can
+  // cancel it and see how often it was opened.
+  await sql`
+    CREATE TABLE IF NOT EXISTS record_shares (
+      token TEXT PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL,
+      label TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      revoked_at TIMESTAMPTZ,
+      views INTEGER NOT NULL DEFAULT 0,
+      last_viewed_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_record_shares_profile ON record_shares(profile_id)`;
   // A patient asking nearby doctors of a speciality to see them in person.
   // The first doctor to accept gets the visit (a confirmed booking).
   await sql`

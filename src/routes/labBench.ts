@@ -44,7 +44,7 @@ function orderToApi(r: Record<string, any>) {
     // Written in a consultation: waits as "Ordered" until the patient comes, unless the doctor sent it (sentAt).
     fromConsult: r.panel === 'Consultation', sentAt: r.sent_at ?? '',
     patient: {
-      name: maybeDecrypt(r.p_name as string | null) ?? '', age: r.p_age ?? null, gender: r.p_gender ?? '', mrn: r.p_mrn ?? '',
+      name: maybeDecrypt(r.p_name as string | null) ?? '', age: r.p_age ?? null, gender: r.p_gender ?? '', mrn: r.p_mrn ?? '', healthId: r.p_health_id ?? '',
       status: r.p_status ?? '', ward: r.p_ward ?? '', bed: r.p_bed ?? '',
     },
   };
@@ -57,7 +57,7 @@ function orderToApi(r: Record<string, any>) {
 async function scopedOrders(req: Request, idList: string[], benchKey: string) {
   const { userId, clinicId } = req.user!;
   return sql`
-    SELECT l.*, p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.status AS p_status, p.ward AS p_ward, p.bed AS p_bed
+    SELECT l.*, p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.health_id AS p_health_id, p.status AS p_status, p.ward AS p_ward, p.bed AS p_bed
     FROM lab_orders l JOIN patients p ON p.id = l.patient_id
     WHERE l.id = ANY(${idList}::text[])
       AND (l.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR l.clinic_id = ${clinicId} OR l.doctor_id = ${userId})
@@ -80,7 +80,7 @@ router.get('/', async (req: Request, res: Response) => {
       SELECT l.id, l.patient_id, l.test_name, l.panel, l.ordered_by, l.ordered_at, l.status, l.urgency, l.critical,
              l.sample_id, l.collected_at, l.collected_by, l.processing_at, l.lab_values, l.lab_notes,
              l.released_at, l.released_by, l.report_no, l.amended_at, l.sent_at,
-             p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.status AS p_status, p.ward AS p_ward, p.bed AS p_bed
+             p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.health_id AS p_health_id, p.status AS p_status, p.ward AS p_ward, p.bed AS p_bed
       FROM lab_orders l JOIN patients p ON p.id = l.patient_id AND p.deleted_at IS NULL
       WHERE (l.clinic_id IN (SELECT visible_clinics(${u.userId}::int)) OR l.clinic_id = ${u.clinicId} OR l.doctor_id = ${u.userId})
         AND COALESCE(l.panel, '') <> 'Ward chart' AND (l.bench_key IS NULL OR l.bench_key = ${bench.key})

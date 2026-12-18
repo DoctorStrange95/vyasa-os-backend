@@ -42,6 +42,7 @@ import { pro, proWebhook } from './routes/proBilling';
 import { announcements, adminAnnouncements } from './routes/announcements';
 import { campaigns as crmCampaigns, tracking as crmTracking, startCampaignWorker } from './routes/crmCampaigns';
 import { portalFiles, doctorFiles } from './routes/patientFiles';
+import { healthCardPortal, healthCardPublic, sharedRecordsPublic } from './routes/healthCard';
 import { storageReady } from './lib/storage';
 import partnerAnalyticsRouter from './routes/partnerAnalytics';
 import partnerBillingRouter from './routes/partnerBilling';
@@ -344,6 +345,8 @@ app.use('/public/invite', invitePublic);
 app.use('/public/referral-invite', referralInvitePublic);
 app.use('/public/app-settings', publicSettings);
 app.use('/public/card', shareCards);
+app.use('/public/health-card', healthCardPublic);       // the card's QR: emergency page
+app.use('/public/shared-records', sharedRecordsPublic); // a record link the patient made
 app.use('/public/partner-invite', partnerInvite);
 app.use('/public/login-link', loginLinkSide);
 app.use('/public', publicRouter);
@@ -369,6 +372,7 @@ app.use('/notifications', notificationsRouter);
 app.use('/billing', billingRouter);
 app.use('/portal/ward-supplies', wardSuppliesRouter); // the hospital's own pharmacy shop, on its own login
 app.use('/portal', portalFiles);          // the patient's files (before the portal router)
+app.use('/portal', healthCardPortal);     // the patient's health card and record links
 app.use('/patient-files', doctorFiles);   // files patients sent, for doctors
 app.use('/portal', readingsRouter);      // home readings (BP, sugar…) — before the portal router
 app.use('/portal', portalRouter);
