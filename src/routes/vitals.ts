@@ -21,7 +21,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
   res.json(rows.map(r => ({
     id: r.id, patientId: r.patient_id, time: r.time, recordedBy: r.recorded_by,
     bp: r.bp, pulse: num(r.pulse), temp: num(r.temp), spo2: num(r.spo2), rr: num(r.rr),
-    weight: num(r.weight), height: num(r.height), gcs: num(r.gcs), sugar: num(r.sugar),
+    weight: num(r.weight), height: num(r.height), gcs: num(r.gcs), sugar: num(r.sugar), sugarWhen: r.sugar_when ?? undefined,
     intakeOral: num(r.intake_oral), intakeIv: num(r.intake_iv), urineOutput: num(r.urine_output), drainOutput: num(r.drain_output),
     notes: r.notes, alert: r.alert,
     // For "delete within 24 hours": when it was entered and by whom.
@@ -32,21 +32,22 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
 router.post('/', async (req: Request, res: Response) => {
   const d = req.body;
   const clinicId = req.user!.clinicId;
+  const sugarWhen = d.sugar != null && d.sugar !== '' ? (['fasting', 'pp', 'random'].includes(d.sugarWhen) ? d.sugarWhen : 'random') : null;
 
   const [row] = await sql`
-    INSERT INTO vitals (id, patient_id, clinic_id, time, recorded_by, recorded_by_id, bp, pulse, temp, spo2, rr, weight, height, gcs, sugar,
+    INSERT INTO vitals (id, patient_id, clinic_id, time, recorded_by, recorded_by_id, bp, pulse, temp, spo2, rr, weight, height, gcs, sugar, sugar_when,
       intake_oral, intake_iv, urine_output, drain_output, notes, alert)
     VALUES (
       ${d.id}, ${d.patientId}, ${clinicId}, ${d.time}, ${d.recordedBy ?? ''}, ${req.user!.userId},
       ${d.bp ?? null}, ${d.pulse ?? null}, ${d.temp ?? null}, ${d.spo2 ?? null}, ${d.rr ?? null},
-      ${amt(d.weight)}, ${amt(d.height)}, ${amt(d.gcs)}, ${amt(d.sugar)},
+      ${amt(d.weight)}, ${amt(d.height)}, ${amt(d.gcs)}, ${amt(d.sugar)}, ${sugarWhen},
       ${amt(d.intakeOral)}, ${amt(d.intakeIv)}, ${amt(d.urineOutput)}, ${amt(d.drainOutput)},
       ${d.notes ?? null}, ${d.alert ?? false}
     )
     ON CONFLICT (id) DO UPDATE SET
       bp = EXCLUDED.bp, pulse = EXCLUDED.pulse, temp = EXCLUDED.temp,
       spo2 = EXCLUDED.spo2, rr = EXCLUDED.rr, weight = EXCLUDED.weight,
-      height = EXCLUDED.height, gcs = EXCLUDED.gcs, sugar = EXCLUDED.sugar,
+      height = EXCLUDED.height, gcs = EXCLUDED.gcs, sugar = EXCLUDED.sugar, sugar_when = EXCLUDED.sugar_when,
       intake_oral = EXCLUDED.intake_oral, intake_iv = EXCLUDED.intake_iv,
       urine_output = EXCLUDED.urine_output, drain_output = EXCLUDED.drain_output,
       notes = EXCLUDED.notes, alert = EXCLUDED.alert

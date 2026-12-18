@@ -2,7 +2,9 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { drName } from '../lib/mailer';
-import { randomUUID } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
+import { ensureRefCode } from '../lib/referrals';
+import { resolveOrgId } from './org';
 import { ensurePatient } from '../lib/ensurePatient';
 import { fileLink, storageReady } from '../lib/storage';
 
@@ -118,81 +120,211 @@ router.get('/', async (req: Request, res: Response) => {
 });
 
 // ─── POST /referrals — create a referral ─────────────────────────────────────
+/**
+ * What a referral carries, checked once: the patient, the reason, and anything
+ * sent along (only with the patient's agreement, only from this doctor's own record).
+ */
+async function prepareReferral(req: Request): Promise<{ error: string; status: number } | { ok: Row }> {
+  const referringDoctorId = req.user!.userId;
+  const b = (req.body ?? {}) as Row;
+  const packet = cleanPacket(b.packet);
+  const fileIds = (Array.isArray(b.fileIds) ? b.fileIds as unknown[] : []).map(x => t(x, 120)).filter(Boolean).slice(0, 20);
+  const consent = b.consent === true;
+  const patientName = t(b.patientName, 200), reason = t(b.reason, 1000);
+  if (!patientName || !reason) return { error: 'patientName and reason are required', status: 400 };
+  if ((packet || fileIds.length) && !consent) return { error: 'Confirm the patient agreed to share these with the other doctor', status: 400 };
+  let files: Row[] = [];
+  if (fileIds.length) {
+    if (!b.patientId) return { error: 'Documents can be sent only for a registered patient', status: 400 };
+    const [own] = await sql`
+      SELECT id FROM patients WHERE id = ${String(b.patientId)} AND deleted_at IS NULL
+        AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)) OR attending_doctor_id = ${referringDoctorId})`;
+    if (!own) return { error: 'Patient not found', status: 404 };
+    files = await sql`
+      SELECT id, COALESCE(title, file_name) AS title, kind, mime, doc_date FROM visit_files
+      WHERE id = ANY(${fileIds}::text[]) AND patient_id = ${String(b.patientId)} AND deleted_at IS NULL`;
+    if (files.length !== fileIds.length) return { error: 'Some of those documents were removed — open the referral again', status: 400 };
+  }
+  const stored = packet || files.length ? { ...(packet ?? {}), files: files.map(f => ({ id: f.id, title: f.title, kind: f.kind ?? '', mime: f.mime, date: f.doc_date ?? '' })) } : null;
+  return { ok: {
+    patientId: b.patientId ? String(b.patientId) : null, patientName,
+    patientAge: b.patientAge ? Number(b.patientAge) || null : null, patientGender: t(b.patientGender, 10) || 'M', patientPhone: t(b.patientPhone, 20),
+    reason, notes: t(b.notes, 3000), clinicalInfo: t(b.clinicalInfo, 3000),
+    urgency: ['routine', 'urgent', 'emergency'].includes(String(b.urgency)) ? String(b.urgency) : 'routine',
+    packet: stored, fileIds: files.map(f => String(f.id)), consent,
+  } };
+}
+
+/** The referral itself, and the receiving doctor told. */
+async function insertReferral(referringDoctorId: number, receivingDoctorId: number, d: Row): Promise<number> {
+  const [referral] = await sql`
+    INSERT INTO referrals (
+      referring_doctor_id, receiving_doctor_id,
+      patient_id, patient_name, patient_age, patient_gender, patient_phone,
+      reason, notes, clinical_info, urgency, packet, file_ids, consent
+    ) VALUES (
+      ${referringDoctorId}, ${receivingDoctorId},
+      ${d.patientId}, ${d.patientName}, ${d.patientAge}, ${d.patientGender}, ${d.patientPhone},
+      ${d.reason}, ${d.notes}, ${d.clinicalInfo}, ${d.urgency},
+      ${d.packet ? JSON.stringify(d.packet) : null}::jsonb, ${d.fileIds}::text[], ${d.consent}
+    )
+    RETURNING id`;
+  const [refDoc] = await sql`SELECT name FROM users WHERE id = ${referringDoctorId}`;
+  await notify(receivingDoctorId, 'referral_received', 'Patient Referral',
+    `${refDoc?.name ? drName(refDoc.name as string) : 'A colleague'} has referred a patient to you: ${d.patientName}. Reason: ${String(d.reason).slice(0, 100)}`,
+    'referral', String(referral.id));
+  return Number(referral.id);
+}
+
 router.post('/', async (req: Request, res: Response) => {
   const referringDoctorId = req.user!.userId;
-  const {
-    receivingDoctorId, patientId, patientName, patientAge, patientGender,
-    patientPhone, reason, notes, clinicalInfo, urgency,
-  } = req.body;
-  const packet = cleanPacket(req.body?.packet);
-  const fileIds = (Array.isArray(req.body?.fileIds) ? req.body.fileIds as unknown[] : []).map(x => t(x, 120)).filter(Boolean).slice(0, 20);
-  const consent = req.body?.consent === true;
-
-  if (!receivingDoctorId || !patientName?.trim() || !reason?.trim()) {
-    return res.status(400).json({ error: 'receivingDoctorId, patientName, and reason are required' });
-  }
-  if (Number(receivingDoctorId) === referringDoctorId) {
-    return res.status(400).json({ error: 'Cannot refer a patient to yourself' });
-  }
-
+  const b = (req.body ?? {}) as Row;
   try {
-    // Verify receiving doctor exists and is approved
-    const [recDoc] = await sql`
-      SELECT id, name, specialty FROM users
-      WHERE id = ${Number(receivingDoctorId)} AND approval_status = 'approved'
-        AND role IN ('doctor', 'clinic_admin')
-    `;
-    if (!recDoc) return res.status(404).json({ error: 'Receiving doctor not found' });
+    const prep = await prepareReferral(req);
+    if ('error' in prep) return res.status(prep.status).json({ error: prep.error });
 
-    const [refDoc] = await sql`SELECT name FROM users WHERE id = ${referringDoctorId}`;
-
-    // Anything sent along needs the patient's agreement, and comes from this doctor's own record of them.
-    if ((packet || fileIds.length) && !consent) return res.status(400).json({ error: 'Confirm the patient agreed to share these with the other doctor' });
-    let files: Row[] = [];
-    if (fileIds.length) {
-      if (!patientId) return res.status(400).json({ error: 'Documents can be sent only for a registered patient' });
-      const [own] = await sql`
-        SELECT id FROM patients WHERE id = ${String(patientId)} AND deleted_at IS NULL
-          AND (clinic_id = ${req.user!.clinicId} OR clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)) OR attending_doctor_id = ${referringDoctorId})`;
-      if (!own) return res.status(404).json({ error: 'Patient not found' });
-      files = await sql`
-        SELECT id, COALESCE(title, file_name) AS title, kind, mime, doc_date FROM visit_files
-        WHERE id = ANY(${fileIds}::text[]) AND patient_id = ${String(patientId)} AND deleted_at IS NULL`;
-      if (files.length !== fileIds.length) return res.status(400).json({ error: 'Some of those documents were removed — open the referral again' });
+    // A doctor not on Vyasa yet: the referral waits behind a private link the
+    // referring doctor sends on WhatsApp. Whoever opens it as a doctor (after
+    // joining or signing in) receives it; until then nothing of the patient is shown.
+    if (!b.receivingDoctorId && b.invite && typeof b.invite === 'object') {
+      const name = t(b.invite.name, 120);
+      if (!name) return res.status(400).json({ error: "Enter the doctor's name" });
+      const token = randomBytes(18).toString('base64url');
+      await sql`
+        INSERT INTO referral_invites (token, referring_doctor_id, clinic_id, doctor_name, doctor_phone, doctor_specialty, data)
+        VALUES (${token}, ${referringDoctorId}, ${req.user!.clinicId ?? null}, ${name}, ${t(b.invite.phone, 20)}, ${t(b.invite.specialty, 120)}, ${JSON.stringify(prep.ok)})`;
+      const code = await ensureRefCode(referringDoctorId).catch(() => '');
+      return res.status(201).json({ ok: true, invite: { token, link: inviteLink(code, token) } });
     }
-    const stored = packet || files.length ? { ...(packet ?? {}), files: files.map(f => ({ id: f.id, title: f.title, kind: f.kind ?? '', mime: f.mime, date: f.doc_date ?? '' })) } : null;
 
-    const [referral] = await sql`
-      INSERT INTO referrals (
-        referring_doctor_id, receiving_doctor_id,
-        patient_id, patient_name, patient_age, patient_gender, patient_phone,
-        reason, notes, clinical_info, urgency, packet, file_ids, consent
-      ) VALUES (
-        ${referringDoctorId}, ${Number(receivingDoctorId)},
-        ${patientId ?? null}, ${patientName.trim()},
-        ${patientAge ? Number(patientAge) : null},
-        ${patientGender ?? 'M'}, ${patientPhone ?? ''},
-        ${reason.trim()}, ${notes ?? ''}, ${clinicalInfo ?? ''},
-        ${urgency ?? 'routine'}, ${stored ? JSON.stringify(stored) : null}::jsonb, ${files.map(f => String(f.id))}::text[], ${consent}
-      )
-      RETURNING id
-    `;
-
-    // Notify the receiving doctor
-    await notify(
-      Number(receivingDoctorId),
-      'referral_received',
-      'Patient Referral',
-      `${refDoc?.name ? drName(refDoc.name as string) : 'A colleague'} has referred a patient to you: ${patientName.trim()}. Reason: ${reason.trim().slice(0, 100)}`,
-      'referral',
-      String(referral.id),
-    );
-
-    res.status(201).json({ ok: true, id: referral.id });
+    const receivingDoctorId = Number(b.receivingDoctorId);
+    if (!receivingDoctorId) return res.status(400).json({ error: 'Choose the doctor to refer to' });
+    if (receivingDoctorId === referringDoctorId) return res.status(400).json({ error: 'Cannot refer a patient to yourself' });
+    const [recDoc] = await sql`
+      SELECT id FROM users WHERE id = ${receivingDoctorId} AND approval_status = 'approved' AND role IN ('doctor', 'clinic_admin')`;
+    if (!recDoc) return res.status(404).json({ error: 'Receiving doctor not found' });
+    const id = await insertReferral(referringDoctorId, receivingDoctorId, prep.ok);
+    res.status(201).json({ ok: true, id });
   } catch (e: any) {
     console.error('[referrals POST]', e);
     res.status(500).json({ error: e.message });
   }
+});
+
+const APP = 'https://app.vyasaa.com';
+const inviteLink = (code: string, token: string) => `${APP}/r/${code || 'VYASA'}?referral=${token}`;
+
+/**
+ * Doctors to refer to: the doctors of my own hospital first (whether or not
+ * they have a public profile), then doctors on Vyasa who list themselves.
+ */
+router.get('/doctors', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  const q = t(req.query.q, 60).toLowerCase();
+  const like = `%${q}%`;
+  try {
+    const orgId = await resolveOrgId(me).catch(() => null);
+    // A hospital's doctors often have only a department (Cardiology…) and no specialty of their own.
+    const mine = await sql`
+      SELECT DISTINCT u.id, u.name, u.city, u.profile_photo_url,
+             COALESCE(NULLIF(u.specialty, ''), NULLIF((SELECT om.department FROM org_members om WHERE om.user_id = u.id AND om.org_id = ${orgId ?? ''} LIMIT 1), ''), u.department, '') AS specialty
+      FROM users u
+      WHERE u.id <> ${me} AND u.role IN ('doctor', 'clinic_admin') AND u.approval_status = 'approved'
+        AND (
+          u.id IN (SELECT om.user_id FROM org_members om WHERE om.org_id = ${orgId ?? ''})
+          OR u.clinic_id IN (SELECT visible_clinics(${me}::int))
+          OR u.id IN (SELECT sc.user_id FROM staff_clinics sc WHERE sc.clinic_id IN (SELECT visible_clinics(${me}::int)))
+        )
+        AND (${q} = '' OR LOWER(u.name) LIKE ${like} OR LOWER(COALESCE(u.specialty, '')) LIKE ${like} OR LOWER(COALESCE(u.department, '')) LIKE ${like}
+             OR u.id IN (SELECT om.user_id FROM org_members om WHERE om.org_id = ${orgId ?? ''} AND LOWER(COALESCE(om.department, '')) LIKE ${like}))
+      ORDER BY u.name LIMIT 40`;
+    const others = q.length < 2 ? [] : await sql`
+      SELECT id, name, specialty, city, profile_photo_url FROM users
+      WHERE id <> ${me} AND role IN ('doctor', 'clinic_admin') AND approval_status = 'approved'
+        AND public_profile_enabled = true AND profile_slug IS NOT NULL
+        AND (LOWER(name) LIKE ${like} OR LOWER(COALESCE(specialty, '')) LIKE ${like})
+      ORDER BY is_featured DESC NULLS LAST, name LIMIT 20`;
+    const seen = new Set(mine.map(d => Number(d.id)));
+    const photo = (u: unknown) => (typeof u === 'string' && !u.startsWith('data:') ? u : null);
+    res.json([
+      ...mine.map(d => ({ id: Number(d.id), name: d.name, specialty: d.specialty ?? '', city: d.city ?? '', profilePhotoUrl: photo(d.profile_photo_url), where: 'hospital' })),
+      ...others.filter(d => !seen.has(Number(d.id))).map(d => ({ id: Number(d.id), name: d.name, specialty: d.specialty ?? '', city: d.city ?? '', profilePhotoUrl: photo(d.profile_photo_url), where: 'vyasa' })),
+    ]);
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/** Referrals I sent to doctors who have not joined yet (to send the link again, or cancel). */
+router.get('/invites', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  const rows = await sql`
+    SELECT token, doctor_name, doctor_phone, doctor_specialty, data, created_at FROM referral_invites
+    WHERE referring_doctor_id = ${me} AND claimed_at IS NULL AND cancelled_at IS NULL AND created_at > NOW() - INTERVAL '30 days'
+    ORDER BY created_at DESC LIMIT 50`;
+  const code = rows.length ? await ensureRefCode(me).catch(() => '') : '';
+  res.json(rows.map(r => {
+    const d = (r.data ?? {}) as Row;
+    return {
+      token: r.token, doctorName: r.doctor_name, doctorPhone: r.doctor_phone ?? '', doctorSpecialty: r.doctor_specialty ?? '',
+      patientName: d.patientName, patientAge: d.patientAge, patientGender: d.patientGender, reason: d.reason, urgency: d.urgency,
+      createdAt: r.created_at, link: inviteLink(code, String(r.token)),
+    };
+  }));
+});
+
+router.post('/invites/:token/cancel', async (req: Request, res: Response) => {
+  const rows = await sql`
+    UPDATE referral_invites SET cancelled_at = NOW()
+    WHERE token = ${String(req.params.token)} AND referring_doctor_id = ${req.user!.userId} AND claimed_at IS NULL AND cancelled_at IS NULL
+    RETURNING token`;
+  if (!rows.length) return res.status(404).json({ error: 'Already opened or cancelled' });
+  res.json({ ok: true });
+});
+
+/**
+ * A doctor opened a referral link: they receive the referral. Works while their
+ * own registration is still being checked, so the link is never lost.
+ */
+router.post('/claim', async (req: Request, res: Response) => {
+  const me = req.user!.userId;
+  if (!['doctor', 'clinic_admin'].includes(req.user!.role)) return res.status(403).json({ error: 'Referral links are for doctors' });
+  const token = t(req.body?.token, 60);
+  const [inv] = token ? await sql`SELECT * FROM referral_invites WHERE token = ${token}` : [];
+  if (!inv) return res.status(404).json({ error: 'This referral link is not valid' });
+  if (inv.claimed_at) {
+    if (Number(inv.claimed_by) === me) return res.json({ ok: true, id: Number(inv.referral_id) });
+    return res.status(409).json({ error: 'This referral was already opened by another doctor' });
+  }
+  if (inv.cancelled_at) return res.status(410).json({ error: 'The referring doctor cancelled this referral' });
+  if (new Date(inv.created_at).getTime() < Date.now() - 30 * 86400_000) return res.status(410).json({ error: 'This referral link has expired — ask the doctor to send it again' });
+  if (Number(inv.referring_doctor_id) === me) return res.status(400).json({ error: 'This is your own referral' });
+  // Taken once: the first doctor to open it.
+  const [taken] = await sql`UPDATE referral_invites SET claimed_by = ${me}, claimed_at = NOW() WHERE token = ${token} AND claimed_at IS NULL RETURNING token`;
+  if (!taken) return res.status(409).json({ error: 'This referral was already opened by another doctor' });
+  const id = await insertReferral(Number(inv.referring_doctor_id), me, inv.data as Row);
+  await sql`UPDATE referral_invites SET referral_id = ${id} WHERE token = ${token}`;
+  const [u] = await sql`SELECT name FROM users WHERE id = ${me}`;
+  await notify(Number(inv.referring_doctor_id), 'referral_received', 'Your referral was opened',
+    `${drName(String(u?.name ?? 'The doctor'))} opened your referral for ${String((inv.data as Row)?.patientName ?? 'the patient')}.`, 'referral', String(id));
+  res.json({ ok: true, id });
+});
+
+/** For the page a referral link opens, before signing in: who sent it — nothing about the patient. */
+export const referralInvitePublic = Router();
+referralInvitePublic.get('/:token', async (req: Request, res: Response) => {
+  const [r] = await sql`
+    SELECT i.doctor_name, i.claimed_at, i.cancelled_at, i.created_at, i.data->>'urgency' AS urgency,
+           u.name, u.specialty, u.city
+    FROM referral_invites i JOIN users u ON u.id = i.referring_doctor_id
+    WHERE i.token = ${String(req.params.token).slice(0, 60)}`;
+  if (!r) return res.status(404).json({ error: 'This referral link is not valid' });
+  const expired = new Date(r.created_at).getTime() < Date.now() - 30 * 86400_000;
+  res.json({
+    from: { name: drName(String(r.name ?? '')), specialty: r.specialty ?? '', city: r.city ?? '' },
+    to: r.doctor_name, urgency: r.urgency ?? 'routine',
+    state: r.cancelled_at ? 'cancelled' : r.claimed_at ? 'opened' : expired ? 'expired' : 'waiting',
+  });
 });
 
 // ─── Referrals about one patient record (as either doctor) ──────────────────

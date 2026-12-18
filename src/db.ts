@@ -991,6 +991,24 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_referring ON referrals(referring_doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_receiving ON referrals(receiving_doctor_id)`;
+  // A referral to a doctor not on Vyasa yet: it waits behind a private link sent on WhatsApp,
+  // and becomes a real referral when a doctor opens it (after joining or signing in).
+  await sql`
+    CREATE TABLE IF NOT EXISTS referral_invites (
+      token TEXT PRIMARY KEY,
+      referring_doctor_id INTEGER NOT NULL REFERENCES users(id),
+      clinic_id TEXT,
+      doctor_name TEXT NOT NULL,
+      doctor_phone TEXT DEFAULT '',
+      doctor_specialty TEXT DEFAULT '',
+      data JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      claimed_by INTEGER REFERENCES users(id),
+      claimed_at TIMESTAMPTZ,
+      referral_id BIGINT,
+      cancelled_at TIMESTAMPTZ
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_referral_invites_from ON referral_invites(referring_doctor_id)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_referrals_status ON referrals(receiving_doctor_id, status)`;
   // Continuity of care: what the referring doctor sent along (chosen items, with the patient's agreement),
   // the specialist's own record of the patient, and their reply back.
@@ -1039,6 +1057,8 @@ export async function runMigrations() {
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS recorded_by_id INTEGER`;
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
   await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS deleted_by TEXT`;
+  // Blood sugar is read against when it was taken: fasting, after food (pp) or random.
+  await sql`ALTER TABLE vitals ADD COLUMN IF NOT EXISTS sugar_when TEXT`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_deleted ON patients(deleted_at) WHERE deleted_at IS NOT NULL`;
   // Server-issued MRNs: one running number per organisation / solo doctor.
   await sql`CREATE TABLE IF NOT EXISTS mrn_counters (scope TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)`;

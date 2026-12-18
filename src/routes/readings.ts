@@ -35,7 +35,7 @@ async function clinicVitalsFor(patientIds: string[], days: number) {
   if (!patientIds.length) return [];
   const since = new Date(Date.now() - days * 86_400_000).toISOString();
   const rows = await sql`
-    SELECT v.id, v.time, v.bp, v.pulse, v.sugar, v.weight, v.spo2, v.recorded_by, c.name AS clinic_name
+    SELECT v.id, v.time, v.bp, v.pulse, v.sugar, v.sugar_when, v.weight, v.spo2, v.recorded_by, c.name AS clinic_name
     FROM vitals v LEFT JOIN clinics c ON c.id = v.clinic_id
     WHERE v.patient_id = ANY(${patientIds}::text[]) AND v.deleted_at IS NULL AND v.time >= ${since}
     ORDER BY v.time DESC LIMIT 300`;
@@ -45,7 +45,7 @@ async function clinicVitalsFor(patientIds: string[], days: number) {
     const base = { profileId: '', takenAt: v.time, note, source: 'clinic' };
     const bp = /^(\d{2,3})\s*\/\s*(\d{2,3})$/.exec(String(v.bp ?? '').trim());
     if (bp) out.push({ ...base, id: `c-bp-${v.id}`, kind: 'bp', systolic: Number(bp[1]), diastolic: Number(bp[2]), pulse: v.pulse == null ? null : Number(v.pulse) });
-    if (Number(v.sugar) > 0) out.push({ ...base, id: `c-sg-${v.id}`, kind: 'sugar', value: Number(v.sugar), sugarWhen: 'random' });
+    if (Number(v.sugar) > 0) out.push({ ...base, id: `c-sg-${v.id}`, kind: 'sugar', value: Number(v.sugar), sugarWhen: v.sugar_when ?? 'random' });
     if (Number(v.weight) > 0) out.push({ ...base, id: `c-wt-${v.id}`, kind: 'weight', value: Number(v.weight) });
     if (Number(v.spo2) > 0) out.push({ ...base, id: `c-o2-${v.id}`, kind: 'spo2', value: Number(v.spo2) });
   }
