@@ -37,8 +37,9 @@ function cleanPacket(p: unknown): Row | null {
   }
   const labs = list(x.labs, 40).map(l => ({ test: t(l.test, 200), result: t(l.result, 300), date: t(l.date, 40) })).filter(l => l.test);
   if (labs.length) out.labs = labs;
-  // The patient's past visits on the referring record (up to the referral), seen by the specialist after accepting.
-  if (x.history === true) out.history = true;
+  // The past visits the referring doctor chose, seen by the specialist after accepting (checked against the record below).
+  const visitIds = [...new Set((Array.isArray(x.visitIds) ? x.visitIds as unknown[] : []).map(v => t(v, 120)).filter(Boolean))].slice(0, 100);
+  if (visitIds.length) out.visitIds = visitIds;
   return Object.keys(out).length ? out : null;
 }
 
@@ -123,7 +124,7 @@ function toApi(r: Row, userId: number) {
     consent: !!r.consent,
     // The specialist opens what was sent once they accept; before that, only what is there.
     packet: open && packet ? { ...packet, files } : null,
-    sentAlong: packet ? { note: !!packet.note, meds: (packet.meds ?? []).length, vitals: !!packet.vitals, labs: (packet.labs ?? []).length, files: files.length, history: !!packet.history } : null,
+    sentAlong: packet ? { note: !!packet.note, meds: (packet.meds ?? []).length, vitals: !!packet.vitals, labs: (packet.labs ?? []).length, files: files.length, visits: Array.isArray(packet.visitIds) ? packet.visitIds.length : 0 } : null,
     reply: r.reply ?? null, repliedAt: r.replied_at ?? null,
     // Each visit the specialist sent back, oldest first (one per consultation).
     replies: Array.isArray(r.replies) ? r.replies : [],
@@ -203,6 +204,14 @@ async function prepareReferral(req: Request): Promise<{ error: string; status: n
         AND (s.doctor_id = ${referringDoctorId} OR s.clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)))` : [];
     files = [...clinicFiles, ...patientFiles.map(f => ({ ...f, id: `pf:${f.id}`, fromPatient: true }))];
     if (files.length !== fileIds.length) return { error: 'Some of those documents were removed or taken back — open the referral again', status: 400 };
+  }
+  if (packet?.visitIds) {
+    if (!b.patientId) return { error: 'Past visits can be sent only for a registered patient', status: 400 };
+    const found = await sql`
+      SELECT v.id FROM visits v JOIN patients p ON p.id = v.patient_id
+      WHERE v.id = ANY(${packet.visitIds}::text[]) AND v.patient_id = ${String(b.patientId)} AND v.voided_at IS NULL AND p.deleted_at IS NULL
+        AND (p.clinic_id = ${req.user!.clinicId} OR p.clinic_id IN (SELECT visible_clinics(${referringDoctorId}::int)) OR p.attending_doctor_id = ${referringDoctorId})`;
+    if (found.length !== packet.visitIds.length) return { error: 'Some of those visits are not on this patient\'s record — open the referral again', status: 400 };
   }
   const stored = packet || files.length ? { ...(packet ?? {}), files: files.map(f => ({ id: f.id, title: f.title, kind: f.kind ?? '', mime: f.mime, date: f.doc_date ?? '', ...(f.fromPatient ? { fromPatient: true } : {}) })) } : null;
   return { ok: {
@@ -408,8 +417,7 @@ router.get('/for-patient/:patientId', async (req: Request, res: Response) => {
 /**
  * Shared care, read-only, each doctor on their own record:
  * - the referring doctor: every visit the specialist sent back, as it stands now (not withdrawn);
- * - the specialist: the referring doctor's visits up to the referral, when they were sent along
- *   (with the patient's agreement).
+ * - the specialist: the past visits the referring doctor chose to send along (with the patient's agreement).
  * With each visit, the medicines and tests ordered in it (their status and results as they are now)
  * and the vitals recorded in it. Never a private note. Same hospital (one record): nothing to add.
  */
@@ -433,7 +441,9 @@ async function careVisitsByIds(ids: string[], patientId: string, doctorId: numbe
     ORDER BY v.date DESC, v.created_at DESC`;
 }
 
-async function careVisitsBefore(patientId: string, before: string) {
+/** The visits the referring doctor chose to send along, as they are now (not withdrawn). */
+async function careVisitsChosen(ids: string[], patientId: string) {
+  if (!ids.length) return [];
   return sql`
     SELECT v.id, v.patient_id, v.clinic_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at, v.addenda,
            jsonb_array_length(COALESCE(v.history, '[]'::jsonb)) AS edits, NULL::text AS profile_id,
@@ -445,8 +455,8 @@ async function careVisitsBefore(patientId: string, before: string) {
     LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
     LEFT JOIN organizations o ON o.owner_id = c.owner_id
     LEFT JOIN users u ON u.id = v.doctor_id
-    WHERE v.patient_id = ${patientId} AND v.voided_at IS NULL AND (v.created_at IS NULL OR v.created_at <= ${before})
-    ORDER BY v.date DESC, v.created_at DESC LIMIT 100`;
+    WHERE v.id = ANY(${ids}::text[]) AND v.patient_id = ${patientId} AND v.voided_at IS NULL
+    ORDER BY v.date DESC, v.created_at DESC`;
 }
 
 /** A visit as the app's history reads it — never the private note. */
@@ -469,7 +479,8 @@ async function careLinks(userId: number, pid: string) {
   const got = await sql`
     SELECT r.*, u.name AS other_name, u.specialty AS other_specialty FROM referrals r JOIN users u ON u.id = r.referring_doctor_id
     WHERE r.receiving_doctor_id = ${userId} AND r.receiving_patient_id = ${pid} AND r.status = 'accepted'
-      AND r.patient_id IS NOT NULL AND r.patient_id <> r.receiving_patient_id AND r.packet->>'history' = 'true'`;
+      AND r.patient_id IS NOT NULL AND r.patient_id <> r.receiving_patient_id
+      AND jsonb_array_length(COALESCE(r.packet->'visitIds', '[]'::jsonb)) > 0`;
   return { sent, got };
 }
 
@@ -500,7 +511,10 @@ async function careFor(userId: number, pid: string) {
     const ids = (Array.isArray(r.replies) ? r.replies as Row[] : []).map(e => String(e?.visitId ?? '')).filter(Boolean);
     await add(r, 'specialist', await careVisitsByIds(ids, String(r.receiving_patient_id), Number(r.receiving_doctor_id)), String(r.receiving_patient_id));
   }
-  for (const r of got) await add(r, 'referrer', await careVisitsBefore(String(r.patient_id), String(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at)), String(r.patient_id));
+  for (const r of got) {
+    const chosen = ((r.packet as Row | null)?.visitIds ?? []) as string[];
+    await add(r, 'referrer', await careVisitsChosen(chosen.map(String), String(r.patient_id)), String(r.patient_id));
+  }
   // A visit reached through two referrals shows once.
   const seen = new Set<string>();
   const once = visits.filter(v => (seen.has(String(v.id)) ? false : (seen.add(String(v.id)), true)));
@@ -520,20 +534,6 @@ router.get('/care/:patientId/labs/:labId/report', async (req: Request, res: Resp
   const [row] = await sql`SELECT report_data_url FROM lab_orders WHERE id = ${String(lab.id)}`;
   if (!row?.report_data_url) return res.status(404).json({ error: 'No report uploaded' });
   res.json({ reportDataUrl: row.report_data_url });
-});
-
-// ─── The patient's past visits, for the doctor the patient was referred to ──
-/**
- * Only when the referring doctor sent them along (with the patient's agreement), only after accepting,
- * and only visits up to the referral. Read live from the referring record; never the private note.
- */
-router.get('/:id/history', async (req: Request, res: Response) => {
-  const userId = req.user!.userId;
-  const [r] = await sql`SELECT * FROM referrals WHERE id = ${Number(req.params.id)}`;
-  if (!r || Number(r.receiving_doctor_id) !== userId || r.status !== 'accepted') return res.status(404).json({ error: 'Referral not found' });
-  if (!(r.packet as Row | null)?.history || !r.patient_id) return res.json([]);
-  const rows = await careVisitsBefore(String(r.patient_id), String(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at));
-  res.json(rows.map(careVisitApi));
 });
 
 // ─── Open a document sent with a referral ───────────────────────────────────
