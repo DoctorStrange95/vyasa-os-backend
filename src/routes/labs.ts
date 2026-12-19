@@ -12,7 +12,7 @@ router.use(requireAuth);
 
 // Report files can be several hundred KB each, so lists only say whether one
 // exists; the file itself comes from GET /labs/:id/report when opened.
-function toApi(r: Record<string, any>) {
+export function labToApi(r: Record<string, any>) {
   return {
     id: r.id,
     patientId: r.patient_id,
@@ -79,7 +79,7 @@ router.get('/clinic', async (req: Request, res: Response) => {
     ORDER BY ordered_at DESC
     LIMIT 1000
   `;
-  res.json(rows.map(toApi));
+  res.json(rows.map(labToApi));
 });
 
 // ─── Get lab orders for a patient ────────────────────────────────────────────
@@ -94,7 +94,7 @@ router.get('/patient/:patientId', async (req: Request, res: Response) => {
     WHERE patient_id = ${req.params.patientId} AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})
     ORDER BY ordered_at DESC
   `;
-  res.json(rows.map(toApi));
+  res.json(rows.map(labToApi));
 });
 
 // ─── The uploaded report file ────────────────────────────────────────────────

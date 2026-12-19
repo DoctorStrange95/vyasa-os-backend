@@ -8,6 +8,8 @@ import { resolveOrgId } from './org';
 import { ensurePatient } from '../lib/ensurePatient';
 import { createRecordFromProfile, orgRecordFor } from '../lib/portalLink';
 import { fileLink, storageReady } from '../lib/storage';
+import { issuersFor, recordVisit } from './portal';
+import { labToApi } from './labs';
 
 type Row = Record<string, any>;
 const t = (v: unknown, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : typeof v === 'number' ? String(v) : '');
@@ -402,6 +404,124 @@ router.get('/for-patient/:patientId', async (req: Request, res: Response) => {
   res.json((await withLiveReplies(rows)).map(r => toApi(r, userId)));
 });
 
+// ─── What the other doctor did for this patient, through referrals ─────────
+/**
+ * Shared care, read-only, each doctor on their own record:
+ * - the referring doctor: every visit the specialist sent back, as it stands now (not withdrawn);
+ * - the specialist: the referring doctor's visits up to the referral, when they were sent along
+ *   (with the patient's agreement).
+ * With each visit, the medicines and tests ordered in it (their status and results as they are now)
+ * and the vitals recorded in it. Never a private note. Same hospital (one record): nothing to add.
+ */
+type Side = 'specialist' | 'referrer';
+
+/** The visits, with what the patient-app prescription needs (clinic, doctor, patient as on that record). */
+async function careVisitsByIds(ids: string[], patientId: string, doctorId: number) {
+  if (!ids.length) return [];
+  return sql`
+    SELECT v.id, v.patient_id, v.clinic_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at, v.addenda,
+           jsonb_array_length(COALESCE(v.history, '[]'::jsonb)) AS edits, NULL::text AS profile_id,
+           c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, o.name AS org_name,
+           u.degrees, u.reg_number, u.specialty,
+           p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.allergies AS p_allergies
+    FROM visits v
+    LEFT JOIN patients p ON p.id = v.patient_id
+    LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
+    LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    LEFT JOIN users u ON u.id = v.doctor_id
+    WHERE v.id = ANY(${ids}::text[]) AND v.patient_id = ${patientId} AND v.doctor_id = ${doctorId} AND v.voided_at IS NULL
+    ORDER BY v.date DESC, v.created_at DESC`;
+}
+
+async function careVisitsBefore(patientId: string, before: string) {
+  return sql`
+    SELECT v.id, v.patient_id, v.clinic_id, v.date, v.doctor_name, v.doctor_id, v.data, v.created_at, v.updated_at, v.addenda,
+           jsonb_array_length(COALESCE(v.history, '[]'::jsonb)) AS edits, NULL::text AS profile_id,
+           c.name AS clinic_name, c.address AS clinic_address, c.phone AS clinic_phone, o.name AS org_name,
+           u.degrees, u.reg_number, u.specialty,
+           p.name AS p_name, p.age AS p_age, p.gender AS p_gender, p.mrn AS p_mrn, p.allergies AS p_allergies
+    FROM visits v
+    LEFT JOIN patients p ON p.id = v.patient_id
+    LEFT JOIN clinics c ON c.id = COALESCE(NULLIF(v.data->>'atClinicId', ''), v.clinic_id)
+    LEFT JOIN organizations o ON o.owner_id = c.owner_id
+    LEFT JOIN users u ON u.id = v.doctor_id
+    WHERE v.patient_id = ${patientId} AND v.voided_at IS NULL AND (v.created_at IS NULL OR v.created_at <= ${before})
+    ORDER BY v.date DESC, v.created_at DESC LIMIT 100`;
+}
+
+/** A visit as the app's history reads it — never the private note. */
+function careVisitApi(v: Row) {
+  const { privateNote, ...data } = ((v.data as Row) ?? {}) as Row;
+  void privateNote;
+  return {
+    ...data, id: v.id, patientId: v.patient_id, date: v.date, doctorName: v.doctor_name, doctorId: v.doctor_id,
+    createdAt: v.created_at ?? undefined, updatedAt: v.updated_at ?? undefined,
+    addenda: Array.isArray(v.addenda) ? v.addenda : [],
+  };
+}
+
+/** The referral's other side, for this doctor and this record of theirs. */
+async function careLinks(userId: number, pid: string) {
+  const sent = await sql`
+    SELECT r.*, u.name AS other_name, u.specialty AS other_specialty FROM referrals r JOIN users u ON u.id = r.receiving_doctor_id
+    WHERE r.referring_doctor_id = ${userId} AND r.patient_id = ${pid} AND r.status = 'accepted'
+      AND r.receiving_patient_id IS NOT NULL AND r.receiving_patient_id <> r.patient_id`;
+  const got = await sql`
+    SELECT r.*, u.name AS other_name, u.specialty AS other_specialty FROM referrals r JOIN users u ON u.id = r.referring_doctor_id
+    WHERE r.receiving_doctor_id = ${userId} AND r.receiving_patient_id = ${pid} AND r.status = 'accepted'
+      AND r.patient_id IS NOT NULL AND r.patient_id <> r.receiving_patient_id AND r.packet->>'history' = 'true'`;
+  return { sent, got };
+}
+
+async function careFor(userId: number, pid: string) {
+  const { sent, got } = await careLinks(userId, pid);
+  const visits: Row[] = [], rx: Row[] = [], labs: Row[] = [];
+  const add = async (r: Row, side: Side, rows: Row[], otherRecord: string) => {
+    const replies = Array.isArray(r.replies) ? r.replies as Row[] : [];
+    const from = { referralId: Number(r.id), side, doctorName: String(r.other_name ?? ''), specialty: String(r.other_specialty ?? ''), reason: String(r.reason ?? '') };
+    for (const v of rows) {
+      const back = side === 'specialist' ? replies.find(e => String(e?.visitId ?? '') === String(v.id)) : undefined;
+      visits.push({ ...careVisitApi(v), fromReferral: { ...from, followUpBy: back?.followUpBy ?? null }, record: recordVisit(v) });
+    }
+    const ids = rows.map(v => String(v.id));
+    if (!ids.length) return;
+    for (const m of await sql`SELECT * FROM prescriptions WHERE patient_id = ${otherRecord} AND visit_id = ANY(${ids}::text[]) ORDER BY prescribed_at DESC`) {
+      rx.push({ ...m, from_referral: from });
+    }
+    for (const l of await sql`
+      SELECT id, patient_id, test_name, panel, ordered_by, ordered_at, status, urgency, result, unit, ref_range,
+        critical, result_time, params, notes, lab_name, report_date, released_at, report_no, sample_id, collected_at, sent_at, visit_id,
+        (report_data_url IS NOT NULL AND report_data_url <> '') AS has_report
+      FROM lab_orders WHERE patient_id = ${otherRecord} AND visit_id = ANY(${ids}::text[]) ORDER BY ordered_at DESC`) {
+      labs.push({ ...labToApi(l), fromReferral: from });
+    }
+  };
+  for (const r of sent) {
+    const ids = (Array.isArray(r.replies) ? r.replies as Row[] : []).map(e => String(e?.visitId ?? '')).filter(Boolean);
+    await add(r, 'specialist', await careVisitsByIds(ids, String(r.receiving_patient_id), Number(r.receiving_doctor_id)), String(r.receiving_patient_id));
+  }
+  for (const r of got) await add(r, 'referrer', await careVisitsBefore(String(r.patient_id), String(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at)), String(r.patient_id));
+  // A visit reached through two referrals shows once.
+  const seen = new Set<string>();
+  const once = visits.filter(v => (seen.has(String(v.id)) ? false : (seen.add(String(v.id)), true)));
+  const issuers = await issuersFor(once.map(v => Number(v.doctorId)));
+  return { visits: once, rx, labs, issuers };
+}
+
+router.get('/care/:patientId', async (req: Request, res: Response) => {
+  res.json(await careFor(req.user!.userId, String(req.params.patientId)));
+});
+
+/** A lab report from the other doctor's side, only if it is part of what this doctor can see. */
+router.get('/care/:patientId/labs/:labId/report', async (req: Request, res: Response) => {
+  const care = await careFor(req.user!.userId, String(req.params.patientId));
+  const lab = care.labs.find(l => String(l.id) === String(req.params.labId));
+  if (!lab) return res.status(404).json({ error: 'This report is not shared with you' });
+  const [row] = await sql`SELECT report_data_url FROM lab_orders WHERE id = ${String(lab.id)}`;
+  if (!row?.report_data_url) return res.status(404).json({ error: 'No report uploaded' });
+  res.json({ reportDataUrl: row.report_data_url });
+});
+
 // ─── The patient's past visits, for the doctor the patient was referred to ──
 /**
  * Only when the referring doctor sent them along (with the patient's agreement), only after accepting,
@@ -412,19 +532,8 @@ router.get('/:id/history', async (req: Request, res: Response) => {
   const [r] = await sql`SELECT * FROM referrals WHERE id = ${Number(req.params.id)}`;
   if (!r || Number(r.receiving_doctor_id) !== userId || r.status !== 'accepted') return res.status(404).json({ error: 'Referral not found' });
   if (!(r.packet as Row | null)?.history || !r.patient_id) return res.json([]);
-  const visits = await sql`
-    SELECT * FROM visits
-    WHERE patient_id = ${String(r.patient_id)} AND voided_at IS NULL AND (created_at IS NULL OR created_at <= ${r.created_at})
-    ORDER BY date DESC, created_at DESC LIMIT 100`;
-  res.json(visits.map(v => {
-    const { privateNote, ...data } = ((v.data as Row) ?? {}) as Row;
-    void privateNote;
-    return {
-      ...data, id: v.id, patientId: v.patient_id, date: v.date, doctorName: v.doctor_name, doctorId: v.doctor_id,
-      createdAt: v.created_at ?? undefined, updatedAt: v.updated_at ?? undefined,
-      addenda: Array.isArray(v.addenda) ? v.addenda : [],
-    };
-  }));
+  const rows = await careVisitsBefore(String(r.patient_id), String(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at));
+  res.json(rows.map(careVisitApi));
 });
 
 // ─── Open a document sent with a referral ───────────────────────────────────
