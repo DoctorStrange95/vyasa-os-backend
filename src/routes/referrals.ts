@@ -35,7 +35,47 @@ function cleanPacket(p: unknown): Row | null {
   }
   const labs = list(x.labs, 40).map(l => ({ test: t(l.test, 200), result: t(l.result, 300), date: t(l.date, 40) })).filter(l => l.test);
   if (labs.length) out.labs = labs;
+  // The patient's past visits on the referring record (up to the referral), seen by the specialist after accepting.
+  if (x.history === true) out.history = true;
   return Object.keys(out).length ? out : null;
+}
+
+/**
+ * A reply as the visit stands now: the specialist's diagnosis, prescription, tests and advice are read
+ * from their consultation, so an edit or an added note reaches the referring doctor too. Only who
+ * follows up next (and when it was sent) comes from the reply itself.
+ */
+function replyFromVisit(entry: Row, v: Row): Row {
+  const d = (v.data ?? {}) as Row;
+  const diagnosis = [d.diagnosis, d.secondaryDx].map(x => t(x, 300)).filter(Boolean).join('; ');
+  const exam = [d.generalExam, d.systemicExam].map(x => t(x, 1500)).filter(Boolean).join('; ');
+  const summary = [d.chiefComplaint ? `Complaint: ${t(d.chiefComplaint, 1000)}` : '', exam ? `Examination: ${exam}` : ''].filter(Boolean).join('\n');
+  const followUp = t(d.followUp, 100);
+  return {
+    ...entry, diagnosis, summary,
+    meds: list(d.drugs, 40).map(m => ({ drug: t(m.drug, 200), dose: t(m.dose, 80), route: t(m.route, 40), frequency: t(m.frequency, 60), duration: t(m.duration, 60), instructions: t(m.instructions, 300) })).filter(m => m.drug),
+    tests: t(d.investigation, 1000), advice: t(d.advice, 1500), followUp: followUp === 'No follow-up' ? '' : followUp,
+    updatedAt: v.updated_at ?? null,
+    addenda: (Array.isArray(v.addenda) ? v.addenda as Row[] : []).map(a => ({ text: t(a.text, 4000), at: t(a.at, 40), by: t(a.by, 120) })),
+  };
+}
+
+/** Referrals with each reply read from the specialist's visit as it is now (a withdrawn visit drops out). */
+async function withLiveReplies(rows: Row[]): Promise<Row[]> {
+  const ids = [...new Set(rows.flatMap(r => (Array.isArray(r.replies) ? r.replies as Row[] : []).map(e => String(e?.visitId ?? '')).filter(Boolean)))];
+  if (!ids.length) return rows;
+  const visits = await sql`SELECT id, patient_id, doctor_id, data, updated_at, addenda, voided_at FROM visits WHERE id = ANY(${ids}::text[])`;
+  const byId = new Map(visits.map(v => [String(v.id), v]));
+  return rows.map(r => {
+    if (!Array.isArray(r.replies) || !r.replies.length) return r;
+    const replies = (r.replies as Row[]).flatMap(e => {
+      const v = e?.visitId ? byId.get(String(e.visitId)) : undefined;
+      // Not on the server yet (saved offline) or not the specialist's own visit: the copy that was sent.
+      if (!v || Number(v.doctor_id) !== Number(r.receiving_doctor_id) || String(v.patient_id) !== String(r.receiving_patient_id ?? '')) return [e];
+      return v.voided_at ? [] : [replyFromVisit(e, v)];
+    });
+    return { ...r, replies, reply: replies.length ? replies[replies.length - 1] : null };
+  });
 }
 
 /** The specialist's reply: what they found and changed, and who follows the patient up next. */
@@ -81,7 +121,7 @@ function toApi(r: Row, userId: number) {
     consent: !!r.consent,
     // The specialist opens what was sent once they accept; before that, only what is there.
     packet: open && packet ? { ...packet, files } : null,
-    sentAlong: packet ? { note: !!packet.note, meds: (packet.meds ?? []).length, vitals: !!packet.vitals, labs: (packet.labs ?? []).length, files: files.length } : null,
+    sentAlong: packet ? { note: !!packet.note, meds: (packet.meds ?? []).length, vitals: !!packet.vitals, labs: (packet.labs ?? []).length, files: files.length, history: !!packet.history } : null,
     reply: r.reply ?? null, repliedAt: r.replied_at ?? null,
     // Each visit the specialist sent back, oldest first (one per consultation).
     replies: Array.isArray(r.replies) ? r.replies : [],
@@ -119,7 +159,7 @@ router.get('/', async (req: Request, res: Response) => {
       LIMIT 100
     `;
 
-    res.json(rows.map(r => toApi(r, userId)));
+    res.json((await withLiveReplies(rows)).map(r => toApi(r, userId)));
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -359,7 +399,32 @@ router.get('/for-patient/:patientId', async (req: Request, res: Response) => {
     WHERE (r.referring_doctor_id = ${userId} AND r.patient_id = ${pid})
        OR (r.receiving_doctor_id = ${userId} AND r.receiving_patient_id = ${pid})
     ORDER BY r.created_at DESC LIMIT 20`;
-  res.json(rows.map(r => toApi(r, userId)));
+  res.json((await withLiveReplies(rows)).map(r => toApi(r, userId)));
+});
+
+// ─── The patient's past visits, for the doctor the patient was referred to ──
+/**
+ * Only when the referring doctor sent them along (with the patient's agreement), only after accepting,
+ * and only visits up to the referral. Read live from the referring record; never the private note.
+ */
+router.get('/:id/history', async (req: Request, res: Response) => {
+  const userId = req.user!.userId;
+  const [r] = await sql`SELECT * FROM referrals WHERE id = ${Number(req.params.id)}`;
+  if (!r || Number(r.receiving_doctor_id) !== userId || r.status !== 'accepted') return res.status(404).json({ error: 'Referral not found' });
+  if (!(r.packet as Row | null)?.history || !r.patient_id) return res.json([]);
+  const visits = await sql`
+    SELECT * FROM visits
+    WHERE patient_id = ${String(r.patient_id)} AND voided_at IS NULL AND (created_at IS NULL OR created_at <= ${r.created_at})
+    ORDER BY date DESC, created_at DESC LIMIT 100`;
+  res.json(visits.map(v => {
+    const { privateNote, ...data } = ((v.data as Row) ?? {}) as Row;
+    void privateNote;
+    return {
+      ...data, id: v.id, patientId: v.patient_id, date: v.date, doctorName: v.doctor_name, doctorId: v.doctor_id,
+      createdAt: v.created_at ?? undefined, updatedAt: v.updated_at ?? undefined,
+      addenda: Array.isArray(v.addenda) ? v.addenda : [],
+    };
+  }));
 });
 
 // ─── Open a document sent with a referral ───────────────────────────────────
@@ -429,7 +494,7 @@ router.get('/:id', async (req: Request, res: Response) => {
         AND (r.referring_doctor_id = ${userId} OR r.receiving_doctor_id = ${userId})
     `;
     if (!rows.length) return res.status(404).json({ error: 'Referral not found' });
-    res.json(toApi(rows[0], userId));
+    res.json(toApi((await withLiveReplies(rows))[0], userId));
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
