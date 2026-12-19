@@ -215,10 +215,45 @@ campaigns.delete('/:id', async (req, res) => {
 });
 
 // ─── Background sending ──────────────────────────────────────────────────────
+// The worker runs only when there is something to send: when a campaign is sent or
+// scheduled, at a scheduled campaign's time, every minute while emails are going out,
+// and after midnight when today's email cap is used up. With nothing waiting it does
+// not touch the database at all, so the database can sleep.
 let busy = false;
+let again = false;
+let timer: ReturnType<typeof setTimeout> | null = null;
+const MAX_WAIT = 20 * 24 * 3_600_000; // longer than setTimeout allows → look again then
+
+async function planNext(): Promise<void> {
+  if (timer) { clearTimeout(timer); timer = null; }
+  const [w] = await sql`
+    SELECT
+      EXISTS (SELECT 1 FROM crm_campaign_recipients r JOIN crm_campaigns c ON c.id = r.campaign_id
+              WHERE r.status = 'queued' AND c.status = 'sending' AND c.channel IN ('email', 'both')) AS emails_waiting,
+      (SELECT COUNT(*)::int FROM crm_campaign_recipients r JOIN crm_campaigns c ON c.id = r.campaign_id
+       WHERE r.status = 'sent' AND c.channel IN ('email', 'both')
+         AND (r.sent_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS sent_today,
+      (SELECT MIN(scheduled_at) FROM crm_campaigns WHERE status = 'scheduled') AS next_at`;
+  const waits: number[] = [];
+  if (w.emails_waiting) {
+    if (CAP() - Number(w.sent_today) > 0) waits.push(60_000);
+    else {
+      // Today's cap is used up: carry on just after midnight, India time.
+      const ist = new Date(Date.now() + 5.5 * 3_600_000);
+      const nextIstMidnight = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + 1) - 5.5 * 3_600_000;
+      waits.push(nextIstMidnight - Date.now() + 60_000);
+    }
+  }
+  if (w.next_at) waits.push(new Date(w.next_at as string).getTime() - Date.now());
+  if (!waits.length) return; // nothing waiting: sleep until a campaign is sent or scheduled
+  const ms = Math.min(Math.max(Math.min(...waits), 1_000), MAX_WAIT);
+  timer = setTimeout(() => { timer = null; void tick(); }, ms);
+}
+
 export async function tick(): Promise<void> {
-  if (busy) return;
+  if (busy) { again = true; return; } // a campaign sent while a round runs is picked up right after it
   busy = true;
+  again = false;
   await refreshCap();
   try {
     // Campaigns whose time has come: in-app notifications go out at once.
@@ -302,6 +337,14 @@ export async function tick(): Promise<void> {
   } catch (e) {
     console.error('[campaign worker]', e);
   } finally { busy = false; }
+  if (again) { void tick(); return; }
+  try { await planNext(); }
+  catch (e) {
+    // Could not read what is waiting (database away): look again in a few minutes.
+    console.error('[campaign worker plan]', e);
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; void tick(); }, 5 * 60_000);
+  }
 }
 /** Early campaign bell messages went out with {first_name} unfilled: fill them in. */
 async function repairUnpersonalisedNotifications() {
@@ -321,8 +364,7 @@ export async function startCampaignWorker() {
   // Anything left half-sent by a restart goes back in the queue.
   await sql`UPDATE crm_campaign_recipients SET status = 'queued' WHERE status = 'sending'`.catch(() => {});
   await repairUnpersonalisedNotifications().catch(e => console.error('[crm] notification repair failed', e));
-  setInterval(() => { void tick(); }, 60_000);
-  void tick();
+  void tick(); // sends anything due, then waits only for what is still to come
 }
 
 // ─── Public tracking: open pixel, click, unsubscribe ─────────────────────────
