@@ -41,3 +41,30 @@ export async function syncConsultTests(v: Record<string, any>): Promise<void> {
     if (!wanted.has(k) && untouched) await sql`DELETE FROM lab_orders WHERE id = ${r.id} AND status = 'ordered'`;
   }
 }
+
+
+// ─── An outside lab's results complete the consultation's own test orders ────
+// A consultation's tests are already orders (vlab-<visit>-<test>). When that
+// consultation is sent to a lab on Vyasa and the lab sends the results back, each
+// result goes into the matching order: the doctor sees one HbA1c, resulted, not an
+// "ordered" HbA1c beside a second one carrying the value.
+
+/** The names a lab's test goes by: its own name, and what the doctor wrote for it. */
+export function testNames(testName: string, items: unknown): string[] {
+  const list = Array.isArray(items) ? (items as Record<string, unknown>[]) : [];
+  const same = (a: unknown) => typeof a === 'string' && slug(a) === slug(testName);
+  return [testName, ...list.filter(i => same(i.labTest) || same(i.name)).map(i => String(i.name ?? ''))];
+}
+
+/** The consultation's order for this test that is still waiting for its result, if there is one. */
+export async function openConsultOrder(visitId: unknown, patientId: unknown, names: string[]): Promise<string | null> {
+  if (!visitId || !patientId) return null;
+  const ids = [...new Set(names.filter(Boolean).map(slug))].map(k => `vlab-${String(visitId)}-${k}`);
+  if (!ids.length) return null;
+  const [row] = await sql`
+    SELECT id FROM lab_orders
+    WHERE id = ANY(${ids}::text[]) AND patient_id = ${String(patientId)} AND status = 'ordered'
+      AND COALESCE(result, '') = '' AND (params IS NULL OR params IN ('null'::jsonb, '[]'::jsonb))
+    ORDER BY array_position(${ids}::text[], id) LIMIT 1`;
+  return row ? String(row.id) : null;
+}

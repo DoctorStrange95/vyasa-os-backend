@@ -19,6 +19,7 @@ import { sendPush } from '../lib/push';
 import { alertClinicTeam } from './clinicPartners';
 import { fileLink, putFile, sniffType, storageReady } from '../lib/storage';
 import { istDateStr } from './appointments';
+import { openConsultOrder, testNames } from '../lib/consultTests';
 import { cleanRows, summary, saveFormat, nextReportNo, nextSampleNo, loadBench, headerOf, benchFor, type LabRow } from '../lib/labBench';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
@@ -2093,14 +2094,23 @@ router.post('/partner/orders/:id/report', requireAuth, handle(async (req, res) =
   // Into the patient's clinic record too: the doctor sees it in the Labs tab
   // and the patient in My records, through the same screens as any lab result.
   if (o.patient_record_id && o.clinic_id) {
-    const tests = (Array.isArray(o.items) ? o.items : []).map((i: Record<string, any>) => i.name).filter(Boolean).join(', ').slice(0, 300) || 'Lab tests';
+    const items = (Array.isArray(o.items) ? o.items : []) as Record<string, any>[];
+    const tests = items.map(i => i.name).filter(Boolean).join(', ').slice(0, 300) || 'Lab tests';
     const now = new Date();
-    await sql`
+    const result = values.length ? values.map((v: { name: string; value: string; unit: string }) => `${v.name} ${v.value}${v.unit ? ' ' + v.unit : ''}`).join('; ').slice(0, 1000) : null;
+    // One test that the consultation had ordered: the report completes that order.
+    const own = items.length === 1 ? await openConsultOrder(o.visit_id, o.patient_record_id, testNames(String(items[0].labTest || items[0].name || ''), items)) : null;
+    const [filled] = own ? await sql`
+      UPDATE lab_orders SET status = 'resulted', result_time = ${now.toISOString()}, report_data_url = ${dataUrl}, lab_name = ${o.partner_name ?? null},
+        report_date = ${now.toISOString().slice(0, 10)}, notes = ${`Report uploaded by ${o.partner_name ?? 'the lab'} through Vyasa`},
+        params = ${valuesJson}::jsonb, result = ${result}
+      WHERE id = ${own} AND status = 'ordered' RETURNING id` : [];
+    if (!filled) await sql`
       INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, report_data_url, lab_name, report_date, notes, params, result)
       VALUES (${`lab-${o.id}`}, ${o.patient_record_id}, ${o.clinic_id}, ${o.doctor_id ?? null}, ${tests}, ${o.doctor_name ?? null},
               ${new Date(o.created_at).toISOString()}, 'resulted', ${now.toISOString()}, ${dataUrl}, ${o.partner_name ?? null},
               ${now.toISOString().slice(0, 10)}, ${`Report uploaded by ${o.partner_name ?? 'the lab'} through Vyasa`},
-              ${valuesJson}::jsonb, ${values.length ? values.map((v: { name: string; value: string; unit: string }) => `${v.name} ${v.value}${v.unit ? ' ' + v.unit : ''}`).join('; ').slice(0, 1000) : null})
+              ${valuesJson}::jsonb, ${result})
       ON CONFLICT (id) DO UPDATE SET report_data_url = EXCLUDED.report_data_url, result_time = EXCLUDED.result_time,
         report_date = EXCLUDED.report_date, status = 'resulted', params = COALESCE(EXCLUDED.params, lab_orders.params),
         result = COALESCE(EXCLUDED.result, lab_orders.result)`;
@@ -2171,6 +2181,17 @@ router.post('/partner/orders/:id/release', requireAuth, handle(async (req, res) 
     for (const [i, t] of tests.entries()) {
       const vals = t.values.filter(v => v.value);
       if (!vals.length) continue;
+      // The consultation's own order for this test, when it is still waiting, takes the result.
+      const own = await openConsultOrder(o.visit_id, o.patient_record_id, testNames(t.testName, o.items));
+      if (own) {
+        const [filled] = await sql`
+          UPDATE lab_orders SET status = 'resulted', test_name = ${t.testName}, result_time = ${now}, lab_name = ${header.name}, report_date = ${istDateStr(0)},
+            notes = ${t.notes || null}, params = ${JSON.stringify(vals)}::jsonb, result = ${summary(vals) || null}, sample_id = ${o.sample_id ?? null},
+            collected_at = ${o.collected_at ? new Date(o.collected_at).toISOString() : null}, released_at = ${now}, released_by = ${by},
+            report_no = ${reportNo}, bench_key = ${key}
+          WHERE id = ${own} AND status = 'ordered' RETURNING id`;
+        if (filled) continue;
+      }
       await sql`
         INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, ordered_by, ordered_at, status, result_time, lab_name, report_date,
                                 notes, params, result, sample_id, collected_at, released_at, released_by, report_no, bench_key)
