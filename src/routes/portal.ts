@@ -861,6 +861,8 @@ router.post('/bookings', requireAuth, handle(async (req, res) => {
   const slug = str(b.doctorSlug, 120);
   const date = str(b.date, 10), time = str(b.time, 5);
   const reason = str(b.reason, 300);
+  // The doctor sees the problem on the booking, in the OPD and as the consultation's chief complaint.
+  if (!reason) fail('Write the problem in a few words — the doctor sees it before the visit');
   // At the clinic, or a phone / video call at that time (only what the doctor takes).
   const consultType = b.consultationType === 'phone' ? 'phone' : b.consultationType === 'video' ? 'video' : 'offline';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) fail('Choose a date and time');
@@ -1296,7 +1298,7 @@ async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) 
     void sendPush(d.doctor_id, { title: 'A patient near you needs a doctor', body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}`, urgent: true });
     if (!d.email) continue;
     const area = d.km != null ? `about ${d.km < 1 ? '<1' : Math.round(d.km)} km from ${d.clinic_name}` : (city || pincode);
-    const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who });
+    const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who, mode: row.mode as string });
     sendMail(d.email, m.subject, m.html);
   }
 }

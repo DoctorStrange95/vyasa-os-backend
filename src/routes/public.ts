@@ -331,6 +331,10 @@ export async function bookWithDoctor(slug: string, b: Record<string, any>, via?:
   if (!preferred_date || !preferred_time) {
     return { status: 400, body: { error: 'Please select an appointment date and time' } };
   }
+  // The patient's own booking always says what the problem is (a pharmacy / lab booking for them may not know).
+  if (!via && !String(reason ?? '').trim()) {
+    return { status: 400, body: { error: 'Write the problem in a few words — the doctor sees it before the visit' } };
+  }
 
   try {
     const doctors = await sql`
