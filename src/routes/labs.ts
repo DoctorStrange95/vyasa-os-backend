@@ -2,6 +2,9 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { alertWard } from '../lib/wardAlerts';
+import { slug, untouched } from '../lib/consultTests';
+import { splitTests } from '../lib/partnerMatch';
+import { applyEdit, editBlock, findVisit } from './visits';
 
 const router = Router();
 router.use(requireAuth);
@@ -52,6 +55,12 @@ router.post('/', async (req: Request, res: Response) => {
   const { id, patientId, testName, panel, orderedBy, orderedAt, status, urgency } = req.body as Record<string, string>;
 
   if (!id || !patientId || !testName) return res.status(400).json({ error: 'id, patientId, testName required' });
+  // A consultation's tests (vlab-<visit>-<test>) come and go with its Investigations box only. A device
+  // sending one the consultation no longer has (an old copy) must not bring it back.
+  if (String(id).startsWith('vlab-')) {
+    const [have] = await sql`SELECT 1 AS x FROM lab_orders WHERE id = ${id}`;
+    if (!have) return res.json({ ok: true, created: false, removed: true });
+  }
 
   const [row] = await sql`
     INSERT INTO lab_orders (id, patient_id, clinic_id, doctor_id, test_name, panel, ordered_by, ordered_at, status, urgency)
@@ -64,6 +73,43 @@ router.post('/', async (req: Request, res: Response) => {
     void alertWard('lab', patientId, `${testName}${urgency && urgency !== 'routine' ? ` (${urgency})` : ''}`, orderedBy ?? req.user!.name);
   }
   res.json({ ok: true, created: !!row });
+});
+
+// ─── Remove a test ordered by mistake ────────────────────────────────────────
+// Only one nobody has started: no sample, not sent to a lab, no result or report.
+// A consultation's test also leaves that consultation's Investigations (the
+// previous text is kept in its history), so it is not ordered again. A
+// consultation that can no longer be edited keeps its text; the test is marked
+// removed instead.
+router.delete('/:id', async (req: Request, res: Response) => {
+  if (req.user!.role === 'labtech') return res.status(403).json({ error: LAB_WORKSPACE });
+  const { userId, clinicId, name } = req.user!;
+  const id = String(req.params.id);
+  const [o] = await sql`
+    SELECT * FROM lab_orders WHERE id = ${id}
+      AND (clinic_id IN (SELECT visible_clinics(${userId}::int)) OR clinic_id = ${clinicId} OR doctor_id = ${userId})`;
+  if (!o) return res.status(404).json({ error: 'This test is not on your list any more' });
+  if (!untouched(o) || o.released_at || o.collected_at || (o.report_data_url ?? '') !== '') {
+    return res.status(409).json({ error: 'This test has already been started (sample, lab or result), so it cannot be removed.' });
+  }
+  let visitId: string | null = null, investigation: string | undefined;
+  if (id.startsWith('vlab-') && o.visit_id) {
+    const v = await findVisit(String(o.visit_id), userId, clinicId);
+    if (v) {
+      visitId = String(v.id);
+      const data = (v.data as Record<string, unknown>) ?? {};
+      const k = id.slice(`vlab-${v.id}-`.length);
+      if (!editBlock(v, userId, name)) {
+        investigation = splitTests(String(data.investigation ?? '')).filter(t => slug(t) !== k).join(', ');
+        await applyEdit(v, { ...data, investigation });
+      } else {
+        const removed = [...new Set([...(Array.isArray(data.removedTests) ? (data.removedTests as unknown[]).map(String) : []), k])];
+        await sql`UPDATE visits SET data = COALESCE(data, '{}'::jsonb) || ${JSON.stringify({ removedTests: removed })}::jsonb WHERE id = ${v.id}`;
+      }
+    }
+  }
+  await sql`DELETE FROM lab_orders WHERE id = ${id} AND status = 'ordered'`;
+  res.json({ ok: true, visitId, investigation });
 });
 
 // ─── Get all lab orders for the clinic (doctor + their staff portals) ────────

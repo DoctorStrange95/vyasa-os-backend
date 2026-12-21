@@ -9,14 +9,35 @@ import { alertWard } from './wardAlerts';
 // Editing the consultation adds new tests and drops ones taken out — but never
 // a test the lab has already started or a doctor has filled in.
 
-const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'test';
+export const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'test';
+
+/** A value typed into any of the test's parameters (an empty list or blank values is not a result). */
+function hasValues(params: unknown): boolean {
+  let list = params;
+  if (typeof params === 'string') { try { list = JSON.parse(params); } catch { return params.trim() !== ''; } }
+  if (list == null) return false;
+  if (!Array.isArray(list)) return typeof list === 'object' && Object.keys(list as object).length > 0;
+  return list.some(p => String((p as { value?: unknown })?.value ?? '').trim() !== '');
+}
+
+/** Nobody has started this test: not collected, not sent to a lab, no result typed. */
+export function untouched(r: Record<string, any>): boolean {
+  return r.status === 'ordered' && !r.sent_at && !String(r.result ?? '').trim() && !hasValues(r.params);
+}
 
 export async function syncConsultTests(v: Record<string, any>): Promise<void> {
   const visitId = String(v.id);
   const data = (v.data ?? {}) as Record<string, unknown>;
   const tests = v.voided_at ? [] : splitTests(String(data.investigation ?? ''));
-  const wanted = new Map(tests.map(t => [slug(t), t]));
-  const rows = await sql`SELECT id, test_name, status, sent_at, result, params FROM lab_orders WHERE visit_id = ${visitId}`;
+  // Removed with the Remove button from a consultation that can no longer be edited (its text stays as written).
+  const removed = new Set(Array.isArray(data.removedTests) ? (data.removedTests as unknown[]).map(String) : []);
+  const wanted = new Map(tests.map(t => [slug(t), t] as const).filter(([k]) => !removed.has(k)));
+  // Also a test of this consultation that lost its link to it (re-uploaded from a device before this was fixed).
+  const rows = await sql`
+    SELECT id, test_name, status, sent_at, result, params, visit_id FROM lab_orders
+    WHERE visit_id = ${visitId} OR (visit_id IS NULL AND id LIKE ${`vlab-${visitId}-%`})`;
+  const orphans = rows.filter(r => !r.visit_id).map(r => String(r.id));
+  if (orphans.length) await sql`UPDATE lab_orders SET visit_id = ${visitId} WHERE id = ANY(${orphans}::text[]) AND visit_id IS NULL`;
   const have = new Map(rows.map(r => [String(r.id), r]));
   // Results the doctor already typed for a test of this consultation (older app: visit-lab-<visit>-<n>).
   const typed = new Set((await sql`SELECT test_name FROM lab_orders WHERE id LIKE ${`visit-lab-${visitId}-%`}`).map(r => slug(String(r.test_name))));
@@ -37,9 +58,30 @@ export async function syncConsultTests(v: Record<string, any>): Promise<void> {
   if (added.length) void alertWard('lab', String(v.patient_id), added.join(', '), String(v.doctor_name ?? ''), 'New tests from the ward round');
   for (const r of rows) {
     const k = String(r.id).slice(`vlab-${visitId}-`.length);
-    const untouched = r.status === 'ordered' && !r.sent_at && !r.result && !r.params;
-    if (!wanted.has(k) && untouched) await sql`DELETE FROM lab_orders WHERE id = ${r.id} AND status = 'ordered'`;
+    if (!wanted.has(k) && untouched(r)) await sql`DELETE FROM lab_orders WHERE id = ${r.id} AND status = 'ordered'`;
   }
+}
+
+/**
+ * Once at start-up: tests taken out of a consultation that are still listed —
+ * an edit before this fix could leave one behind (a device uploaded it again,
+ * without its consultation). Each consultation's tests are synced again; a test
+ * someone has started is never removed. Returns how many were tidied.
+ */
+export async function tidyConsultTests(): Promise<number> {
+  const stray = await sql`
+    SELECT DISTINCT v.* FROM lab_orders o
+    JOIN visits v ON v.id = o.visit_id OR (o.visit_id IS NULL AND o.id LIKE 'vlab-' || v.id || '-%')
+    WHERE o.id LIKE 'vlab-%' AND o.status = 'ordered' AND o.sent_at IS NULL AND COALESCE(o.result, '') = ''
+      AND (o.visit_id IS NULL OR v.voided_at IS NOT NULL OR position(lower(split_part(o.id, '-', -1)) in lower(COALESCE(v.data->>'investigation', ''))) = 0)`;
+  let n = 0;
+  for (const v of stray) {
+    const before = await sql`SELECT COUNT(*)::int AS c FROM lab_orders WHERE visit_id = ${v.id} OR (visit_id IS NULL AND id LIKE ${`vlab-${v.id}-%`})`;
+    await syncConsultTests(v);
+    const after = await sql`SELECT COUNT(*)::int AS c FROM lab_orders WHERE visit_id = ${v.id}`;
+    n += Math.max(0, Number(before[0].c) - Number(after[0].c));
+  }
+  return n;
 }
 
 

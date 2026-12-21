@@ -925,6 +925,11 @@ async function start() {
     const n = await backfillMissingMrns();
     if (n) console.log(`🪪 Gave ${n} patient(s) without an MRN one`);
   } catch (e) { console.error('MRN backfill failed', e); }
+  try {
+    const { tidyConsultTests } = await import('./lib/consultTests');
+    const t = await tidyConsultTests();
+    if (t) console.log(`🧪 Removed ${t} test(s) taken out of their consultation`);
+  } catch (e) { console.error('Consultation tests tidy failed', e); }
 
   // Ensure superadmin exists — credentials MUST come from env vars, never hardcoded
   const saEmail = process.env.SUPERADMIN_EMAIL;

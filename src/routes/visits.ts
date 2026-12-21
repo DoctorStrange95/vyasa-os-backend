@@ -33,7 +33,7 @@ function editMeta(v: VisitRow) {
 }
 
 /** null when this user may edit the visit now, otherwise the reason. */
-function editBlock(v: VisitRow, userId: number, userName: string): string | null {
+export function editBlock(v: VisitRow, userId: number, userName: string): string | null {
   const author = v.doctor_id != null ? v.doctor_id === userId : v.doctor_name === userName;
   if (!author) return 'Only the doctor who wrote this consultation can edit it. Add an addendum instead.';
   const created = new Date(v.created_at ?? v.date).getTime();
@@ -43,7 +43,7 @@ function editBlock(v: VisitRow, userId: number, userName: string): string | null
   return null;
 }
 
-async function findVisit(id: string, userId: number, clinicId: string): Promise<VisitRow | undefined> {
+export async function findVisit(id: string, userId: number, clinicId: string): Promise<VisitRow | undefined> {
   const [v] = await sql`
     SELECT * FROM visits
     WHERE id = ${id}
@@ -53,7 +53,7 @@ async function findVisit(id: string, userId: number, clinicId: string): Promise<
 }
 
 /** Saves an edit, keeping the previous version. The visit keeps its original date. */
-async function applyEdit(v: VisitRow, data: Record<string, unknown>) {
+export async function applyEdit(v: VisitRow, data: Record<string, unknown>) {
   const prev = (v.data as Record<string, unknown>) ?? {};
   const changed = JSON.stringify(prev) !== JSON.stringify(data);
   const history = Array.isArray(v.history) ? v.history : [];
