@@ -1697,6 +1697,53 @@ export async function runMigrations() {
           ORDER BY pl.patient_id, pl.created_at ASC) x
     WHERE p.id = x.patient_id AND p.health_id IS DISTINCT FROM x.health_id`;
   await sql`CREATE INDEX IF NOT EXISTS idx_patients_health_id ON patients(health_id)`;
+  // A referral's two records (the referring doctor's and the specialist's) are one person. When
+  // either reaches a patient's account, the other goes to the same family member, so the
+  // specialist's consultation shows in the patient's app whichever record they joined through
+  // (MRN card, prescription link, booking, Health ID), and whenever they joined. A record that
+  // already belongs to someone else's Health ID is left alone. When the patient moves a record to
+  // another family member ("Whose record is this?"), its referral records go with it.
+  await sql`
+    CREATE OR REPLACE FUNCTION link_referral_records() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.profile_id IS NULL THEN RETURN NULL; END IF;
+      IF TG_OP = 'INSERT' THEN
+        INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id)
+        SELECT DISTINCT NEW.account_id, p.id, NEW.profile_id, p.clinic_id
+        FROM referrals r
+        JOIN patients p ON p.id = CASE WHEN r.patient_id = NEW.patient_id THEN r.receiving_patient_id ELSE r.patient_id END
+        WHERE r.status = 'accepted'
+          AND (r.patient_id = NEW.patient_id OR r.receiving_patient_id = NEW.patient_id)
+          AND p.id <> NEW.patient_id AND p.deleted_at IS NULL
+          AND (p.health_id IS NULL OR p.health_id = (SELECT pp.health_id FROM patient_profiles pp WHERE pp.id = NEW.profile_id))
+        ON CONFLICT DO NOTHING;
+      ELSIF OLD.profile_id IS DISTINCT FROM NEW.profile_id THEN
+        UPDATE patient_links pl SET profile_id = NEW.profile_id
+        WHERE pl.account_id = NEW.account_id AND pl.profile_id IS NOT DISTINCT FROM OLD.profile_id AND NOT pl.moved_by_hand
+          AND pl.patient_id IN (
+            SELECT CASE WHEN r.patient_id = NEW.patient_id THEN r.receiving_patient_id ELSE r.patient_id END
+            FROM referrals r
+            WHERE r.status = 'accepted' AND (r.patient_id = NEW.patient_id OR r.receiving_patient_id = NEW.patient_id));
+      END IF;
+      RETURN NULL;
+    END $$`;
+  await sql`DROP TRIGGER IF EXISTS trg_patient_links_referrals ON patient_links`;
+  await sql`
+    CREATE TRIGGER trg_patient_links_referrals AFTER INSERT OR UPDATE OF profile_id ON patient_links
+    FOR EACH ROW EXECUTE FUNCTION link_referral_records()`;
+  // Referred patients who joined before this: their specialists' records join them now (the
+  // trigger above carries it along a chain of referrals).
+  await sql`
+    INSERT INTO patient_links (account_id, patient_id, profile_id, clinic_id)
+    SELECT DISTINCT ON (pl.account_id, p.id) pl.account_id, p.id, pl.profile_id, p.clinic_id
+    FROM patient_links pl
+    JOIN referrals r ON r.status = 'accepted' AND (r.patient_id = pl.patient_id OR r.receiving_patient_id = pl.patient_id)
+    JOIN patients p ON p.id = CASE WHEN r.patient_id = pl.patient_id THEN r.receiving_patient_id ELSE r.patient_id END
+    LEFT JOIN patient_profiles pp ON pp.id = pl.profile_id
+    WHERE pl.profile_id IS NOT NULL AND p.id <> pl.patient_id AND p.deleted_at IS NULL
+      AND (p.health_id IS NULL OR p.health_id = pp.health_id)
+    ORDER BY pl.account_id, p.id, pl.created_at ASC
+    ON CONFLICT DO NOTHING`;
   // The patient's health card: what they want on it (conditions, someone to call), and the QR.
   // The QR opens an emergency page (only what the card shows, plus current medicines if they
   // allow) — never the records. A new QR (new card_token) makes an old printed card stop working.
