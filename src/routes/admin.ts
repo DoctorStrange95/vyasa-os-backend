@@ -8,6 +8,7 @@ import { sendMail, approvalEmail, partnerApprovedEmail, serviceNearYouEmail, cli
 import { creditApproval } from '../lib/referrals';
 import { tellClinicDecision } from './clinicPartners';
 import { tellLinkedDoctors } from './doctorPartners';
+import { partnerNotReady } from '../lib/partnerReady';
 
 const router = Router();
 
@@ -60,6 +61,10 @@ router.post('/users/:id/approve', async (req: Request, res: Response) => {
     SELECT name, email, role, profile_slug, approval_status FROM users WHERE id = ${userId}
   `;
   if (!existing) { res.status(404).json({ error: 'User not found' }); return; }
+  if (['pharmacy', 'lab'].includes(existing.role as string)) {
+    const gap = await partnerNotReady(userId);
+    if (gap) { res.status(400).json({ error: gap }); return; }
+  }
 
   // Generate profile_slug now if the doctor doesn't have one yet
   if (!existing.profile_slug && ['clinic_admin', 'doctor'].includes(existing.role as string)) {

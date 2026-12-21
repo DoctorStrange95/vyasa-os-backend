@@ -77,7 +77,7 @@ router.post('/', async (req: Request, res: Response) => {
         licenceNo: req.body?.licenceNo, nablNo: req.body?.nablNo, gstin: req.body?.gstin,
         address: c.address, city: c.city, state: c.state, pincode: c.pincode, lat: c.lat, lng: c.lng,
         hours: req.body?.hours, homeService: req.body?.homeService === true, radiusKm: req.body?.radiusKm,
-      });
+      }, { pinOptional: true });
     } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Check the details' }); return; }
     // A licence is required for both, so the super admin can verify it.
     if (kind === 'pharmacy' && !partner.licence_no) { res.status(400).json({ error: 'Enter the drug licence number' }); return; }

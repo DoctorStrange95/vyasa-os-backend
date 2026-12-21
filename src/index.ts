@@ -657,6 +657,12 @@ app.post('/admin/users/:id/approve', requireSuperAdmin, async (req, res) => {
   const userId = Number(req.params.id);
 
   try {
+    const [who] = await sql`SELECT role FROM users WHERE id = ${userId}`;
+    if (who && ['pharmacy', 'lab'].includes(who.role as string)) {
+      const { partnerNotReady } = await import('./lib/partnerReady');
+      const gap = await partnerNotReady(userId);
+      if (gap) { res.status(400).json({ error: gap }); return; }
+    }
     const { approvalEmailWithTime, sendMail } = await import('./lib/mailer');
     const now = new Date();
 

@@ -184,7 +184,8 @@ function cleanProfile(b: Record<string, unknown>, partial = false) {
   return out;
 }
 
-export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown>) {
+/** A pharmacy / lab's details. The map pin is required, except for a clinic's own shop (it uses the clinic's address). */
+export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown>, opts: { pinOptional?: boolean } = {}) {
   const name = str(b.name, 160);
   if (name.length < 2) fail(`Enter the ${kind === 'lab' ? 'lab' : 'pharmacy'} name`);
   const contactName = str(b.contactName, 120);
@@ -204,6 +205,7 @@ export function cleanPartner(kind: 'pharmacy' | 'lab', b: Record<string, unknown
   const lat = b.lat === null || b.lat === undefined || b.lat === '' ? null : Number(b.lat);
   const lng = b.lng === null || b.lng === undefined || b.lng === '' ? null : Number(b.lng);
   const hasPin = lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  if (!hasPin && !opts.pinOptional) fail(`Set the ${kind === 'lab' ? 'lab' : 'shop'}'s location — tap "Use my current location" while you are there`);
   const radius = b.radiusKm === undefined || b.radiusKm === '' || b.radiusKm === null ? null : Number(b.radiusKm);
   const tests = kind === 'lab' && Array.isArray(b.tests)
     ? b.tests.slice(0, 500).map((t: any, i: number) => ({
@@ -240,6 +242,8 @@ function partnerToApi(p: Record<string, any>) {
     gstin: p.gstin ?? '', address: p.address ?? '', city: p.city ?? '', state: p.state ?? '', pincode: p.pincode ?? '',
     lat: p.lat ?? null, lng: p.lng ?? null, hours: p.hours ?? '', homeService: !!p.home_service,
     radiusKm: p.radius_km === null || p.radius_km === undefined ? null : Number(p.radius_km), tests: p.tests ?? [],
+    // A clinic's own pharmacy / lab: uses the clinic's address (no map pin asked).
+    inClinic: !!p.clinic_id,
   };
 }
 
@@ -824,7 +828,8 @@ router.delete('/profiles/:id', requireAuth, handle(async (req, res) => {
 router.patch('/partner', requireAuth, handle(async (req, res) => {
   const { userId, role } = req.user!;
   if (role !== 'pharmacy' && role !== 'lab') { res.status(403).json({ error: 'Only for pharmacy and lab accounts' }); return; }
-  const p = cleanPartner(role, req.body ?? {});
+  const [own] = await sql`SELECT clinic_id FROM partners WHERE user_id = ${userId}`;
+  const p = cleanPartner(role, req.body ?? {}, { pinOptional: !!own?.clinic_id });
   const [row] = await sql`
     UPDATE partners SET name = ${p.name}, contact_name = ${p.contact_name}, licence_no = ${p.licence_no}, nabl_no = ${p.nabl_no},
       gstin = ${p.gstin}, phone = ${p.phone}, address = ${p.address}, city = ${p.city}, state = ${p.state}, pincode = ${p.pincode},
