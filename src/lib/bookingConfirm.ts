@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto';
 import sql from '../db';
-import { linkBookingPatient } from './portalLink';
+import { linkBookingPatient, registeredRecord } from './portalLink';
 
 /**
  * What happens when a booking is confirmed — by the doctor or their staff in
@@ -44,7 +44,13 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
     // Booked from a patient account: tie it to the clinic's record for that
     // person (created with an MRN on first visit), so the queue, the
     // prescription and the patient's own app all point at one record.
-    const recordId = await linkBookingPatient(booking, aptClinicId).catch(e => { console.error('[booking→patient link]', e); return null; });
+    const linked = await linkBookingPatient(booking, aptClinicId).catch(e => { console.error('[booking→patient link]', e); return null; });
+    // Booked without an account (the public page, or the front desk for someone): the clinic's
+    // own record of this person if it has one (same mobile and name), so the booking, its
+    // complaint and the consultation sit with their history instead of a second record.
+    const recordId = linked ?? (booking.account_id ? null
+      : await registeredRecord(aptClinicId, String(booking.patient_name ?? ''), (booking.patient_phone as string | null) ?? null, true)
+          .catch(e => { console.error('[booking→registered record]', e); return null; }));
     // Phone / video: the doctor's tele-consult fee (else their usual fee), asked for after the call.
     let fee = 0;
     if (consultType === 'phone' || consultType === 'video') {

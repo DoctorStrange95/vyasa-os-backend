@@ -21,6 +21,7 @@ import { fileLink, putFile, sniffType, storageReady } from '../lib/storage';
 import { istDateStr } from './appointments';
 import { openConsultOrder, testNames } from '../lib/consultTests';
 import { cleanRows, summary, saveFormat, nextReportNo, nextSampleNo, loadBench, headerOf, benchFor, type LabRow } from '../lib/labBench';
+import { sameName } from '../lib/names';
 
 // Accounts for patients, pharmacies and labs: sign-up with an emailed code,
 // password reset (for every account), patient family profiles and the
@@ -30,15 +31,6 @@ const router = Router();
 const KINDS = ['patient', 'pharmacy', 'lab'] as const;
 type Kind = (typeof KINDS)[number];
 const RELATIONS = ['self', 'spouse', 'child', 'parent', 'sibling', 'other'];
-/** Same person? "Smt. Sita Devi" = "sita devi"; "Sita" = "Sita Devi". Different first names are different people. */
-function sameName(a: string, b: string): boolean {
-  const toks = (x: string) => x.toLowerCase().replace(/\b(mr|mrs|ms|miss|smt|shri|sri|dr|master|baby|late)\b\.?/g, ' ').replace(/[^a-z\u0900-\u0DFF ]+/g, ' ').split(/\s+/).filter(Boolean);
-  const x = toks(a), y = toks(b);
-  if (!x.length || !y.length || x[0] !== y[0]) return false;
-  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
-  return short.every(t => long.includes(t));
-}
-
 /**
  * Clearly two different people: both names known and the first names differ.
  * "Ravi Das" / "R. Das" / "Ravindra Das" are NOT clearly different (an initial or a
