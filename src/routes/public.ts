@@ -7,6 +7,7 @@ import sql from '../db';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
 import { photoUrl } from '../lib/doctorPhoto';
 import { shrinkPhoto } from '../lib/shrinkPhoto';
+import { cityOf, categoryOf } from '../lib/places';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 
@@ -96,6 +97,7 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
              u.education, u.services, u.awards,
              u.advance_payment, u.advance_amount, u.payment_qr_url, u.upi_id, u.remote_phone, u.remote_video,
              p.doctor_name, p.email, p.timings,
+             COALESCE(NULLIF(u.city, ''), o.city) AS dir_city,
              -- A doctor in a clinic is listed with the clinic's own details.
              -- The clinic they work at, shown openly: organisation, else the clinic they belong to (once it is set up), else their pad.
              COALESCE(NULLIF(o.name, ''), CASE WHEN cl.owner_id IS DISTINCT FROM u.id OR COALESCE(cl.address, '') <> '' THEN NULLIF(cl.name, '') END, p.clinic_name) AS clinic_name,
@@ -160,6 +162,9 @@ router.get('/doctor/:slug', async (req: Request, res: Response) => {
       clinicPhone: r.phone || '',
       clinicEmail: r.email || '',
       timings: r.timings || '',
+      // The www.vyasaa.com pages this doctor is listed on ("Doctors in Burdwan", "General Physicians").
+      cityPage: cityOf(r.dir_city),
+      specialtyPage: (() => { const c = categoryOf(r.specialty); return c && { slug: c.slug, name: c.plural }; })(),
       // All clinics
       clinics: clinics.map(c => ({
         id: c.id,
@@ -713,6 +718,97 @@ router.get('/doctors', async (req: Request, res: Response) => {
         specialties: specialties.map(r => r.specialty as string),
       },
     });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── GET /public/directory — everything the www.vyasaa.com city / specialty pages show ─
+// Public doctors, and pharmacies and labs that are verified and have their shop
+// details in, with cities and specialties already grouped (lib/places). One
+// small answer, kept for a few minutes, so the pages stay fast.
+let directoryCache: { at: number; body: unknown } | null = null;
+router.get('/directory', async (req: Request, res: Response) => {
+  try {
+    if (!directoryCache || Date.now() - directoryCache.at > 5 * 60_000) {
+      const docs = await sql`
+        SELECT u.id, u.name, u.specialty, u.degrees, u.profile_slug, u.years_experience, u.consultation_fee, u.tele_fee,
+               u.accepting_patients, u.remote_phone, u.remote_video, u.languages, u.is_featured,
+               CASE WHEN u.profile_photo_url LIKE 'data:%' THEN 'data:' ELSE u.profile_photo_url END AS profile_photo_url,
+               CASE WHEN u.profile_photo_url LIKE 'data:%' THEN left(md5(u.profile_photo_url), 10) END AS photo_v,
+               COALESCE(NULLIF(u.city, ''), o.city) AS city, COALESCE(NULLIF(u.state, ''), o.state) AS state,
+               p.doctor_name,
+               COALESCE(NULLIF(o.name, ''), CASE WHEN cl.owner_id IS DISTINCT FROM u.id OR COALESCE(cl.address, '') <> '' THEN NULLIF(cl.name, '') END, p.clinic_name) AS clinic_name,
+               (COALESCE(u.reg_number, u.license_number, p.reg_number) IS NOT NULL AND COALESCE(u.reg_number, u.license_number, p.reg_number) != '') AS reg_checked,
+               EXISTS (SELECT 1 FROM clinics c2 WHERE c2.id IN (SELECT doctor_clinics(u.id)) AND c2.public_enabled IS NOT false) AS has_clinic,
+               -- The fee their own page shows: their clinic's, when the profile has none.
+               (SELECT c2.fee FROM clinics c2 WHERE c2.id IN (SELECT doctor_clinics(u.id)) AND c2.public_enabled IS NOT false AND c2.fee IS NOT NULL
+                ORDER BY c2.created_at ASC LIMIT 1) AS clinic_fee,
+               EXISTS (SELECT 1 FROM clinics c2, jsonb_array_elements(c2.schedule) d
+                       WHERE c2.id IN (SELECT doctor_clinics(u.id)) AND (d->>'open')::boolean) AS has_schedule
+        FROM users u
+        LEFT JOIN pad_settings p ON p.user_id = u.id
+        LEFT JOIN organizations o ON o.id = u.org_id
+        LEFT JOIN clinics cl ON cl.id = u.clinic_id
+        WHERE u.public_profile_enabled = true AND u.approval_status = 'approved'
+          AND u.profile_slug IS NOT NULL AND u.profile_slug != '' AND u.show_in_directory IS NOT false
+        ORDER BY u.is_featured DESC NULLS LAST, (u.profile_photo_url IS NOT NULL AND u.profile_photo_url != '') DESC, u.created_at ASC`;
+      // Same rule as patients' "near me" lists: verified, taking patient orders, shop details in.
+      const shops = await sql`
+        SELECT p.user_id, p.kind, p.name, p.address, p.city, p.state, p.pincode, p.lat, p.lng, p.hours, p.home_service, p.tests
+        FROM partners p JOIN users u ON u.id = p.user_id
+        WHERE u.role = p.kind AND u.approval_status = 'approved'
+          AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
+          AND LENGTH(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g')) >= 10
+          AND LENGTH(TRIM(COALESCE(p.address, ''))) >= 5 AND COALESCE(p.pincode, '') ~ '^[0-9]{6}$'
+        ORDER BY p.created_at ASC`;
+      directoryCache = {
+        at: Date.now(),
+        body: {
+          doctors: docs.map(r => {
+            const remote = r.accepting_patients !== false && r.has_clinic === true;
+            return {
+              slug: r.profile_slug,
+              name: String(r.doctor_name || r.name || '').replace(/^\s*(dr\.\s*|dr\s+)+/i, '').trim(),
+              degrees: r.degrees || '',
+              specialty: r.specialty || '',
+              category: categoryOf(r.specialty),
+              city: cityOf(r.city),
+              state: r.state || '',
+              clinicName: r.clinic_name || '',
+              photo: photoUrl(req, r),
+              years: Number(r.years_experience) || 0,
+              fee: r.consultation_fee != null ? Number(r.consultation_fee) : r.clinic_fee != null ? Number(r.clinic_fee) : null,
+              teleFee: r.tele_fee != null ? Number(r.tele_fee) : null,
+              languages: r.languages || '',
+              regChecked: r.reg_checked === true,
+              accepting: r.accepting_patients !== false,
+              bookingOpen: r.accepting_patients !== false && r.has_schedule === true,
+              phone: remote && r.remote_phone !== false,
+              video: remote && r.remote_video !== false,
+            };
+          }),
+          partners: shops.map(p => ({
+            kind: p.kind,
+            name: p.name,
+            address: p.address || '',
+            city: cityOf(p.city),
+            state: p.state || '',
+            pincode: p.pincode || '',
+            lat: p.lat != null ? Number(p.lat) : null,
+            lng: p.lng != null ? Number(p.lng) : null,
+            hours: p.hours || '',
+            homeService: p.home_service === true,
+            // A lab's own price list, as patients see it when booking.
+            tests: (Array.isArray(p.tests) ? p.tests as { name?: string; price?: number }[] : [])
+              .filter(t => t && t.name).slice(0, 8).map(t => ({ name: String(t.name), price: Number(t.price) || null })),
+          })),
+          at: new Date().toISOString(),
+        },
+      };
+    }
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json(directoryCache.body);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
