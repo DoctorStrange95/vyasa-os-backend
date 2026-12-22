@@ -6,6 +6,7 @@ import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
 import { photoUrl } from '../lib/doctorPhoto';
+import { shrinkPhoto } from '../lib/shrinkPhoto';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 
@@ -71,7 +72,8 @@ router.get('/doctor-photo/:id', async (req: Request, res: Response) => {
       WHERE id = ${id} AND approval_status = 'approved' AND public_profile_enabled = true`;
     const m = /^data:(image\/(?:png|jpe?g|webp|gif));base64,(.+)$/s.exec((row?.profile_photo_url as string | undefined) ?? '');
     if (!m) { res.status(404).end(); return; }
-    hit = { type: m[1], body: Buffer.from(m[2], 'base64') };
+    // Photos saved before the app shrank them are full phone photos; send a card-sized copy.
+    hit = shrinkPhoto({ type: m[1], body: Buffer.from(m[2], 'base64') });
     if (photoCache.size >= 100) photoCache.delete(photoCache.keys().next().value as string);
     photoCache.set(key, hit);
   }

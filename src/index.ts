@@ -66,6 +66,7 @@ import ipdCareRouter from './routes/ipdCare';
 import wardSuppliesRouter from './routes/wardSupplies';
 import { moveOldVisitFiles } from './lib/visitFiles';
 import { tidyOldMedicines } from './lib/rxCourse';
+import { shrinkPhotoDataUrl } from './lib/shrinkPhoto';
 
 const app = express();
 const server = http.createServer(app);
@@ -463,7 +464,7 @@ app.patch('/auth/me/public-profile', requireAuth, async (req, res) => {
         gbp_url                = COALESCE(${(gbp_url        ?? null) as string | null}::text,    gbp_url),
         years_experience       = COALESCE(${ye}::integer,   years_experience),
         consultation_fee       = CASE WHEN ${hasCf}::boolean THEN ${cf}::integer ELSE consultation_fee END,
-        profile_photo_url      = COALESCE(${(profile_photo_url ?? null) as string | null}::text, profile_photo_url),
+        profile_photo_url      = COALESCE(${typeof profile_photo_url === 'string' ? shrinkPhotoDataUrl(profile_photo_url) : null}::text, profile_photo_url),
         education              = COALESCE(${(education      ?? null) as string | null}::text,    education),
         services               = COALESCE(${(services       ?? null) as string | null}::text,    services),
         awards                 = COALESCE(${(awards         ?? null) as string | null}::text,    awards),
