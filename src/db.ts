@@ -1562,6 +1562,9 @@ export async function runMigrations() {
   // when the stock list does. Stock is deducted (and restored on cancel) in
   // the same transaction as the bill.
   await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS bill_settings JSONB NOT NULL DEFAULT '{}'`;
+  // Hidden by the super admin from the public pages, patients' "near me" lists and doctors' search (a test shop, say).
+  // Sign-in and existing links are untouched. Off for everyone until set.
+  await sql`ALTER TABLE partners ADD COLUMN IF NOT EXISTS public_hidden BOOLEAN NOT NULL DEFAULT false`;
   await sql`
     CREATE TABLE IF NOT EXISTS partner_bills (
       id TEXT PRIMARY KEY,

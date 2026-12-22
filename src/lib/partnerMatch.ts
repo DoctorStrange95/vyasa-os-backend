@@ -34,6 +34,7 @@ export async function findNearbyPartners(q: {
     -- Waiting for licence check still works (shown as Unverified, after the verified ones); rejected / blocked never.
     WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
       AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
+      AND p.public_hidden IS NOT TRUE -- hidden by the super admin (a test shop, say)
       -- Only those with their shop details in: phone, address and pincode.
       AND LENGTH(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g')) >= 10 AND LENGTH(TRIM(COALESCE(p.address, ''))) >= 5 AND COALESCE(p.pincode, '') ~ '^[0-9]{6}$'
       AND (
@@ -61,6 +62,7 @@ export async function findNearbyPartners(q: {
       ) m
       WHERE p.kind = ${q.kind} AND u.role = ${q.kind} AND u.approval_status IN ('approved', 'pending')
       AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
+      AND p.public_hidden IS NOT TRUE
         AND LENGTH(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g')) >= 10 AND LENGTH(TRIM(COALESCE(p.address, ''))) >= 5 AND COALESCE(p.pincode, '') ~ '^[0-9]{6}$'
       ORDER BY m.km ASC NULLS LAST, (u.approval_status = 'approved') DESC, p.name
       LIMIT 10`);

@@ -172,6 +172,9 @@ doctorSide.get('/search', wrap(async (req, res) => {
                   WHEN ${state} <> '' AND lower(COALESCE(p.state, '')) = ${state} THEN 3 ELSE 4 END AS dist
       FROM partners p JOIN users u ON u.id = p.user_id
       WHERE p.kind = ${kind} AND u.role = ${kind} AND u.approval_status IN ('approved', 'pending')
+        -- Hidden by the super admin: still found by a doctor already linked with it, or by its own clinic.
+        AND (p.public_hidden IS NOT TRUE OR p.clinic_id IN (SELECT doctor_clinics(${doc}::int))
+             OR EXISTS (SELECT 1 FROM doctor_partners l WHERE l.doctor_id = ${doc} AND l.partner_id = p.user_id AND l.status <> 'removed'))
         AND (${q} = '' OR lower(p.name) LIKE ${like} OR lower(COALESCE(p.city, '')) LIKE ${like} OR COALESCE(p.pincode, '') LIKE ${like}
              OR right(COALESCE(p.phone, ''), 10) LIKE ${like} OR lower(COALESCE(p.address, '')) LIKE ${like})
     ) x

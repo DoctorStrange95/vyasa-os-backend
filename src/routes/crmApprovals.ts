@@ -3,6 +3,7 @@ import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { certificateRequestEmail, sendReplyableMail, teamEmail } from '../lib/mailer';
 import { fileLink } from '../lib/storage';
+import { forgetDirectory } from './public';
 
 // ─── CRM: Approvals ──────────────────────────────────────────────────────────
 // Everyone who signed up to work on Vyasa (doctors, clinic staff, pharmacies,
@@ -28,7 +29,7 @@ async function loadApplicants() {
            (SELECT d.uploaded_at FROM doctor_documents d WHERE d.user_id = u.id AND d.kind = 'registration' ORDER BY d.uploaded_at DESC LIMIT 1) AS cert_at,
            (SELECT c.name FROM clinics c WHERE c.id IN (SELECT doctor_clinics(u.id)) ORDER BY c.created_at ASC LIMIT 1) AS clinic_name,
            pt.kind AS partner_kind, pt.name AS partner_name, pt.contact_name AS partner_contact, pt.address AS partner_address,
-           pt.pincode AS partner_pincode, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence,
+           pt.pincode AS partner_pincode, pt.public_hidden AS partner_hidden, pt.gstin AS partner_gstin, pt.nabl_no AS partner_nabl, pt.licence_no AS partner_licence,
            -- Staff and doctors joining a clinic are approved by that clinic, not the super admin.
            (u.role NOT IN ('clinic_admin', 'clinic_manager', 'pharmacy', 'lab')) AS clinic_decides,
            COALESCE(NULLIF(u.invited_clinic_name, ''), (SELECT c.name FROM clinics c WHERE c.id = u.clinic_id)) AS joining_clinic,
@@ -86,6 +87,8 @@ function toApi(r: Row, sameReg: Map<string, Row[]>) {
     partner: r.partner_kind ? {
       kind: r.partner_kind, name: r.partner_name ?? '', contact: r.partner_contact ?? '', address: r.partner_address ?? '',
       pincode: r.partner_pincode ?? '', gstin: r.partner_gstin ?? '', nabl: r.partner_nabl ?? '', licence: r.partner_licence ?? '',
+      // Shown on www.vyasaa.com, in patients' "near me" lists and in doctors' search (an independent shop).
+      listed: r.partner_hidden !== true,
       // A clinic's own pharmacy / lab: whose clinic it is and who added it
       clinic: r.partner_clinic_id ? {
         id: String(r.partner_clinic_id), name: r.partner_clinic_name ?? '', address: r.partner_clinic_address ?? '',
@@ -109,6 +112,20 @@ router.get('/', async (_req: Request, res: Response) => {
     }
     res.json(rows.map(r => toApi(r, sameReg)));
   } catch (e) { console.error('[crm approvals]', e); res.status(500).json({ error: 'Could not load approvals' }); }
+});
+
+/** Show or hide an independent pharmacy / lab on the public pages and in patients' "near me" lists. Sign-in and links stay. */
+router.post('/:id/listed', async (req: Request, res: Response) => {
+  try {
+    const show = req.body?.show === true;
+    const [u] = await sql`
+      UPDATE partners SET public_hidden = ${!show}
+      WHERE user_id = ${Number(req.params.id)} AND clinic_id IS NULL
+      RETURNING user_id`;
+    if (!u) { res.status(404).json({ error: 'Only an independent pharmacy or lab can be shown or hidden here' }); return; }
+    forgetDirectory();
+    res.json({ ok: true, listed: show });
+  } catch (e) { console.error('[crm approvals listed]', e); res.status(500).json({ error: 'Could not change that' }); }
 });
 
 /** Waiting count for the menu badge. */

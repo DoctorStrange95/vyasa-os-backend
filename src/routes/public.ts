@@ -728,6 +728,8 @@ router.get('/doctors', async (req: Request, res: Response) => {
 // details in, with cities and specialties already grouped (lib/places). One
 // small answer, kept for a few minutes, so the pages stay fast.
 let directoryCache: { at: number; body: unknown } | null = null;
+/** Build the list afresh on the next ask (someone was shown or hidden). */
+export function forgetDirectory() { directoryCache = null; }
 router.get('/directory', async (req: Request, res: Response) => {
   try {
     if (!directoryCache || Date.now() - directoryCache.at > 5 * 60_000) {
@@ -759,6 +761,7 @@ router.get('/directory', async (req: Request, res: Response) => {
         FROM partners p JOIN users u ON u.id = p.user_id
         WHERE u.role = p.kind AND u.approval_status = 'approved'
           AND (p.clinic_id IS NULL OR p.patient_orders IS NOT FALSE)
+          AND p.public_hidden IS NOT TRUE -- hidden by the super admin (a test shop, say)
           AND LENGTH(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g')) >= 10
           AND LENGTH(TRIM(COALESCE(p.address, ''))) >= 5 AND COALESCE(p.pincode, '') ~ '^[0-9]{6}$'
         ORDER BY p.created_at ASC`;
