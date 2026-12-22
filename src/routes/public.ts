@@ -7,7 +7,7 @@ import sql from '../db';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
 import { photoUrl } from '../lib/doctorPhoto';
 import { shrinkPhoto } from '../lib/shrinkPhoto';
-import { cityOf, categoryOf } from '../lib/places';
+import { cityOf, categoryOf, shopTowns } from '../lib/places';
 import { sendMail, newBookingDoctorEmail, partnerApplicationNotification } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 
@@ -762,10 +762,12 @@ router.get('/directory', async (req: Request, res: Response) => {
           AND LENGTH(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g')) >= 10
           AND LENGTH(TRIM(COALESCE(p.address, ''))) >= 5 AND COALESCE(p.pincode, '') ~ '^[0-9]{6}$'
         ORDER BY p.created_at ASC`;
+      const doctorCities = docs.map(r => cityOf(r.city));
+      const towns = shopTowns(shops, doctorCities);
       directoryCache = {
         at: Date.now(),
         body: {
-          doctors: docs.map(r => {
+          doctors: docs.map((r, i) => {
             const remote = r.accepting_patients !== false && r.has_clinic === true;
             return {
               slug: r.profile_slug,
@@ -773,7 +775,7 @@ router.get('/directory', async (req: Request, res: Response) => {
               degrees: r.degrees || '',
               specialty: r.specialty || '',
               category: categoryOf(r.specialty),
-              city: cityOf(r.city),
+              city: doctorCities[i],
               state: r.state || '',
               clinicName: r.clinic_name || '',
               photo: photoUrl(req, r),
@@ -788,11 +790,11 @@ router.get('/directory', async (req: Request, res: Response) => {
               video: remote && r.remote_video !== false,
             };
           }),
-          partners: shops.map(p => ({
+          partners: shops.map((p, i) => ({
             kind: p.kind,
             name: p.name,
             address: p.address || '',
-            city: cityOf(p.city),
+            city: towns[i],
             state: p.state || '',
             pincode: p.pincode || '',
             lat: p.lat != null ? Number(p.lat) : null,

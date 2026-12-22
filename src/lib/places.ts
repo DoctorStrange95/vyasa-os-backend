@@ -87,3 +87,57 @@ export function categoryOf(raw: unknown): Category | null {
   const name = s.length > 40 ? s.slice(0, 40).replace(/[,\s]+\S*$/, '') : s;
   return { slug: slugify(name), name: titleCase(name), plural: titleCase(name), about: '' };
 }
+
+/**
+ * Each shop's town. Shops often type their area into the city box ("Barrage",
+ * "Rishikesh AIIMS Road"), which would give a page of its own to a part of a
+ * town. In order:
+ *  1. a known town at the front of the city box wins ("Rishikesh AIIMS Road" → Rishikesh);
+ *  2. shops with the same PIN code are in the same town: the one most of them gave;
+ *  3. a town no other listing uses gives way to a known town named in the address.
+ * Known towns are the doctors' cities and the shops' own.
+ */
+export function shopTowns(shops: { city?: unknown; address?: unknown; pincode?: unknown }[], doctorCities: (Place | null)[]): (Place | null)[] {
+  const towns = shops.map(s => cityOf(s.city));
+  const known = new Map<string, Place>();
+  for (const c of [...doctorCities, ...towns]) if (c) known.set(c.slug, c);
+  // Every way a known town can be written: its name and its other spellings.
+  const spellings: [RegExp, Place][] = [];
+  const re = (w: string) => new RegExp(`(^|[^a-z])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z]|$)`, 'i');
+  for (const p of known.values()) spellings.push([re(p.name.toLowerCase()), p]);
+  for (const [k, v] of Object.entries(CITY_ALIASES)) { const p = known.get(slugify(v)); if (p && k !== v.toLowerCase()) spellings.push([re(k), p]); }
+  const named = (text: unknown, not?: string) => spellings.filter(([r, p]) => p.slug !== not && r.test(String(text ?? ''))).map(([, p]) => p);
+
+  // 1. "Rishikesh AIIMS Road": a shorter known town inside the city box.
+  towns.forEach((t, i) => {
+    if (!t) return;
+    const inside = named(t.name, t.slug).filter(p => p.name.length < t.name.length);
+    if (inside.length) towns[i] = inside.sort((a, b) => b.name.length - a.name.length)[0];
+  });
+
+  // 2. Same PIN code, same town: the one most of them gave.
+  const byPin = new Map<string, number[]>();
+  shops.forEach((s, i) => { const pin = String(s.pincode ?? '').trim(); if (/^\d{6}$/.test(pin)) byPin.set(pin, [...(byPin.get(pin) ?? []), i]); });
+  for (const idx of byPin.values()) {
+    const votes = new Map<string, number>();
+    for (const i of idx) if (towns[i]) votes.set(towns[i]!.slug, (votes.get(towns[i]!.slug) ?? 0) + 1);
+    const [top, n] = [...votes.entries()].sort((a, b) => b[1] - a[1])[0] ?? [];
+    const second = [...votes.values()].sort((a, b) => b - a)[1] ?? 0;
+    if (top && n! > second) for (const i of idx) if (!towns[i] || towns[i]!.slug !== top) towns[i] = known.get(top)!;
+  }
+
+  // 3. A town only this shop uses gives way to a known town its address names.
+  const used = new Map<string, number>();
+  for (const c of [...doctorCities, ...towns]) if (c) used.set(c.slug, (used.get(c.slug) ?? 0) + 1);
+  towns.forEach((t, i) => {
+    if (t && (used.get(t.slug) ?? 0) > 1) return;
+    const inAddress = named(shops[i].address, t?.slug).filter(p => (used.get(p.slug) ?? 0) > 0);
+    if (inAddress.length) {
+      const best = inAddress.sort((a, b) => (used.get(b.slug) ?? 0) - (used.get(a.slug) ?? 0))[0];
+      if (t) used.set(t.slug, (used.get(t.slug) ?? 1) - 1);
+      used.set(best.slug, (used.get(best.slug) ?? 0) + 1);
+      towns[i] = best;
+    }
+  });
+  return towns;
+}
