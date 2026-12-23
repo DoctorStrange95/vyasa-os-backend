@@ -1,5 +1,5 @@
 import sql from '../db';
-import { findNearbyDoctors, findRemoteDoctors, type NearbyDoctor } from './careMatch';
+import { ACTIVITY_TIERS, findNearbyDoctors, findRemoteDoctors, type NearbyDoctor } from './careMatch';
 import { notifyUser } from './realtime';
 import { sendPush } from './push';
 import { addNotification } from './notify';
@@ -25,16 +25,15 @@ export const CARE_MODES: Record<string, string> = { clinic: 'At the clinic', pho
 
 /** How often the search widens by itself: every 30 seconds, so more doctors see it quickly. */
 export const WIDEN_EVERY_SEC = 30;
-/** Each step adds this much distance for a clinic visit (10 km → 50 km in about 4 minutes). */
+/** Each step adds this much distance for a clinic visit (10 km → 20 km in a minute). */
 const WIDEN_STEP_KM = 5;
-const MAX_RADIUS_KM = 50;
-/** A call request: the patient's state first; all of India after this long; any speciality after twice this. */
-export const CALL_STEP_MIN = 5;
+/** A clinic visit: nobody travels further than this to see a doctor (unless they chose more). */
+const MAX_RADIUS_KM = 20;
 // Every request searches for 40 minutes (careMatch SEARCH_MIN); these steps fit inside it.
 /**
- * The patient ticked "calls too": 5 minutes for a clinic doctor within their distance,
- * then phone / video doctors are asked as well — a patient who agreed to a call
- * shouldn't wait long for a clinic.
+ * The patient ticked "calls too": phone / video doctors are asked as well as soon as
+ * the clinic search has reached 20 km (about a minute), or after 5 minutes at most —
+ * a patient who agreed to a call shouldn't wait long for a clinic.
  */
 export const fallbackAfterMin = (_window: string) => 5;
 /** Not ticked: when the patient is told once that a call or a nearby clinic is there. */
@@ -80,7 +79,7 @@ export async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoc
   for (const d of doctors) {
     // Pops up on the doctor's screen at once, wherever they are in the app.
     notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
-    void sendPush(d.doctor_id, { title: 'A patient near you needs a doctor', body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}`, urgent: true });
+    void sendPush(d.doctor_id, { title: row.mode === 'clinic' ? 'A patient near you needs a doctor' : `A patient wants a ${row.mode === 'video' ? 'video' : 'phone'} consultation`, body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}`, urgent: true });
     // The clinic's front desk can accept for the doctor (the doctor is often with a patient).
     if (d.clinic_id && !deskTold.has(d.clinic_id)) { deskTold.add(d.clinic_id); void tellDesk(row, d); }
     if (!d.email) continue;
@@ -107,28 +106,48 @@ async function tellDesk(row: Record<string, any>, d: { doctor_id: number; name: 
 }
 
 /**
- * Search wider, plus doctors who became available since. A clinic visit: a larger
- * distance (up to 50 km). A call, step by step: doctors in the patient's state
- * (same language, local medicines), then all of India after 10 minutes, then any
- * speciality after 20 — sooner when everyone asked has said "not now". Doctors
- * already asked are not asked again, and none is taken off the request.
+ * The first call doctors to ask: the most active there are (online now if anyone
+ * is, else the next most recent), of the speciality — or any doctor when none of
+ * the speciality takes calls. Later waves come from widenRequest.
+ */
+export async function firstCallWave(q: { specialty: string; mode: 'phone' | 'video'; accountId: number; lat: number | null; lng: number | null; skip?: Set<number>; anyIfNone?: boolean }): Promise<NearbyDoctor[]> {
+  const [acct] = await sql`SELECT state FROM users WHERE id = ${q.accountId}`;
+  const state = (acct?.state as string | null) ?? '';
+  let all = (await findRemoteDoctors({ specialty: q.specialty, mode: q.mode, state, lat: q.lat, lng: q.lng })).filter(d => !q.skip?.has(d.doctor_id));
+  // A call with any doctor beats no doctor: a general physician if no one of the speciality takes calls.
+  if (!all.length && q.specialty && q.anyIfNone !== false) all = (await findRemoteDoctors({ specialty: '', mode: q.mode, state, lat: q.lat, lng: q.lng })).filter(d => !q.skip?.has(d.doctor_id));
+  if (!all.length) return [];
+  const top = Math.min(...all.map(d => d.tier));
+  return all.filter(d => d.tier === top);
+}
+
+/**
+ * Search wider, every 30 seconds, plus doctors who became available since.
+ * A clinic visit: 5 km more each time, up to 20 km — nobody travels further to
+ * see a doctor; past that it's calls (careFlow fallback / the patient's yes).
+ * A call: doctors across India in waves by how recently they were on Vyasa —
+ * online now, then today, this week, then everyone who takes calls — so a doctor
+ * who is there answers first and nobody is left out; then any speciality the same
+ * way. Sooner when everyone asked has said "not now" or the patient presses
+ * "Search wider now". Doctors already asked are not asked again; none is removed.
  */
 export async function widenRequest(row: Record<string, any>, opts: { byPatient?: boolean } = {}): Promise<{ added: number; radiusKm: number | null; maxed: boolean; wide: boolean }> {
   const remote = row.mode === 'phone' || row.mode === 'video';
   const current = Number(row.radius_km) || 10;
-  const radiusKm = Math.min(MAX_RADIUS_KM, current + WIDEN_STEP_KM);
+  const radiusKm = Math.min(Math.max(MAX_RADIUS_KM, current), current + WIDEN_STEP_KM);
   const targets = await sql`SELECT doctor_id, declined FROM care_request_targets WHERE request_id = ${row.id}`;
   const asked = new Set(targets.map(t => Number(t.doctor_id)));
-  let callStep = 0;
+  let wave = 0;
   let found: NearbyDoctor[];
   if (remote) {
-    const waited = (Date.now() - new Date(row.created_at).getTime()) / 60_000;
-    callStep = waited >= 2 * CALL_STEP_MIN ? 2 : waited >= CALL_STEP_MIN ? 1 : 0;
-    // Everyone asked said "not now", or the patient pressed "Search wider now": the next step at once.
-    if (opts.byPatient || (targets.length && targets.every(t => t.declined))) callStep = Math.min(2, callStep + 1);
-    const [acct] = callStep === 0 ? await sql`SELECT state FROM users WHERE id = ${row.account_id}` : [];
-    const state = callStep === 0 ? ((acct?.state as string | null) ?? '') : '';
-    found = await findRemoteDoctors({ specialty: callStep === 2 ? '' : row.specialty ?? '', mode: row.mode, state, lat: row.lat ?? null, lng: row.lng ?? null });
+    wave = Math.floor((Date.now() - new Date(row.created_at).getTime()) / (WIDEN_EVERY_SEC * 1000));
+    if (opts.byPatient || (targets.length && targets.every(t => t.declined))) wave += 1;
+    const [acct] = await sql`SELECT state FROM users WHERE id = ${row.account_id}`;
+    const state = (acct?.state as string | null) ?? '';
+    const q = { mode: row.mode as 'phone' | 'video', state, lat: row.lat ?? null, lng: row.lng ?? null };
+    found = await findRemoteDoctors({ ...q, specialty: row.specialty ?? '', maxTier: Math.min(ACTIVITY_TIERS - 1, wave) });
+    // Every doctor of the speciality asked: any doctor, in the same waves.
+    if (row.specialty && wave >= ACTIVITY_TIERS) found = [...found, ...await findRemoteDoctors({ ...q, specialty: '', maxTier: Math.min(ACTIVITY_TIERS - 1, wave - ACTIVITY_TIERS) })];
   } else {
     found = await findNearbyDoctors({
       specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
@@ -137,11 +156,12 @@ export async function widenRequest(row: Record<string, any>, opts: { byPatient?:
   }
   const fresh = found.filter(d => !asked.has(d.doctor_id));
   if (fresh.length) await sendToDoctors(row, fresh);
-  const maxed = remote ? (callStep === 2 || (callStep === 1 && !row.specialty)) : radiusKm >= MAX_RADIUS_KM || row.lat == null;
+  const lastWave = (row.specialty ? 2 * ACTIVITY_TIERS : ACTIVITY_TIERS) - 1;
+  const maxed = remote ? wave >= lastWave : radiusKm >= Math.max(MAX_RADIUS_KM, current) || row.lat == null;
   await sql`
     UPDATE care_requests SET widened_at = NOW(), widen_done = ${maxed}, radius_km = ${remote ? row.radius_km ?? null : radiusKm}
     WHERE id = ${row.id}`;
-  return { added: fresh.length, radiusKm: remote ? null : radiusKm, maxed, wide: remote && callStep >= 1 };
+  return { added: fresh.length, radiusKm: remote ? null : radiusKm, maxed, wide: remote };
 }
 
 /**
@@ -150,15 +170,10 @@ export async function widenRequest(row: Record<string, any>, opts: { byPatient?:
  * other closes. Null when there is nobody to ask (or the request changed).
  */
 export async function addRemotePair(orig: Record<string, any>, mode: 'phone' | 'video'): Promise<{ row: Record<string, any>; sentTo: number } | { error: string; status: number }> {
-  const [acct] = await sql`SELECT state FROM users WHERE id = ${orig.account_id}`;
-  const state = (acct?.state as string | null) ?? '';
-  let doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state, lat: orig.lat ?? null, lng: orig.lng ?? null });
-  if (!doctors.length && state) doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state: '', lat: orig.lat ?? null, lng: orig.lng ?? null });
-  // A call with any doctor beats no doctor: a general physician if no one of the speciality takes calls.
-  if (!doctors.length && orig.specialty) doctors = await findRemoteDoctors({ specialty: '', mode, state: '', lat: orig.lat ?? null, lng: orig.lng ?? null });
   // Not the doctors who said "not now" to the clinic visit. One who hasn't answered may well take a call.
-  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${orig.id} AND declined`).map(t => Number(t.doctor_id)));
-  doctors = doctors.filter(d => !asked.has(d.doctor_id));
+  const declined = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${orig.id} AND declined`).map(t => Number(t.doctor_id)));
+  // The most active call doctors first; the watcher adds the next waves every 30 seconds.
+  const doctors = await firstCallWave({ specialty: orig.specialty ?? '', mode, accountId: Number(orig.account_id), lat: orig.lat ?? null, lng: orig.lng ?? null, skip: declined });
   if (!doctors.length) return { status: 404, error: `No other doctors are taking ${mode} consults on Vyasa right now. Your request to doctors nearby is still open.` };
   const [row] = await sql`
     INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
@@ -230,7 +245,8 @@ async function nudgeDue(): Promise<number> {
       SELECT r.id FROM care_requests r
       WHERE r.status = 'open' AND r.expires_at > NOW() AND r.mode = 'clinic' AND r.pair_id IS NULL
         AND r.fallback_mode IS NULL AND r.direct_doctor_id IS NULL AND r.patient_nudged_at IS NULL
-        AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${nudgeAfterMin('now')}::int ELSE ${nudgeAfterMin('any')}::int END)
+        -- As soon as no more clinic doctors can be found nearby, or after a while at most.
+        AND ((r.widen_done AND r.created_at <= NOW() - INTERVAL '2 minutes') OR r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${nudgeAfterMin('now')}::int ELSE ${nudgeAfterMin('any')}::int END))
         AND (${!quiet} OR r.time_window = 'now')
       ORDER BY r.created_at LIMIT 20)
     RETURNING cr.*`;
@@ -258,15 +274,14 @@ async function widenDue(): Promise<number> {
     UPDATE care_requests cr SET widened_at = NOW()
     WHERE cr.id IN (
       SELECT r.id FROM care_requests r
-      WHERE r.status = 'open' AND r.expires_at > NOW() AND r.direct_doctor_id IS NULL AND r.widen_done IS NOT TRUE
+      WHERE r.status = 'open' AND r.expires_at > NOW() AND r.direct_doctor_id IS NULL
+        -- A clinic visit stops at 20 km; a call keeps adding doctors who come online, until the 40 minutes are up.
+        AND (r.widen_done IS NOT TRUE OR r.mode IN ('phone', 'video'))
         -- A few seconds' slack: the check itself runs every 30 seconds, so "30 s since the last step" is met each round.
         AND (COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(secs => ${WIDEN_EVERY_SEC - 5})
              -- Every doctor asked said "not now": widen at once.
              OR NOT EXISTS (SELECT 1 FROM care_request_targets t WHERE t.request_id = r.id AND NOT t.declined))
         AND COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(secs => ${WIDEN_EVERY_SEC - 5})
-        -- "Calls too" ticked: the first 5 minutes stay within the patient's distance; then calls are
-        -- added and the clinic search widens alongside them.
-        AND (r.mode <> 'clinic' OR r.fallback_mode IS NULL OR r.created_at <= NOW() - make_interval(mins => ${fallbackAfterMin('any')}))
       ORDER BY r.created_at LIMIT 20)
     RETURNING cr.*`;
   for (const row of due) await widenRequest(row).catch(e => console.error('[care widen]', row.id, e));
@@ -280,7 +295,9 @@ async function fallbackDue(): Promise<number> {
       SELECT r.id FROM care_requests r
       WHERE r.status = 'open' AND r.expires_at > NOW() AND r.mode = 'clinic' AND r.pair_id IS NULL
         AND r.fallback_mode IN ('phone', 'video')
-        AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${fallbackAfterMin('now')}::int ELSE ${fallbackAfterMin('any')}::int END)
+        -- As soon as the clinic search has gone as far as it goes (20 km) — the nearby doctors still get
+        -- 2 minutes to answer — or after 5 minutes at most.
+        AND ((r.widen_done AND r.created_at <= NOW() - INTERVAL '2 minutes') OR r.created_at <= NOW() - make_interval(mins => ${fallbackAfterMin('any')}))
         -- Nobody to ask last time: look again every 5 minutes (doctors come online).
         AND (r.fallback_tried_at IS NULL OR r.fallback_tried_at <= NOW() - make_interval(mins => 5))
       ORDER BY r.created_at LIMIT 20)

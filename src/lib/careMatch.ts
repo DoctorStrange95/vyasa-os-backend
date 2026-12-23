@@ -58,19 +58,28 @@ export async function findNearbyDoctors(q: {
   }));
 }
 
+/** How recently a doctor was on Vyasa: 0 online now (15 min), 1 today, 2 this week, 3 longer ago. */
+export const ACTIVITY_TIERS = 4;
+
 /**
- * Doctors for a phone or video consult: distance doesn't matter, so it goes
- * to doctors of the speciality who take that kind of consult — in the
- * patient's state, or anywhere when \`state\` is ''. Nearest first if known.
+ * Doctors for a phone or video consult, anywhere in India (distance doesn't
+ * matter for a call): of the speciality ('' = any), who take that kind of
+ * consult, up to \`maxTier\` of activity. Most active first; within that, the
+ * patient's own state first (same language), then the nearest.
  */
 export async function findRemoteDoctors(q: {
-  specialty: string; mode: 'phone' | 'video'; state: string; lat: number | null; lng: number | null;
-}): Promise<NearbyDoctor[]> {
+  specialty: string; mode: 'phone' | 'video'; state: string; lat: number | null; lng: number | null; maxTier?: number;
+}): Promise<(NearbyDoctor & { tier: number })[]> {
   const spec = q.specialty.trim().toLowerCase();
   const state = q.state.trim().toLowerCase();
+  const maxTier = q.maxTier ?? ACTIVITY_TIERS - 1;
   const rows = await sql`
     SELECT * FROM (
-      SELECT DISTINCT ON (u.id) u.id AS doctor_id, u.name, u.email, c.id AS clinic_id, c.name AS clinic_name, m.km
+      SELECT DISTINCT ON (u.id) u.id AS doctor_id, u.name, u.email, c.id AS clinic_id, c.name AS clinic_name, m.km,
+        CASE WHEN u.last_seen_at > NOW() - INTERVAL '15 minutes' THEN 0
+             WHEN u.last_seen_at > NOW() - INTERVAL '1 day' THEN 1
+             WHEN u.last_seen_at > NOW() - INTERVAL '7 days' THEN 2 ELSE 3 END AS tier,
+        (${state} <> '' AND LOWER(TRIM(COALESCE(NULLIF(u.state, ''), NULLIF(c.state, ''), o.state, ''))) = ${state}) AS same_state
       FROM users u
       CROSS JOIN LATERAL doctor_clinics(u.id) AS dc(clinic_id)
       JOIN clinics c ON c.id = dc.clinic_id
@@ -90,14 +99,14 @@ export async function findRemoteDoctors(q: {
         AND (${q.mode} <> 'phone' OR u.remote_phone IS NOT FALSE)
         AND (${q.mode} <> 'video' OR u.remote_video IS NOT FALSE)
         AND (${spec} = '' OR LOWER(COALESCE(u.specialty, '')) LIKE ${'%' + spec + '%'})
-        AND (${state} = '' OR LOWER(TRIM(COALESCE(NULLIF(u.state, ''), NULLIF(c.state, ''), o.state, ''))) = ${state})
       ORDER BY u.id, m.km ASC NULLS LAST
     ) d
-    ORDER BY d.km ASC NULLS LAST, d.doctor_id
-    LIMIT 30`;
+    WHERE d.tier <= ${maxTier}
+    ORDER BY d.tier, d.same_state DESC, d.km ASC NULLS LAST, d.doctor_id
+    LIMIT 500`;
   return rows.map(r => ({
     doctor_id: Number(r.doctor_id), name: r.name as string, email: (r.email as string | null) ?? null,
-    clinic_id: r.clinic_id as string, clinic_name: r.clinic_name as string, km: r.km == null ? null : Number(r.km),
+    clinic_id: r.clinic_id as string, clinic_name: r.clinic_name as string, km: r.km == null ? null : Number(r.km), tier: Number(r.tier),
   }));
 }
 

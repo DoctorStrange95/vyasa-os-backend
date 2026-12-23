@@ -474,11 +474,16 @@ export function bookingDeclinedPatientEmail(d: { patientName: string; doctorName
 export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: string; complaint: string; when: string; area: string; age: string; mode?: string; reminder?: boolean }): { subject: string; html: string } {
   // What the patient asked for: a video call, a phone call, or a visit to the clinic.
   const wants = d.mode === 'video' ? 'a video consultation' : d.mode === 'phone' ? 'a phone consultation' : 'to see a doctor in person';
+  // A call can come from anywhere in India: "near you" only for a clinic visit.
+  const remote = d.mode === 'video' || d.mode === 'phone';
+  const spec = d.specialty ? ` (${d.specialty})` : '';
   return {
-    subject: d.reminder
-      ? `Still waiting: a patient near you needs ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`
-      : `A patient near you is looking for ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`,
-    html: layout(d.reminder ? 'A patient is still waiting for a doctor' : 'New request from a patient nearby', `
+    subject: remote
+      ? (d.reminder ? `Still waiting: a patient wants ${wants}${spec}` : `A patient wants ${wants}${spec}`)
+      : d.reminder
+        ? `Still waiting: a patient near you needs ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`
+        : `A patient near you is looking for ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`,
+    html: layout(d.reminder ? 'A patient is still waiting for a doctor' : remote ? 'New request from a patient' : 'New request from a patient nearby', `
       <p style="color:#475569;font-size:14px;line-height:1.7">Dear ${escapeHtml(d.doctorName)}, a patient ${d.area ? `(${escapeHtml(d.area)})` : ''} wants ${wants}.</p>
       <p style="color:#0f172a;font-size:14px;line-height:1.7"><b>Problem:</b> ${escapeHtml(d.complaint)}<br/><b>Patient:</b> ${escapeHtml(d.age)}<br/><b>When:</b> ${escapeHtml(d.when)}</p>
       <p style="color:#475569;font-size:13px;line-height:1.6">The first doctor to accept gets the appointment.</p>

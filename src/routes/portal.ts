@@ -9,7 +9,7 @@ import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, windowEnd, type NearbyDoctor } from '../lib/careMatch';
-import { addRemotePair, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_SEC, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
+import { addRemotePair, firstCallWave, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_SEC, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
@@ -1202,9 +1202,7 @@ function careToApi(r: Record<string, any>) {
     maxFee: r.max_fee == null ? null : Number(r.max_fee),
     // The server keeps searching while the patient is away: when it next widens, and whether it can go further.
     nextWidenAt: r.status === 'open' && !r.widen_done && !r.direct_doctor_id
-      ? new Date(Math.max(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_SEC * 1000,
-        // "Calls too" ticked: the clinic search stays within the patient's distance for the first minutes (lib/careFlow).
-        r.mode === 'clinic' && r.fallback_mode ? new Date(r.created_at).getTime() + fallbackAfterMin(r.time_window) * 60_000 : 0)).toISOString() : null,
+      ? new Date(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_SEC * 1000).toISOString() : null,
     widenDone: !!r.widen_done,
     // A clinic visit: phone / video doctors are asked too (the patient agreed) if no one accepts by this time.
     fallbackMode: r.fallback_mode === 'phone' || r.fallback_mode === 'video' ? r.fallback_mode : null,
@@ -1248,7 +1246,8 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   if (!remote && (lat === null || lng === null) && !city && pincode.length !== 6) fail('Share your location, or enter your city or pincode');
   const [acct] = await sql`SELECT state FROM users WHERE id = ${accountId}`;
   const state = str(b.state, 60) || ((acct?.state as string | null) ?? '');
-  const radiusKm = Math.max(1, Math.min(50, Number(b.radiusKm) || 10));
+  // A clinic visit: within 20 km at most (careFlow MAX_RADIUS_KM) — further than that, a call is better.
+  const radiusKm = Math.max(1, Math.min(20, Number(b.radiusKm) || 10));
   const maxFee = b.maxFee === undefined || b.maxFee === null || b.maxFee === '' ? null : Math.max(0, Math.round(Number(b.maxFee) || 0));
   const [{ n }] = await sql`SELECT COUNT(*)::int AS n FROM care_requests WHERE account_id = ${accountId} AND status = 'open' AND expires_at > NOW()`;
   if (n >= 2) fail('You already have 2 requests waiting. Cancel one, or wait for a doctor to accept.');
@@ -1273,12 +1272,11 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
     direct = { id: Number(d.id), name: d.name as string, specialty: d.specialty as string };
     doctors = [{ doctor_id: direct.id, name: direct.name, email: (d.email as string | null) ?? null, clinic_id: d.clinic_id as string, clinic_name: '', km: null }];
   } else {
-    // At the clinic: doctors nearby. Phone / video: doctors who take them, in the
-    // patient's state first, anywhere in India if none there.
+    // At the clinic: doctors nearby. Phone / video: doctors across India who take them,
+    // the most active first (the watcher adds the rest in waves, lib/careFlow).
     doctors = remote
-      ? await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state, lat, lng })
+      ? await firstCallWave({ specialty, mode: mode as 'phone' | 'video', accountId, lat, lng, anyIfNone: false })
       : await findNearbyDoctors({ specialty, lat, lng, radiusKm, city, pincode, maxFee });
-    if (remote && !doctors.length && state) doctors = await findRemoteDoctors({ specialty, mode: mode as 'phone' | 'video', state: '', lat, lng });
   }
   if (!doctors.length) {
     res.status(404).json({ error: remote
