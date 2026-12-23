@@ -23,14 +23,22 @@ import { recordEvent } from './events';
 export const CARE_WINDOWS: Record<string, string> = { now: 'Now (within 30 min)', morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
 export const CARE_MODES: Record<string, string> = { clinic: 'At the clinic', phone: 'Phone call', video: 'Video call' };
 
-/** How often the search widens by itself. */
-export const WIDEN_EVERY_MIN = 2;
+/** How often the search widens by itself: every 30 seconds, so more doctors see it quickly. */
+export const WIDEN_EVERY_SEC = 30;
+/** Each step adds this much distance for a clinic visit (10 km → 50 km in about 4 minutes). */
+const WIDEN_STEP_KM = 5;
 const MAX_RADIUS_KM = 50;
 /** A call request: the patient's state first; all of India after this long; any speciality after twice this. */
-export const CALL_STEP_MIN = 10;
+export const CALL_STEP_MIN = 5;
 // Every request searches for 40 minutes (careMatch SEARCH_MIN); these steps fit inside it.
-/** A clinic visit with no doctor yet goes to phone / video doctors too (when the patient agreed) after this long. */
-export const fallbackAfterMin = (window: string) => (window === 'now' ? 10 : 15);
+/**
+ * The patient ticked "calls too": 5 minutes for a clinic doctor within their distance,
+ * then phone / video doctors are asked as well — a patient who agreed to a call
+ * shouldn't wait long for a clinic.
+ */
+export const fallbackAfterMin = (_window: string) => 5;
+/** Not ticked: when the patient is told once that a call or a nearby clinic is there. */
+const nudgeAfterMin = (window: string) => (window === 'now' ? 10 : 15);
 /** When doctors who haven't opened a request are reminded. */
 const remindAfterMin = (_window: string) => 10;
 /** When the Vyasa team is told nobody has opened it. */
@@ -108,7 +116,7 @@ async function tellDesk(row: Record<string, any>, d: { doctor_id: number; name: 
 export async function widenRequest(row: Record<string, any>, opts: { byPatient?: boolean } = {}): Promise<{ added: number; radiusKm: number | null; maxed: boolean; wide: boolean }> {
   const remote = row.mode === 'phone' || row.mode === 'video';
   const current = Number(row.radius_km) || 10;
-  const radiusKm = Math.min(MAX_RADIUS_KM, Math.max(current * 2, current + 5));
+  const radiusKm = Math.min(MAX_RADIUS_KM, current + WIDEN_STEP_KM);
   const targets = await sql`SELECT doctor_id, declined FROM care_request_targets WHERE request_id = ${row.id}`;
   const asked = new Set(targets.map(t => Number(t.doctor_id)));
   let callStep = 0;
@@ -222,7 +230,7 @@ async function nudgeDue(): Promise<number> {
       SELECT r.id FROM care_requests r
       WHERE r.status = 'open' AND r.expires_at > NOW() AND r.mode = 'clinic' AND r.pair_id IS NULL
         AND r.fallback_mode IS NULL AND r.direct_doctor_id IS NULL AND r.patient_nudged_at IS NULL
-        AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${fallbackAfterMin('now')}::int ELSE ${fallbackAfterMin('any')}::int END)
+        AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${nudgeAfterMin('now')}::int ELSE ${nudgeAfterMin('any')}::int END)
         AND (${!quiet} OR r.time_window = 'now')
       ORDER BY r.created_at LIMIT 20)
     RETURNING cr.*`;
@@ -251,10 +259,14 @@ async function widenDue(): Promise<number> {
     WHERE cr.id IN (
       SELECT r.id FROM care_requests r
       WHERE r.status = 'open' AND r.expires_at > NOW() AND r.direct_doctor_id IS NULL AND r.widen_done IS NOT TRUE
-        AND (COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(mins => ${WIDEN_EVERY_MIN})
+        -- A few seconds' slack: the check itself runs every 30 seconds, so "30 s since the last step" is met each round.
+        AND (COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(secs => ${WIDEN_EVERY_SEC - 5})
              -- Every doctor asked said "not now": widen at once.
              OR NOT EXISTS (SELECT 1 FROM care_request_targets t WHERE t.request_id = r.id AND NOT t.declined))
-        AND COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(secs => 50)
+        AND COALESCE(r.widened_at, r.created_at) <= NOW() - make_interval(secs => ${WIDEN_EVERY_SEC - 5})
+        -- "Calls too" ticked: the first 5 minutes stay within the patient's distance; then calls are
+        -- added and the clinic search widens alongside them.
+        AND (r.mode <> 'clinic' OR r.fallback_mode IS NULL OR r.created_at <= NOW() - make_interval(mins => ${fallbackAfterMin('any')}))
       ORDER BY r.created_at LIMIT 20)
     RETURNING cr.*`;
   for (const row of due) await widenRequest(row).catch(e => console.error('[care widen]', row.id, e));
@@ -269,8 +281,8 @@ async function fallbackDue(): Promise<number> {
       WHERE r.status = 'open' AND r.expires_at > NOW() AND r.mode = 'clinic' AND r.pair_id IS NULL
         AND r.fallback_mode IN ('phone', 'video')
         AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${fallbackAfterMin('now')}::int ELSE ${fallbackAfterMin('any')}::int END)
-        -- Nobody to ask last time: look again every 10 minutes (doctors come online).
-        AND (r.fallback_tried_at IS NULL OR r.fallback_tried_at <= NOW() - make_interval(mins => 10))
+        -- Nobody to ask last time: look again every 5 minutes (doctors come online).
+        AND (r.fallback_tried_at IS NULL OR r.fallback_tried_at <= NOW() - make_interval(mins => 5))
       ORDER BY r.created_at LIMIT 20)
     RETURNING cr.*`;
   let n = 0;
@@ -381,5 +393,6 @@ export function startCareWatch(): void {
     } finally { running = false; }
   };
   setTimeout(() => { void run(); }, 20_000);
-  setInterval(() => { void run(); }, 60_000);
+  // Every 30 seconds (the search widens this often; the other steps are claimed once each, so running often is safe).
+  setInterval(() => { void run(); }, WIDEN_EVERY_SEC * 1000);
 }

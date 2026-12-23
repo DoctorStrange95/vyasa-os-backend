@@ -9,7 +9,7 @@ import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, windowEnd, type NearbyDoctor } from '../lib/careMatch';
-import { addRemotePair, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_MIN, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
+import { addRemotePair, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_SEC, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
@@ -1202,7 +1202,9 @@ function careToApi(r: Record<string, any>) {
     maxFee: r.max_fee == null ? null : Number(r.max_fee),
     // The server keeps searching while the patient is away: when it next widens, and whether it can go further.
     nextWidenAt: r.status === 'open' && !r.widen_done && !r.direct_doctor_id
-      ? new Date(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_MIN * 60_000).toISOString() : null,
+      ? new Date(Math.max(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_SEC * 1000,
+        // "Calls too" ticked: the clinic search stays within the patient's distance for the first minutes (lib/careFlow).
+        r.mode === 'clinic' && r.fallback_mode ? new Date(r.created_at).getTime() + fallbackAfterMin(r.time_window) * 60_000 : 0)).toISOString() : null,
     widenDone: !!r.widen_done,
     // A clinic visit: phone / video doctors are asked too (the patient agreed) if no one accepts by this time.
     fallbackMode: r.fallback_mode === 'phone' || r.fallback_mode === 'video' ? r.fallback_mode : null,
