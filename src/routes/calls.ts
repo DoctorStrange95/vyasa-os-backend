@@ -4,6 +4,7 @@ import { requireAuth } from '../middleware/auth';
 import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
 import { callPath } from '../lib/calls';
+import { recordEvent } from '../lib/events';
 
 // ─── Calls inside Vyasa ───────────────────────────────────────────────────────
 // A phone / video consult happens in the browser, doctor to patient, with no
@@ -53,20 +54,44 @@ async function party(room: string, userId: number): Promise<Party | { error: str
   return { error: 'This call is for someone else.', status: 403 };
 }
 
+/** Ask Cloudflare for relay (TURN) credentials. null when the keys aren't set. */
+async function relayCredentials(ttl: number, who: string): Promise<{ ok: boolean; status: number; servers: RTCIceServerLike[] } | null> {
+  const id = (process.env.TURN_KEY_ID ?? '').trim(), token = (process.env.TURN_KEY_API_TOKEN ?? '').trim();
+  if (!id || !token) return null;
+  try {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(id)}/credentials/generate-ice-servers`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ttl, customIdentifier: who }),
+    });
+    if (!r.ok) return { ok: false, status: r.status, servers: [] };
+    const j = await r.json() as { iceServers?: RTCIceServerLike[] | RTCIceServerLike };
+    const servers = Array.isArray(j.iceServers) ? j.iceServers : j.iceServers ? [j.iceServers] : [];
+    return { ok: servers.length > 0, status: r.status, servers };
+  } catch (e) { console.error('[calls] relay credentials', e); return { ok: false, status: 0, servers: [] }; }
+}
+
+/** For CRM → Health: is the call relay set up, and does Cloudflare accept its keys right now? */
+export async function relayHealth(): Promise<{ ok: boolean; detail: string }> {
+  const r = await relayCredentials(60, 'health-check');
+  if (!r) return { ok: false, detail: 'Not set — calls between some networks (mobile data, office Wi-Fi) will not connect' };
+  if (r.ok) return { ok: true, detail: 'Cloudflare relay working' };
+  return { ok: false, detail: r.status === 401 || r.status === 403 || r.status === 404
+    ? `Cloudflare refused the keys (${r.status}) — check TURN_KEY_ID and TURN_KEY_API_TOKEN in Render`
+    : `Cloudflare relay not reachable (${r.status || 'no answer'})` };
+}
+
 /** How the two devices reach each other: STUN always; Cloudflare TURN (relay) when its key is set. */
 async function iceServers(userId: number): Promise<RTCIceServerLike[]> {
   const stun: RTCIceServerLike[] = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
-  const id = process.env.TURN_KEY_ID, token = process.env.TURN_KEY_API_TOKEN;
-  if (!id || !token) return stun;
-  try {
-    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${id}/credentials/generate-ice-servers`, {
-      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ttl: 4 * 3600, customIdentifier: `u${userId}` }),
-    });
-    if (!r.ok) { console.error('[calls] TURN credentials', r.status); return stun; }
-    const j = await r.json() as { iceServers?: RTCIceServerLike[] };
-    return j.iceServers?.length ? j.iceServers : stun;
-  } catch (e) { console.error('[calls] TURN credentials', e); return stun; }
+  const r = await relayCredentials(4 * 3600, `u${userId}`);
+  if (!r) return stun;
+  if (!r.ok) {
+    console.error('[calls] relay credentials refused', r.status);
+    recordEvent('call_failed', `Call relay: Cloudflare refused the credentials request (${r.status || 'no answer'})`, { status: r.status });
+    return stun;
+  }
+  // Cloudflare's list already has its STUN; keep Google's too as a second way to find the public address.
+  return [...r.servers, { urls: ['stun:stun.l.google.com:19302'] }];
 }
 type RTCIceServerLike = { urls: string | string[]; username?: string; credential?: string };
 
@@ -137,6 +162,36 @@ router.post('/:room/signal', async (req: Request, res: Response) => {
     }
     res.json({ ok: true });
   } catch (e) { console.error('[calls signal]', e); res.status(500).json({ error: 'Could not reach the other side' }); }
+});
+
+/**
+ * Each device reports how its side of the call connected (directly, or through the relay) or
+ * that it couldn't — the team sees it in Command centre → Live, failures in Health.
+ */
+router.post('/:room/diag', async (req: Request, res: Response) => {
+  try {
+    const p = await party(String(req.params.room), req.user!.userId);
+    if ('error' in p) { res.status(p.status).json({ error: p.error }); return; }
+    const b = req.body ?? {};
+    const pick = (v: unknown, ok: string[]) => (ok.includes(String(v)) ? String(v) : 'unknown');
+    const types = (v: unknown) => (Array.isArray(v) ? v.map(String).filter(t => ['host', 'srflx', 'prflx', 'relay'].includes(t)).slice(0, 4) : []);
+    const d = {
+      state: pick(b.state, ['connected', 'failed', 'stuck']),
+      route: pick(b.route, ['direct', 'relay', 'unknown']),
+      local: types(b.local), remote: types(b.remote),
+      relayOffered: !!b.relayOffered,
+      device: String(b.device ?? '').slice(0, 60),
+      at: new Date().toISOString(),
+    };
+    if (p.role === 'doctor') await sql`UPDATE booking_requests SET call_diag = COALESCE(call_diag, '{}'::jsonb) || jsonb_build_object('doctor', ${JSON.stringify(d)}::jsonb) WHERE id = ${p.bookingId}`;
+    else await sql`UPDATE booking_requests SET call_diag = COALESCE(call_diag, '{}'::jsonb) || jsonb_build_object('patient', ${JSON.stringify(d)}::jsonb) WHERE id = ${p.bookingId}`;
+    if (d.state !== 'connected') {
+      console.warn('[calls] not connecting', p.bookingId, p.role, JSON.stringify(d));
+      recordEvent('call_failed', `A ${p.mode} call didn't connect (${p.role}'s side${d.relayOffered ? '' : ', no relay'}${d.remote.length ? '' : ', got no addresses from the other side'})`,
+        { booking: p.bookingId, side: p.role, ...d });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error('[calls diag]', e); res.status(500).json({ error: 'Could not save' }); }
 });
 
 /**

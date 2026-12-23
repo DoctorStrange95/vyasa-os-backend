@@ -1851,6 +1851,8 @@ export async function runMigrations() {
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_doctor_seen_at TIMESTAMPTZ`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_patient_seen_at TIMESTAMPTZ`;
   // The schedule finds each appointment's Vyasa booking (and its call) by this.
+  // How each side's call connected (directly / through the relay) or why it didn't — for the team.
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_diag JSONB`;
   await sql`CREATE INDEX IF NOT EXISTS idx_booking_appointment ON booking_requests(appointment_id) WHERE appointment_id IS NOT NULL`;
   // Doctors take phone / video requests unless they switch them off.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_phone BOOLEAN DEFAULT true`;

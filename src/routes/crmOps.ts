@@ -5,6 +5,7 @@ import { isOnline, notifyUser, onlineNow } from '../lib/realtime';
 import { addNotification } from '../lib/notify';
 import { storageReady } from '../lib/storage';
 import { cleanSetting, DEFAULTS, getSettings, saveSetting } from '../lib/settings';
+import { relayHealth } from './calls';
 
 // ─── CRM: Live · Attention · Health · Settings ───────────────────────────────
 // What's happening now, which places need help, what's broken, and every
@@ -17,6 +18,17 @@ const GROUP: Record<string, string> = { patient: 'patients', doctor: 'doctors', 
 const groupOf = (role: string) => GROUP[role] ?? 'clinic staff';
 const key = (c: unknown) => String(c ?? '').trim().toLowerCase();
 const title = (c: string) => c.replace(/\b\w/g, ch => ch.toUpperCase());
+
+/** How the call's devices connected, from what each one reported (routes/calls.ts → diag). */
+function connectionNote(diag: unknown): string | null {
+  const d = (diag && typeof diag === 'object' ? diag : {}) as Record<string, { state?: string; route?: string; relayOffered?: boolean; remote?: string[]; at?: string }>;
+  const sides = [d.doctor, d.patient].filter(Boolean).sort((a, b) => String(b!.at).localeCompare(String(a!.at)));
+  const last = sides[0];
+  if (!last) return null;
+  if (last.state === 'connected') return last.route === 'relay' ? 'Connected through the relay' : 'Connected directly';
+  const why = !last.relayOffered ? 'no relay set up' : !(last.remote ?? []).length ? 'no addresses from the other side' : 'networks blocked';
+  return `Didn't connect — ${why}`;
+}
 
 /** Right now: who's online, who's searching for a doctor, what's waiting for an answer. */
 router.get('/live', async (_req: Request, res: Response) => {
@@ -59,7 +71,7 @@ router.get('/live', async (_req: Request, res: Response) => {
     // Doctor's name only — no patient names or complaints.
     const calls = await sql`
       SELECT b.id, b.consultation_type, b.preferred_date, b.preferred_time, b.doctor_id, b.account_id, b.call_secs,
-             b.call_started_at, b.call_live_at, b.call_ended_at, b.call_doctor_seen_at, b.call_patient_seen_at,
+             b.call_started_at, b.call_live_at, b.call_ended_at, b.call_doctor_seen_at, b.call_patient_seen_at, b.call_diag,
              COALESCE(NULLIF(ps.doctor_name, ''), d.name) AS doctor_name,
              a.status AS appt_status, a.payment_status, a.pay_first_amount, a.consultation_fee
       FROM booking_requests b
@@ -91,6 +103,7 @@ router.get('/live', async (_req: Request, res: Response) => {
         id: Number(r.id), mode: r.consultation_type === 'video' ? 'video' : 'phone', doctor: `Dr. ${String(r.doctor_name ?? '').replace(/^\s*dr\.?\s*/i, '')}`,
         date, time: String(r.preferred_time ?? '').slice(0, 5), status, fee, secs: Number(r.call_secs) || 0,
         doctorOnline: isOnline(Number(r.doctor_id)), patientOnline: r.account_id ? isOnline(Number(r.account_id)) : false,
+        connection: connectionNote(r.call_diag),
       };
     });
     const callCounts = callList.reduce<Record<string, number>>((m, c) => { m[c.status] = (m[c.status] ?? 0) + 1; return m; }, {});
@@ -204,6 +217,7 @@ router.get('/health', async (_req: Request, res: Response) => {
       { key: 'email', label: 'Email sending (Brevo)', ok: !!process.env.BREVO_API_KEY || !!process.env.SMTP_HOST, detail: process.env.BREVO_API_KEY ? 'Brevo connected' : process.env.SMTP_HOST ? 'SMTP connected' : 'Not set — no emails go out' },
       { key: 'storage', label: 'File storage (reports, certificates)', ok: storageReady(), detail: storageReady() ? 'Cloudflare R2 connected' : 'Not set — uploads fail' },
       { key: 'payments', label: 'Online payments (Razorpay)', ok: !st.proPaymentsEnabled || (!!keyId && !!process.env.RAZORPAY_KEY_SECRET), detail: !keyId ? (st.proPaymentsEnabled ? 'Pro is on but no keys — payments fail' : 'Not needed yet (Pro is off)') : `${keyId.startsWith('rzp_live_') ? 'Live' : 'Test'} keys${st.proPaymentsEnabled ? '' : ' · Pro is off'}` },
+      { key: 'calls', label: 'Call relay (phone & video consults)', ...(await relayHealth()) },
       { key: 'webhook', label: 'Payment backup (webhook)', ok: !st.proPaymentsEnabled || !!process.env.RAZORPAY_WEBHOOK_SECRET, detail: process.env.RAZORPAY_WEBHOOK_SECRET ? 'Set' : 'Not set (recommended before charging)' },
     ];
     const counts = await sql`
