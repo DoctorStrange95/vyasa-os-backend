@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express';
-import { randomBytes } from 'crypto';
 import { requireAuth } from '../middleware/auth';
 import sql from '../db';
 import { maybeDecrypt } from '../lib/crypto';
 import { onBookingConfirmed } from '../lib/bookingConfirm';
+import { callPath, callUrl, newCallRoom } from '../lib/calls';
 import { notifyUser } from '../lib/realtime';
 import { sendPush } from '../lib/push';
 import { addNotification } from '../lib/notify';
@@ -127,11 +127,12 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
       useClinic = (t?.clinic_id as string) ?? '';
       if (!useClinic) { res.status(400).json({ error: 'Add a clinic in Settings first' }); return; }
     }
-    // Video: the doctor's own meeting link if they have one, else a fresh Jitsi room.
+    // Phone / video: a private call room inside Vyasa. Video uses the doctor's own meeting link if they set one.
+    const callRoom = remote ? newCallRoom() : null;
     let meetingLink: string | null = null;
     if (mode === 'video') {
       const [doc] = await sql`SELECT video_meet_link FROM users WHERE id = ${me}`;
-      meetingLink = ((doc?.video_meet_link as string) || '').trim() || `https://meet.jit.si/Vyasa-${randomBytes(6).toString('hex')}`;
+      meetingLink = ((doc?.video_meet_link as string) || '').trim() || callUrl(callRoom!);
     }
 
     // Only one doctor can win: the request flips from open exactly once.
@@ -147,11 +148,11 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
     const [booking] = await sql`
       INSERT INTO booking_requests (doctor_id, clinic_id, patient_name, patient_phone, patient_email, patient_age, patient_gender,
                                     reason, preferred_date, preferred_time, status, notes, confirmed_at, confirmed_by, account_id, profile_id,
-                                    consultation_type, meeting_link)
+                                    consultation_type, meeting_link, call_room)
       VALUES (${me}, ${useClinic}, ${cr.patient_name}, ${phone.replace(/\D/g, '').slice(-10)}, ${acct?.email ?? ''}, ${cr.patient_age},
               ${cr.patient_sex ?? 'M'}, ${cr.complaint}, ${cr.pref_date}, ${time}, 'confirmed',
               ${mode === 'phone' ? 'Phone consultation' : mode === 'video' ? 'Video consultation' : 'From a request to nearby doctors'},
-              NOW(), ${actor}, ${cr.account_id}, ${cr.profile_id}, ${remote ? mode : 'offline'}, ${meetingLink})
+              NOW(), ${actor}, ${cr.account_id}, ${cr.profile_id}, ${remote ? mode : 'offline'}, ${meetingLink}, ${callRoom})
       RETURNING *`;
     await sql`UPDATE care_requests SET booking_id = ${booking.id} WHERE id = ${id}`;
     const others = await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${id} AND doctor_id <> ${me}`;
@@ -179,7 +180,7 @@ router.post('/:id/accept', async (req: Request, res: Response) => {
         entityType: 'booking', entityId: String(booking.id), link: '/app/bookings',
       });
     }
-    res.json({ ok: true, bookingId: Number(booking.id), patientName: cr.patient_name, patientPhone: phone, date: cr.pref_date, time, mode, meetingLink });
+    res.json({ ok: true, bookingId: Number(booking.id), patientName: cr.patient_name, patientPhone: phone, date: cr.pref_date, time, mode, meetingLink, callLink: callRoom ? callPath(callRoom) : null });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 

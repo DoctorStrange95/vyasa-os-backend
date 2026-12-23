@@ -30,7 +30,8 @@ declare global {
 export const PORTAL_ROLES = ['patient', 'pharmacy', 'lab'];
 // '/invites': everyone can invite people to Vyasa — it only touches their own invite code.
 // '/pro': pharmacies and labs pay for their own plan; '/announcements': popups from Vyasa.
-const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push', '/pro', '/announcements', '/lab-bench'];
+// /calls: a phone / video consult inside Vyasa — the route lets in only that booking's doctor and patient.
+const PORTAL_PATHS = ['/portal', '/auth', '/invites', '/push', '/pro', '/announcements', '/lab-bench', '/calls'];
 // A clinic's lab tech works from the lab's work list (/lab-bench), which shows
 // only the patient's name, age, sex, MRN and bed. The rest of the record —
 // consultations, prescriptions, nursing, bills, admissions — is not theirs.

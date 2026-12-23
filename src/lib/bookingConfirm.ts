@@ -1,5 +1,6 @@
 import { randomBytes } from 'crypto';
 import sql from '../db';
+import { callUrl, newCallRoom } from './calls';
 import { linkBookingPatient, registeredRecord } from './portalLink';
 
 /**
@@ -9,6 +10,13 @@ import { linkBookingPatient, registeredRecord } from './portalLink';
  * with an MRN the first time) and the confirmation to the patient.
  */
 export async function onBookingConfirmed(booking: Record<string, any>, userId: number): Promise<void> {
+  // A phone / video consult gets its private call room inside Vyasa (no phone numbers shared) —
+  // when the patient has a Vyasa account to join it with. Without one: a phone call / meeting link as before.
+  if ((booking.consultation_type === 'video' || booking.consultation_type === 'phone') && !booking.call_room && booking.account_id) {
+    const room = newCallRoom();
+    const [r] = await sql`UPDATE booking_requests SET call_room = COALESCE(call_room, ${room}) WHERE id = ${booking.id} RETURNING call_room`;
+    booking.call_room = r?.call_room ?? room;
+  }
   let joinLink = (booking.meeting_link as string | null) ?? '';
   // Confirming the same booking again must not add a second appointment.
   const [already] = await sql`
@@ -34,9 +42,11 @@ export async function onBookingConfirmed(booking: Record<string, any>, userId: n
     const consultType = (booking.consultation_type as string | null) ?? 'offline';
     let meetLink = (booking.meeting_link as string | null) ?? '';
     if (consultType === 'video' && !meetLink) {
-      // The doctor's own meeting link, else a fresh Jitsi room (free, no account needed).
+      // The doctor's own meeting link, else the video call inside Vyasa (or, for a patient
+      // without a Vyasa account, a meeting room that needs no account).
       const [docRow] = await sql`SELECT video_meet_link FROM users WHERE id = ${(booking.doctor_id as number | null) ?? userId}`;
-      meetLink = ((docRow?.video_meet_link as string) || '').trim() || `https://meet.jit.si/Vyasa-${randomBytes(6).toString('hex')}`;
+      meetLink = ((docRow?.video_meet_link as string) || '').trim()
+        || (booking.call_room ? callUrl(String(booking.call_room)) : `https://meet.jit.si/Vyasa-${randomBytes(6).toString('hex')}`);
       await sql`UPDATE booking_requests SET meeting_link = ${meetLink} WHERE id = ${booking.id}`;
     }
     joinLink = meetLink;

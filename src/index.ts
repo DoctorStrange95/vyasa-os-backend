@@ -59,6 +59,7 @@ import notificationsRouter from './routes/notifications';
 import nursingRouter from './routes/nursing';
 import billingRouter from './routes/billing';
 import portalRouter from './routes/portal';
+import callsRouter from './routes/calls';
 import partnerStockRouter from './routes/partnerStock';
 import careRequestsRouter from './routes/careRequests';
 import { requireAuth, requireSuperAdmin, AuthPayload, PORTAL_ROLES, loadBlocked } from './middleware/auth';
@@ -378,6 +379,7 @@ app.use('/portal', healthCardPortal);     // the patient's health card and recor
 app.use('/patient-files', doctorFiles);   // files patients sent, for doctors
 app.use('/portal', readingsRouter);      // home readings (BP, sugar…) — before the portal router
 app.use('/portal', portalRouter);
+app.use('/calls', callsRouter);            // phone / video consults inside Vyasa
 // A pharmacy's stock and picking an order from it (after the portal routes).
 app.use('/portal', partnerStockRouter);
 app.use('/portal', partnerAnalyticsRouter);

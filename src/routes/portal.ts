@@ -8,6 +8,7 @@ import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
+import { callPath } from '../lib/calls';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, windowEnd, type NearbyDoctor } from '../lib/careMatch';
 import { addRemotePair, firstCallWave, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_SEC, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
 import { notifyUser } from '../lib/realtime';
@@ -854,7 +855,14 @@ function bookingToApi(b: Record<string, any>) {
     clinicName: b.org_name && b.org_name !== b.clinic_name ? `${b.org_name} — ${b.clinic_name}` : (b.clinic_name ?? ''),
     clinicAddress: b.clinic_address ?? '', clinicPhone: b.clinic_phone ?? '', fee: b.clinic_fee != null ? Number(b.clinic_fee) : null,
     consultationType: b.consultation_type ?? 'offline',
-    meetingLink: b.status === 'confirmed' && !b.pay_pending ? (b.meeting_link ?? '') : '',
+    // The call stays open until the doctor writes the prescription; then the consultation is done.
+    // (A call in progress stays open even if the prescription is written meanwhile.)
+    meetingLink: b.status === 'confirmed' && (!b.pay_pending || b.call_live) && (b.appt_status !== 'completed' || b.call_live) ? (b.meeting_link ?? '') : '',
+    // The phone / video call inside Vyasa (no numbers shared) — once confirmed and paid if asked.
+    callLink: b.status === 'confirmed' && (!b.pay_pending || b.call_live) && (b.appt_status !== 'completed' || b.call_live) && b.call_room ? callPath(String(b.call_room)) : '',
+    // Consulted: the doctor wrote the prescription. Call ended: both were on the call, prescription to come.
+    consulted: b.appt_status === 'completed',
+    callEnded: Number(b.call_secs) > 0 && b.appt_status !== 'completed',
     // The doctor wants payment before the visit and hasn't marked it received yet.
     payPending: !!b.pay_pending,
   };
@@ -936,7 +944,9 @@ router.get('/bookings', requireAuth, handle(async (req, res) => {
     SELECT br.*, u.name AS doctor_name, u.specialty, u.profile_slug, c.name AS clinic_name, c.address AS clinic_address,
            c.phone AS clinic_phone, c.fee AS clinic_fee, o.name AS org_name,
            (SELECT a.payment_status IN ('requested', 'reported') AND a.pay_first_amount IS NOT NULL
-              FROM appointments a WHERE a.id = br.appointment_id) AS pay_pending
+              FROM appointments a WHERE a.id = br.appointment_id) AS pay_pending,
+           (SELECT a.status FROM appointments a WHERE a.id = br.appointment_id) AS appt_status,
+           (SELECT (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) FROM booking_requests b WHERE b.id = br.id) AS call_live
     FROM booking_requests br
     JOIN users u ON u.id = br.doctor_id
     LEFT JOIN clinics c ON c.id = br.clinic_id
@@ -1184,7 +1194,11 @@ function careToApi(r: Record<string, any>) {
   return {
     id: Number(r.id), status: r.status, specialty: r.specialty ?? '', complaint: r.complaint ?? '', date: r.pref_date, window: r.time_window,
     patientName: r.patient_name, profileId: r.profile_id ?? null, createdAt: r.created_at, expiresAt: r.expires_at,
-    mode: r.mode ?? 'clinic', meetingLink: r.status === 'accepted' && !r.pay_pending ? (r.meeting_link ?? '') : '',
+    mode: r.mode ?? 'clinic',
+    // The call stays open until the doctor writes the prescription (appt completed); then it's done.
+    meetingLink: r.status === 'accepted' && (!r.pay_pending || r.call_live) && (r.appt_status !== 'completed' || r.call_live) ? (r.meeting_link ?? '') : '',
+    callLink: r.status === 'accepted' && (!r.pay_pending || r.call_live) && (r.appt_status !== 'completed' || r.call_live) && r.call_room ? callPath(String(r.call_room)) : '',
+    callEnded: Number(r.call_secs) > 0 && r.appt_status !== 'completed',
     // The doctor wants payment before the consult and hasn't marked it received yet.
     payPending: !!r.pay_pending,
     // Asked from one doctor's page: that doctor's name (others only if the patient widens).
@@ -1378,6 +1392,9 @@ router.get('/care-requests', requireAuth, handle(async (req, res) => {
            (SELECT a.status FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS appt_status,
            (SELECT a.payment_status IN ('requested', 'reported') AND a.pay_first_amount IS NOT NULL
               FROM booking_requests b JOIN appointments a ON a.id = b.appointment_id WHERE b.id = cr.booking_id LIMIT 1) AS pay_pending,
+           (SELECT b.call_room FROM booking_requests b WHERE b.id = cr.booking_id) AS call_room,
+           (SELECT b.call_secs FROM booking_requests b WHERE b.id = cr.booking_id) AS call_secs,
+           (SELECT (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) FROM booking_requests b WHERE b.id = cr.booking_id) AS call_live,
            (SELECT COALESCE(NULLIF(p.doctor_name, ''), d.name) FROM users d LEFT JOIN pad_settings p ON p.user_id = d.id WHERE d.id = cr.direct_doctor_id) AS direct_doctor_name
     FROM care_requests cr
     LEFT JOIN users u ON u.id = cr.accepted_by

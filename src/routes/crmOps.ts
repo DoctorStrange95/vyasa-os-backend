@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
-import { notifyUser, onlineNow } from '../lib/realtime';
+import { isOnline, notifyUser, onlineNow } from '../lib/realtime';
 import { addNotification } from '../lib/notify';
 import { storageReady } from '../lib/storage';
 import { cleanSetting, DEFAULTS, getSettings, saveSetting } from '../lib/settings';
@@ -55,7 +55,48 @@ router.get('/live', async (_req: Request, res: Response) => {
         (SELECT COUNT(*)::int FROM partner_orders WHERE status = 'quoted') AS orders_waiting_patient,
         (SELECT COUNT(*)::int FROM users WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND role <> 'superadmin') AS joined_today`;
 
+    // Phone / video consults: today's, plus any from yesterday still waiting for a prescription.
+    // Doctor's name only — no patient names or complaints.
+    const calls = await sql`
+      SELECT b.id, b.consultation_type, b.preferred_date, b.preferred_time, b.doctor_id, b.account_id, b.call_secs,
+             b.call_started_at, b.call_live_at, b.call_ended_at, b.call_doctor_seen_at, b.call_patient_seen_at,
+             COALESCE(NULLIF(ps.doctor_name, ''), d.name) AS doctor_name,
+             a.status AS appt_status, a.payment_status, a.pay_first_amount, a.consultation_fee
+      FROM booking_requests b
+      JOIN users d ON d.id = b.doctor_id
+      LEFT JOIN pad_settings ps ON ps.user_id = b.doctor_id
+      LEFT JOIN appointments a ON a.id = b.appointment_id
+      WHERE b.status = 'confirmed' AND b.call_room IS NOT NULL
+        AND b.preferred_date >= to_char((NOW() AT TIME ZONE 'Asia/Kolkata')::date - 1, 'YYYY-MM-DD')
+        AND (b.preferred_date >= to_char((NOW() AT TIME ZONE 'Asia/Kolkata')::date, 'YYYY-MM-DD') OR COALESCE(a.status, '') <> 'completed')
+      ORDER BY b.preferred_date DESC, b.preferred_time DESC LIMIT 60`;
+    const todayIst = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+    const recent = (t: unknown, secs: number) => !!t && Date.now() - new Date(t as string).getTime() < secs * 1000;
+    const callList = calls.map(r => {
+      const live = recent(r.call_live_at, 3 * 3600) && (!r.call_ended_at || new Date(r.call_ended_at) < new Date(r.call_live_at));
+      const doctorIn = recent(r.call_doctor_seen_at, 30), patientIn = recent(r.call_patient_seen_at, 30);
+      const fee = r.payment_status === 'received' ? 'paid' : r.payment_status === 'waived' ? 'waived'
+        : r.payment_status === 'reported' ? 'patient_says_paid' : r.payment_status === 'requested' ? 'due' : null;
+      const date = String(r.preferred_date ?? '').slice(0, 10);
+      const status =
+        r.appt_status === 'completed' ? 'consulted'
+        : live ? 'on_call'
+        : Number(r.call_secs) > 0 ? 'rx_due'
+        : r.pay_first_amount != null && (r.payment_status === 'requested' || r.payment_status === 'reported') ? 'pay_first'
+        : doctorIn && !patientIn ? 'doctor_waiting'
+        : patientIn && !doctorIn ? 'patient_waiting'
+        : date < todayIst ? 'missed'
+        : 'not_started';
+      return {
+        id: Number(r.id), mode: r.consultation_type === 'video' ? 'video' : 'phone', doctor: `Dr. ${String(r.doctor_name ?? '').replace(/^\s*dr\.?\s*/i, '')}`,
+        date, time: String(r.preferred_time ?? '').slice(0, 5), status, fee, secs: Number(r.call_secs) || 0,
+        doctorOnline: isOnline(Number(r.doctor_id)), patientOnline: r.account_id ? isOnline(Number(r.account_id)) : false,
+      };
+    });
+    const callCounts = callList.reduce<Record<string, number>>((m, c) => { m[c.status] = (m[c.status] ?? 0) + 1; return m; }, {});
+
     res.json({
+      calls: { list: callList, counts: callCounts },
       online: { total: online.total, groups: onlineGroups },
       active: activeGroups,
       searching: {

@@ -1838,6 +1838,18 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_care_requests_open ON care_requests(created_at) WHERE status = 'open'`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS consultation_type TEXT DEFAULT 'offline'`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
+  // A phone / video consult's private call room inside Vyasa (lib/calls).
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_room TEXT`;
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_call_room ON booking_requests(call_room) WHERE call_room IS NOT NULL`;
+  // When the call connected, and how long it lasted (the doctor's "Consulted on call").
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_started_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_secs INTEGER`;
+  // A call in progress (connected, not ended): it stays open even if the prescription is written meanwhile.
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_live_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_ended_at TIMESTAMPTZ`;
+  // Who is in the call screen waiting (refreshed while they wait) — for the team's Live view.
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_doctor_seen_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS call_patient_seen_at TIMESTAMPTZ`;
   // Doctors take phone / video requests unless they switch them off.
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_phone BOOLEAN DEFAULT true`;
   await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS remote_video BOOLEAN DEFAULT true`;

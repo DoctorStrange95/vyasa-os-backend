@@ -8,6 +8,11 @@ export function notifyUser(userId: number, event: string, payload: unknown) {
   io?.to(`user:${userId}`).emit(event, payload);
 }
 
+/** Whether this person has Vyasa open right now (any device), so live alerts can reach them. */
+export function isOnline(userId: number): boolean {
+  return (io?.of('/').adapter.rooms.get(`user:${userId}`)?.size ?? 0) > 0;
+}
+
 /** Who has Vyasa open right now: distinct signed-in people with a live connection, by role. */
 export function onlineNow(): { total: number; byRole: Record<string, number> } {
   const people = new Map<number, string>();
