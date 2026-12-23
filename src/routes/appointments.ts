@@ -51,6 +51,12 @@ function toApi(r: Record<string, any>) {
     checkedInAt: r.checked_in_at ?? null,
     startedAt: r.started_at ?? null,
     completedAt: r.completed_at ?? null,
+    // Booked through Vyasa (a booking request): its number, and the call inside Vyasa for phone / video.
+    bookingId: r.booking_id == null ? null : Number(r.booking_id),
+    viaVyasaApp: !!r.via_app,
+    callRoom: (r.call_room as string | null) ?? null,
+    callSecs: Number(r.call_secs) || 0,
+    callLive: !!r.call_live,
   });
 }
 
@@ -63,25 +69,43 @@ router.get('/', async (req: Request, res: Response) => {
   let rows;
   if (date) {
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date = ${date as string} ORDER BY a.time`;
   } else if (from && to) {
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date >= ${from as string} AND a.date <= ${to as string} ORDER BY a.date, a.time`;
   } else {
     const today = istDateStr(0);
     const future = istDateStr(30);
     rows = await sql`
-      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
+      SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
       LEFT JOIN clinics cl ON cl.id = a.clinic_id
       LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE
       WHERE (a.doctor_id = ${userId} OR a.clinic_id IN (SELECT visible_clinics(${userId}::int)) OR a.clinic_id = ${clinicId})
         AND a.date >= ${today} AND a.date <= ${future} ORDER BY a.date, a.time`;
   }
@@ -132,8 +156,14 @@ router.post('/', async (req: Request, res: Response) => {
     RETURNING *
   `;
   if (here) await sql`UPDATE appointments SET checked_in_at = COALESCE(checked_in_at, NOW()) WHERE id = ${row.id}`;
-  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
-    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${row.id}`;
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
+    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE WHERE a.id = ${row.id}`;
   res.status(201).json(toApi(full ?? row));
 });
 
@@ -166,8 +196,14 @@ router.patch('/:id', async (req: Request, res: Response) => {
   if (d.status === 'in-consult') await sql`UPDATE appointments SET started_at = NOW() WHERE id = ${row.id}`;
   if (d.status === 'completed') await sql`UPDATE appointments SET completed_at = NOW() WHERE id = ${row.id}`;
   if (d.status === 'scheduled') await sql`UPDATE appointments SET started_at = NULL, completed_at = NULL, checked_in_at = NULL WHERE id = ${row.id}`;
-  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
-    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${row.id}`;
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
+    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE WHERE a.id = ${row.id}`;
   res.json(toApi(full ?? row));
 });
 
@@ -193,8 +229,14 @@ router.post('/:id/payment', async (req: Request, res: Response) => {
       sendMail(acct.email as string, m.subject, m.html);
     }
   } catch (e) { console.error('[payment received notify]', e); }
-  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc FROM appointments a
-    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id WHERE a.id = ${a.id}`;
+  const [full] = await sql`SELECT a.*, cl.name AS clinic_name, p.mrn AS patient_mrn, p.phone AS patient_phone_enc, vb.booking_id, vb.call_room, vb.call_secs, vb.call_live, vb.via_app FROM appointments a
+    LEFT JOIN clinics cl ON cl.id = a.clinic_id LEFT JOIN patients p ON p.id = a.patient_id
+      -- Booked through Vyasa: the booking it came from, and its call inside Vyasa (phone / video).
+      LEFT JOIN LATERAL (
+        SELECT b.id AS booking_id, b.call_room, b.call_secs, (b.account_id IS NOT NULL) AS via_app,
+               (b.call_live_at IS NOT NULL AND b.call_live_at > NOW() - INTERVAL '3 hours' AND (b.call_ended_at IS NULL OR b.call_ended_at < b.call_live_at)) AS call_live
+        FROM booking_requests b WHERE b.appointment_id = a.id ORDER BY b.id DESC LIMIT 1
+      ) vb ON TRUE WHERE a.id = ${a.id}`;
   res.json(toApi(full ?? a));
 });
 
