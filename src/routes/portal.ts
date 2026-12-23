@@ -8,7 +8,7 @@ import { makeTokens, logLoginSession } from './auth';
 import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
-import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
+import { findNearbyDoctors, findRemoteDoctors, requestExpiry, windowEnd, type NearbyDoctor } from '../lib/careMatch';
 import { addRemotePair, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_MIN, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
@@ -1197,6 +1197,9 @@ function careToApi(r: Record<string, any>) {
     done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), byDistance: r.lat != null, area: r.city || r.pincode || '',
+    // The patient's own details, so "Search again" needs nothing typed again.
+    lat: r.lat == null ? null : Number(r.lat), lng: r.lng == null ? null : Number(r.lng), city: r.city ?? '', pincode: r.pincode ?? '',
+    maxFee: r.max_fee == null ? null : Number(r.max_fee),
     // The server keeps searching while the patient is away: when it next widens, and whether it can go further.
     nextWidenAt: r.status === 'open' && !r.widen_done && !r.direct_doctor_id
       ? new Date(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_MIN * 60_000).toISOString() : null,
@@ -1234,7 +1237,7 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > week) fail('Choose a day within the next week');
   const window = WINDOWS[str(b.window, 12)] ? str(b.window, 12) : 'any';
   const expires = requestExpiry(date, window);
-  if (window !== 'now' && expires.getTime() < Date.now() + 30 * 60_000) fail('That part of the day is nearly over — choose Now, a later time or tomorrow');
+  if (window !== 'now' && windowEnd(date, window).getTime() < Date.now() + 30 * 60_000) fail('That part of the day is nearly over — choose Now, a later time or tomorrow');
   if (window === 'now' && date !== today) fail('"Now" is for today');
   const lat = typeof b.lat === 'number' && Math.abs(b.lat) <= 90 ? b.lat : null;
   const lng = typeof b.lng === 'number' && Math.abs(b.lng) <= 180 ? b.lng : null;

@@ -486,6 +486,18 @@ export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: st
   };
 }
 
+/** To the patient: the request ran out of time with no doctor — search again in one tap. */
+export function careRequestExpiredPatientEmail(d: { name: string; complaint: string; link: string }): { subject: string; html: string } {
+  return {
+    subject: 'No doctor could take your request — search again in one tap',
+    html: layout('No doctor could take your request this time', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.name)}, we asked doctors for your request (<i>${escapeHtml(d.complaint)}</i>) but none could take it in time. We're sorry.</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">You can search again with the same details — nothing to fill in — or talk to a doctor on a phone or video call, or call a clinic near you.</p>
+      <p style="margin:22px 0"><a href="${d.link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Search again →</a></p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">If it's an emergency, call 112 or go to the nearest hospital.</p>`),
+  };
+}
+
 /** To the patient: no clinic doctor has accepted yet — other ways to see a doctor now. */
 export function careRequestNoDoctorPatientEmail(d: { name: string; complaint: string; link: string }): { subject: string; html: string } {
   return {

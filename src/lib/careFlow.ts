@@ -3,7 +3,7 @@ import { findNearbyDoctors, findRemoteDoctors, type NearbyDoctor } from './careM
 import { notifyUser } from './realtime';
 import { sendPush } from './push';
 import { addNotification } from './notify';
-import { careRequestNoDoctorPatientEmail, careRequestWaitingTeamEmail, newCareRequestDoctorEmail, sendMail, TEAM_INBOX } from './mailer';
+import { careRequestExpiredPatientEmail, careRequestNoDoctorPatientEmail, careRequestWaitingTeamEmail, newCareRequestDoctorEmail, sendMail, TEAM_INBOX } from './mailer';
 import { waPatientWaitingDoctor } from './whatsapp';
 import { recordEvent } from './events';
 
@@ -17,7 +17,8 @@ import { recordEvent } from './events';
 //    patient once that a call or a nearby clinic is there for them;
 //  · a clinic visit nobody took: phone / video doctors too, if the patient agreed;
 //  · reminding doctors who haven't opened it, and telling their clinic's front desk;
-//  · telling the Vyasa team when a patient waits and no doctor has even looked.
+//  · telling the Vyasa team when a patient waits and no doctor has even looked;
+//  · when the time runs out with no doctor: telling the patient, with "Search again".
 
 export const CARE_WINDOWS: Record<string, string> = { now: 'Now (within 30 min)', morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
 export const CARE_MODES: Record<string, string> = { clinic: 'At the clinic', phone: 'Phone call', video: 'Video call' };
@@ -27,12 +28,13 @@ export const WIDEN_EVERY_MIN = 2;
 const MAX_RADIUS_KM = 50;
 /** A call request: the patient's state first; all of India after this long; any speciality after twice this. */
 export const CALL_STEP_MIN = 10;
+// Every request searches for 40 minutes (careMatch SEARCH_MIN); these steps fit inside it.
 /** A clinic visit with no doctor yet goes to phone / video doctors too (when the patient agreed) after this long. */
-export const fallbackAfterMin = (window: string) => (window === 'now' ? 10 : 30);
+export const fallbackAfterMin = (window: string) => (window === 'now' ? 10 : 15);
 /** When doctors who haven't opened a request are reminded. */
-const remindAfterMin = (window: string) => (window === 'now' ? 10 : 30);
+const remindAfterMin = (_window: string) => 10;
 /** When the Vyasa team is told nobody has opened it. */
-const teamAfterMin = (window: string) => (window === 'now' ? 15 : 60);
+const teamAfterMin = (_window: string) => 15;
 
 const istHour = () => new Date(Date.now() + 5.5 * 3_600_000).getUTCHours();
 /** No reminders to doctors at night, except for a patient who needs someone now. */
@@ -167,6 +169,45 @@ export async function addRemotePair(orig: Record<string, any>, mode: 'phone' | '
 }
 
 // ─── The watcher: once a minute ──────────────────────────────────────────────
+
+/**
+ * Out of time with no doctor: close it and tell the patient, who can search again
+ * in one tap. One message for a linked pair (the clinic visit and its call request
+ * end together). Requests that ended long ago are only closed, never announced.
+ */
+async function expireDue(): Promise<number> {
+  const ended = await sql`
+    UPDATE care_requests SET status = 'expired'
+    WHERE status = 'open' AND expires_at <= NOW()
+    RETURNING id, account_id, complaint, pair_id, created_at, expires_at`;
+  const recent = ended.filter(r => new Date(r.expires_at).getTime() > Date.now() - 30 * 60_000);
+  const ids = new Set(recent.map(r => Number(r.id)));
+  let told = 0;
+  for (const row of recent) {
+    // The later request of a pair stays quiet; the original speaks for both.
+    if (row.pair_id != null && ids.has(Number(row.pair_id)) && new Date(row.created_at) > new Date(recent.find(o => Number(o.id) === Number(row.pair_id))!.created_at)) continue;
+    // A pair whose other half was accepted is not "no doctor".
+    if (row.pair_id != null) {
+      const [other] = await sql`SELECT status FROM care_requests WHERE id = ${row.pair_id}`;
+      if (other?.status === 'accepted') continue;
+    }
+    try {
+      const link = `/patient/ask?watch=${row.id}`;
+      await addNotification(Number(row.account_id), {
+        type: 'care_expired', title: 'No doctor could take your request',
+        message: 'Search again in one tap — your details are kept. Or talk to a doctor on a call, or call a clinic near you.',
+        entityType: 'care_request', entityId: String(row.id), link,
+      });
+      const [u] = await sql`SELECT name, email FROM users WHERE id = ${row.account_id}`;
+      if (u?.email) {
+        const m = careRequestExpiredPatientEmail({ name: String(u.name ?? '').split(' ')[0] || 'there', complaint: row.complaint as string, link: `https://app.vyasaa.com${link}` });
+        sendMail(u.email as string, m.subject, m.html);
+      }
+      told++;
+    } catch (e) { console.error('[care expired]', row.id, e); }
+  }
+  return told;
+}
 
 /**
  * A clinic visit nobody has accepted, and the patient didn't ask for calls too:
@@ -332,8 +373,8 @@ export function startCareWatch(): void {
     if (running) return;
     running = true;
     try {
-      const [w, f, r, t, n] = [await widenDue(), await fallbackDue(), await remindDue(), await teamDue(), await nudgeDue()];
-      if (w + f + r + t + n) console.log(`[care watch] widened ${w}, calls added ${f}, reminders ${r}, team alerts ${t}, patients told ${n}`);
+      const [w, f, r, t, n, x] = [await widenDue(), await fallbackDue(), await remindDue(), await teamDue(), await nudgeDue(), await expireDue()];
+      if (w + f + r + t + n + x) console.log(`[care watch] widened ${w}, calls added ${f}, reminders ${r}, team alerts ${t}, patients told ${n}, ran out ${x}`);
     } catch (e) {
       console.error('[care watch]', e);
       recordEvent('job_failed', 'Care request watcher could not run', { reason: e instanceof Error ? e.message.slice(0, 160) : '' });

@@ -101,9 +101,30 @@ export async function findRemoteDoctors(q: {
   }));
 }
 
-/** When a request stops being open: 30 minutes for "now", else the end of the chosen part of the day (India time). */
-export function requestExpiry(date: string, window: string): Date {
-  if (window === 'now') return new Date(Date.now() + 30 * 60_000);
+/** How long any request searches before it closes and the patient can search again in one tap. */
+export const SEARCH_MIN = 40;
+
+/** The end of the part of the day the patient chose (India time); "now" is the search itself. */
+export function windowEnd(date: string, window: string): Date {
+  if (window === 'now') return new Date(Date.now() + SEARCH_MIN * 60_000);
   const end = window === 'morning' ? '12:00' : window === 'afternoon' ? '17:00' : '21:00';
   return new Date(`${date}T${end}:00+05:30`);
+}
+
+/**
+ * When a request stops being open: 40 minutes of searching (nearby, wider, then
+ * calls), never past the chosen part of the day. Sent at night (10 pm–7 am) for
+ * a later time, the 40 minutes start at 7 am, when doctors are up — a patient
+ * shouldn't hear "no doctor" at midnight.
+ */
+export function requestExpiry(date: string, window: string): Date {
+  const now = Date.now();
+  const h = new Date(now + 5.5 * 3_600_000).getUTCHours();
+  let start = now;
+  if (window !== 'now' && (h >= 22 || h < 7)) {
+    const ist = new Date(now + 5.5 * 3_600_000);
+    const day = h >= 22 ? new Date(ist.getTime() + 86_400_000) : ist;
+    start = new Date(`${day.toISOString().slice(0, 10)}T07:00:00+05:30`).getTime();
+  }
+  return new Date(Math.min(windowEnd(date, window).getTime(), start + SEARCH_MIN * 60_000));
 }
