@@ -1,7 +1,8 @@
 import { Router, Request, Response } from 'express';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
-import { onlineNow } from '../lib/realtime';
+import { notifyUser, onlineNow } from '../lib/realtime';
+import { addNotification } from '../lib/notify';
 import { storageReady } from '../lib/storage';
 import { cleanSetting, DEFAULTS, getSettings, saveSetting } from '../lib/settings';
 
@@ -69,6 +70,34 @@ router.get('/live', async (_req: Request, res: Response) => {
       today,
     });
   } catch (e) { console.error('[crm live]', e); res.status(500).json({ error: 'Could not load live view' }); }
+});
+
+/**
+ * Stop a patient's search (one left open too long, a test, a duplicate). Its linked
+ * phone / video (or clinic) request stops with it, doctors' pop-ups close, and the
+ * patient is told they can search again in one tap with the same details.
+ */
+router.post('/searching/:id/stop', async (req: Request, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await sql`
+      UPDATE care_requests SET status = 'cancelled', closed_note = 'stopped_by_team'
+      WHERE (id = ${id} OR id = (SELECT pair_id FROM care_requests WHERE id = ${id})) AND status = 'open'
+      RETURNING id, account_id`;
+    if (!rows.length) { res.status(404).json({ error: 'This search has already ended — a doctor may have accepted it.' }); return; }
+    const ids = rows.map(r => Number(r.id));
+    const targets = await sql`SELECT request_id, doctor_id FROM care_request_targets WHERE request_id = ANY(${ids}::int[])`;
+    for (const t of targets) notifyUser(Number(t.doctor_id), 'care_request_closed', { id: Number(t.request_id) });
+    const account = Number(rows[0].account_id);
+    notifyUser(account, 'care_request_closed', { id });
+    await addNotification(account, {
+      type: 'care_stopped', title: 'Your search for a doctor was stopped',
+      message: 'Search again in one tap — your details are kept. Or choose a doctor yourself.',
+      entityType: 'care_request', entityId: String(id), link: `/patient/ask?watch=${id}`,
+    }).catch(e => console.error('[crm stop search] notify', e));
+    console.log('[crm] search stopped', ids.join(','), 'by', req.user?.userId);
+    res.json({ ok: true, stopped: ids });
+  } catch (e) { console.error('[crm stop search]', e); res.status(500).json({ error: 'Could not stop this search' }); }
 });
 
 /** Each place: patient demand against doctors, pharmacies and labs there — and what to do about it. */

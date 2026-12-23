@@ -31,6 +31,7 @@ function pushText(n: { type: string; title: string; message: string }): { title:
     case 'campaign': return null;
     case 'booking_request': return { title: 'New booking request', body: 'Tap to see it and confirm a time', urgent: true };
     case 'care_expired': return { title: 'No doctor could take your request', body: 'Search again in one tap — your details are kept', urgent: true };
+    case 'care_stopped': return { title: 'Your search for a doctor was stopped', body: 'Search again in one tap — your details are kept' };
     case 'care_no_doctor': return { title: 'No clinic doctor has accepted yet', body: 'Talk to a doctor on a call, or call a clinic near you' };
     case 'care_desk_booked': return { title: 'Your front desk booked a patient for you', body: 'Tap to see the time' };
     case 'care_request_desk': return { title: 'A patient nearby needs a doctor', body: 'Tap to give them a time with your doctor', urgent: true };
