@@ -1832,6 +1832,7 @@ export async function runMigrations() {
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS fallback_mode TEXT`;
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS fallback_tried_at TIMESTAMPTZ`;
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS team_alerted_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS patient_nudged_at TIMESTAMPTZ`;
   await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ`;
   await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS reminders INTEGER NOT NULL DEFAULT 0`;
   await sql`CREATE INDEX IF NOT EXISTS idx_care_requests_open ON care_requests(created_at) WHERE status = 'open'`;

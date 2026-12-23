@@ -486,6 +486,22 @@ export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: st
   };
 }
 
+/** To the patient: no clinic doctor has accepted yet — other ways to see a doctor now. */
+export function careRequestNoDoctorPatientEmail(d: { name: string; complaint: string; link: string }): { subject: string; html: string } {
+  return {
+    subject: 'No clinic doctor has accepted yet — talk to a doctor on a call?',
+    html: layout('Still looking for a doctor for you', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Hi ${escapeHtml(d.name)}, no clinic doctor nearby has accepted your request yet (<i>${escapeHtml(d.complaint)}</i>). We are still asking.</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">If you don't want to wait, you can:</p>
+      <ul style="color:#0f172a;font-size:14px;line-height:1.8">
+        <li><b>Talk to a doctor on a phone or video call</b> — doctors in your state first, then across India</li>
+        <li><b>Call a clinic near you</b>, or book a time with a doctor yourself</li>
+      </ul>
+      <p style="margin:22px 0"><a href="${d.link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See your options →</a></p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">Your request stays open. You'll hear from us the moment a doctor accepts.</p>`),
+  };
+}
+
 /** To the Vyasa team: a patient has waited and no doctor has even opened the request. */
 export function careRequestWaitingTeamEmail(d: { id: number; minutes: number; wants: string; complaint: string; patient: string; area: string; specialty: string; asked: { name: string; phone: string; clinic: string }[] }): { subject: string; html: string } {
   const rows = d.asked.slice(0, 12).map(a => `<li>${escapeHtml(a.name)}${a.clinic ? ` · ${escapeHtml(a.clinic)}` : ''}${a.phone ? ` · <a href="tel:${escapeHtml(a.phone)}">${escapeHtml(a.phone)}</a>` : ''}</li>`).join('');

@@ -1318,7 +1318,7 @@ router.post('/care-requests/:id/widen', requireAuth, handle(async (req, res) => 
     SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}
       AND status = 'open' AND expires_at > NOW()`;
   if (!row) { res.status(404).json({ error: 'This request is no longer open' }); return; }
-  res.json(await widenRequest(row));
+  res.json(await widenRequest(row, { byPatient: true }));
 }));
 
 // No one has accepted yet: clinics near the patient they can call or book themselves,

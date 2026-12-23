@@ -3,7 +3,7 @@ import { findNearbyDoctors, findRemoteDoctors, type NearbyDoctor } from './careM
 import { notifyUser } from './realtime';
 import { sendPush } from './push';
 import { addNotification } from './notify';
-import { careRequestWaitingTeamEmail, newCareRequestDoctorEmail, sendMail, TEAM_INBOX } from './mailer';
+import { careRequestNoDoctorPatientEmail, careRequestWaitingTeamEmail, newCareRequestDoctorEmail, sendMail, TEAM_INBOX } from './mailer';
 import { waPatientWaitingDoctor } from './whatsapp';
 import { recordEvent } from './events';
 
@@ -11,7 +11,10 @@ import { recordEvent } from './events';
 // A patient's request goes to doctors nearby (or who take phone / video). The
 // work of getting it answered happens here, on the server, so it goes on when
 // the patient closes the app:
-//  · searching wider every few minutes (larger distance, then all of India for calls);
+//  · searching wider every few minutes (a larger distance for a visit; for a call the
+//    patient's state first, then all of India, then any speciality);
+//  · a clinic visit nobody took, and the patient didn't tick "calls too": telling the
+//    patient once that a call or a nearby clinic is there for them;
 //  · a clinic visit nobody took: phone / video doctors too, if the patient agreed;
 //  · reminding doctors who haven't opened it, and telling their clinic's front desk;
 //  · telling the Vyasa team when a patient waits and no doctor has even looked.
@@ -22,6 +25,8 @@ export const CARE_MODES: Record<string, string> = { clinic: 'At the clinic', pho
 /** How often the search widens by itself. */
 export const WIDEN_EVERY_MIN = 2;
 const MAX_RADIUS_KM = 50;
+/** A call request: the patient's state first; all of India after this long; any speciality after twice this. */
+export const CALL_STEP_MIN = 10;
 /** A clinic visit with no doctor yet goes to phone / video doctors too (when the patient agreed) after this long. */
 export const fallbackAfterMin = (window: string) => (window === 'now' ? 10 : 30);
 /** When doctors who haven't opened a request are reminded. */
@@ -92,28 +97,41 @@ async function tellDesk(row: Record<string, any>, d: { doctor_id: number; name: 
 }
 
 /**
- * Search wider: a larger distance (up to 50 km) for a clinic visit, all of India
- * for a call, plus doctors who became available since. Doctors already asked
- * are not asked again.
+ * Search wider, plus doctors who became available since. A clinic visit: a larger
+ * distance (up to 50 km). A call, step by step: doctors in the patient's state
+ * (same language, local medicines), then all of India after 10 minutes, then any
+ * speciality after 20 — sooner when everyone asked has said "not now". Doctors
+ * already asked are not asked again, and none is taken off the request.
  */
-export async function widenRequest(row: Record<string, any>): Promise<{ added: number; radiusKm: number | null; maxed: boolean; wide: boolean }> {
+export async function widenRequest(row: Record<string, any>, opts: { byPatient?: boolean } = {}): Promise<{ added: number; radiusKm: number | null; maxed: boolean; wide: boolean }> {
   const remote = row.mode === 'phone' || row.mode === 'video';
   const current = Number(row.radius_km) || 10;
   const radiusKm = Math.min(MAX_RADIUS_KM, Math.max(current * 2, current + 5));
-  const found = remote
-    ? await findRemoteDoctors({ specialty: row.specialty ?? '', mode: row.mode, state: '', lat: row.lat ?? null, lng: row.lng ?? null })
-    : await findNearbyDoctors({
+  const targets = await sql`SELECT doctor_id, declined FROM care_request_targets WHERE request_id = ${row.id}`;
+  const asked = new Set(targets.map(t => Number(t.doctor_id)));
+  let callStep = 0;
+  let found: NearbyDoctor[];
+  if (remote) {
+    const waited = (Date.now() - new Date(row.created_at).getTime()) / 60_000;
+    callStep = waited >= 2 * CALL_STEP_MIN ? 2 : waited >= CALL_STEP_MIN ? 1 : 0;
+    // Everyone asked said "not now", or the patient pressed "Search wider now": the next step at once.
+    if (opts.byPatient || (targets.length && targets.every(t => t.declined))) callStep = Math.min(2, callStep + 1);
+    const [acct] = callStep === 0 ? await sql`SELECT state FROM users WHERE id = ${row.account_id}` : [];
+    const state = callStep === 0 ? ((acct?.state as string | null) ?? '') : '';
+    found = await findRemoteDoctors({ specialty: callStep === 2 ? '' : row.specialty ?? '', mode: row.mode, state, lat: row.lat ?? null, lng: row.lng ?? null });
+  } else {
+    found = await findNearbyDoctors({
       specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
       city: row.city ?? '', pincode: row.pincode ?? '', maxFee: row.max_fee ?? null,
     });
-  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${row.id}`).map(t => Number(t.doctor_id)));
+  }
   const fresh = found.filter(d => !asked.has(d.doctor_id));
   if (fresh.length) await sendToDoctors(row, fresh);
-  const maxed = remote || radiusKm >= MAX_RADIUS_KM || row.lat == null;
+  const maxed = remote ? (callStep === 2 || (callStep === 1 && !row.specialty)) : radiusKm >= MAX_RADIUS_KM || row.lat == null;
   await sql`
     UPDATE care_requests SET widened_at = NOW(), widen_done = ${maxed}, radius_km = ${remote ? row.radius_km ?? null : radiusKm}
     WHERE id = ${row.id}`;
-  return { added: fresh.length, radiusKm: remote ? null : radiusKm, maxed, wide: remote };
+  return { added: fresh.length, radiusKm: remote ? null : radiusKm, maxed, wide: remote && callStep >= 1 };
 }
 
 /**
@@ -149,6 +167,41 @@ export async function addRemotePair(orig: Record<string, any>, mode: 'phone' | '
 }
 
 // ─── The watcher: once a minute ──────────────────────────────────────────────
+
+/**
+ * A clinic visit nobody has accepted, and the patient didn't ask for calls too:
+ * tell them once (push, the bell, email) that a call or a nearby clinic is there —
+ * a patient who closed the app would otherwise wait without knowing.
+ */
+async function nudgeDue(): Promise<number> {
+  const quiet = quietHours();
+  const due = await sql`
+    UPDATE care_requests cr SET patient_nudged_at = NOW()
+    WHERE cr.id IN (
+      SELECT r.id FROM care_requests r
+      WHERE r.status = 'open' AND r.expires_at > NOW() AND r.mode = 'clinic' AND r.pair_id IS NULL
+        AND r.fallback_mode IS NULL AND r.direct_doctor_id IS NULL AND r.patient_nudged_at IS NULL
+        AND r.created_at <= NOW() - make_interval(mins => CASE WHEN r.time_window = 'now' THEN ${fallbackAfterMin('now')}::int ELSE ${fallbackAfterMin('any')}::int END)
+        AND (${!quiet} OR r.time_window = 'now')
+      ORDER BY r.created_at LIMIT 20)
+    RETURNING cr.*`;
+  for (const row of due) {
+    try {
+      const link = `/patient/ask?watch=${row.id}`;
+      await addNotification(Number(row.account_id), {
+        type: 'care_no_doctor', title: 'No clinic doctor has accepted yet',
+        message: 'Talk to a doctor on a phone or video call, or call a clinic near you. Your request stays open.',
+        entityType: 'care_request', entityId: String(row.id), link,
+      });
+      const [u] = await sql`SELECT name, email FROM users WHERE id = ${row.account_id}`;
+      if (u?.email) {
+        const m = careRequestNoDoctorPatientEmail({ name: String(u.name ?? '').split(' ')[0] || 'there', complaint: row.complaint as string, link: `https://app.vyasaa.com${link}` });
+        sendMail(u.email as string, m.subject, m.html);
+      }
+    } catch (e) { console.error('[care nudge]', row.id, e); }
+  }
+  return due.length;
+}
 
 async function widenDue(): Promise<number> {
   // Claimed one at a time (widened_at moves on first), so two servers never widen the same request twice.
@@ -279,8 +332,8 @@ export function startCareWatch(): void {
     if (running) return;
     running = true;
     try {
-      const [w, f, r, t] = [await widenDue(), await fallbackDue(), await remindDue(), await teamDue()];
-      if (w + f + r + t) console.log(`[care watch] widened ${w}, calls added ${f}, reminders ${r}, team alerts ${t}`);
+      const [w, f, r, t, n] = [await widenDue(), await fallbackDue(), await remindDue(), await teamDue(), await nudgeDue()];
+      if (w + f + r + t + n) console.log(`[care watch] widened ${w}, calls added ${f}, reminders ${r}, team alerts ${t}, patients told ${n}`);
     } catch (e) {
       console.error('[care watch]', e);
       recordEvent('job_failed', 'Care request watcher could not run', { reason: e instanceof Error ? e.message.slice(0, 160) : '' });
