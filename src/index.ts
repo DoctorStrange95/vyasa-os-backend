@@ -37,6 +37,7 @@ import crmClinics from './routes/crmClinics';
 import readingsRouter from './routes/readings';
 import { doctorSide as doctorPartners, partnerSide as partnerLinks, inviteSide as partnerInvite, loginLinkSide } from './routes/doctorPartners';
 import { startFollowUpReminders } from './lib/followups';
+import { startCareWatch } from './lib/careFlow';
 import shareCards from './routes/shareCards';
 import { pro, proWebhook } from './routes/proBilling';
 import { announcements, adminAnnouncements } from './routes/announcements';
@@ -921,6 +922,7 @@ async function start() {
   await runMigrations();
   await loadBlocked();
   startFollowUpReminders();
+  startCareWatch();
   void startCampaignWorker().catch(e => console.error('[campaign worker start]', e));
   try {
     const n = await backfillMissingMrns();

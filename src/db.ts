@@ -1824,6 +1824,17 @@ export async function runMigrations() {
   // the first doctor to accept either gets the patient; the other closes ('pair_accepted').
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS pair_id INTEGER`;
   await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS closed_note TEXT`;
+  // Getting a request answered while the patient is away (lib/careFlow): the server widens the
+  // search, adds phone / video doctors if the patient agreed (fallback_mode), reminds doctors and
+  // tells the team when nobody has opened it.
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS widened_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS widen_done BOOLEAN NOT NULL DEFAULT false`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS fallback_mode TEXT`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS fallback_tried_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE care_requests ADD COLUMN IF NOT EXISTS team_alerted_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE care_request_targets ADD COLUMN IF NOT EXISTS reminders INTEGER NOT NULL DEFAULT 0`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_care_requests_open ON care_requests(created_at) WHERE status = 'open'`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS consultation_type TEXT DEFAULT 'offline'`;
   await sql`ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS meeting_link TEXT`;
   // Doctors take phone / video requests unless they switch them off.

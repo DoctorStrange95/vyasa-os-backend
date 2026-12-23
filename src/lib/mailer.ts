@@ -114,6 +114,8 @@ export async function sendMailNow(to: string, subject: string, html: string, hea
 
 /** Where people's replies should land (the team inbox, not no-reply). */
 const SUPPORT = process.env.SUPPORT_EMAIL || 'support@vyasaa.com';
+/** The Vyasa team's inbox, for alerts the team should act on. */
+export const TEAM_INBOX = SUPPORT;
 
 /** One email the person is expected to reply to — replies go to the team inbox. Throws if not sent. */
 export async function sendReplyableMail(to: string, subject: string, html: string, replyTo: string = SUPPORT): Promise<void> {
@@ -469,16 +471,32 @@ export function bookingDeclinedPatientEmail(d: { patientName: string; doctorName
 }
 
 /** A patient nearby is looking for a doctor of this speciality. */
-export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: string; complaint: string; when: string; area: string; age: string; mode?: string }): { subject: string; html: string } {
+export function newCareRequestDoctorEmail(d: { doctorName: string; specialty: string; complaint: string; when: string; area: string; age: string; mode?: string; reminder?: boolean }): { subject: string; html: string } {
   // What the patient asked for: a video call, a phone call, or a visit to the clinic.
   const wants = d.mode === 'video' ? 'a video consultation' : d.mode === 'phone' ? 'a phone consultation' : 'to see a doctor in person';
   return {
-    subject: `A patient near you is looking for ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`,
-    html: layout('New request from a patient nearby', `
+    subject: d.reminder
+      ? `Still waiting: a patient near you needs ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`
+      : `A patient near you is looking for ${d.specialty ? `a ${d.specialty} doctor` : 'a doctor'}`,
+    html: layout(d.reminder ? 'A patient is still waiting for a doctor' : 'New request from a patient nearby', `
       <p style="color:#475569;font-size:14px;line-height:1.7">Dear ${escapeHtml(d.doctorName)}, a patient ${d.area ? `(${escapeHtml(d.area)})` : ''} wants ${wants}.</p>
       <p style="color:#0f172a;font-size:14px;line-height:1.7"><b>Problem:</b> ${escapeHtml(d.complaint)}<br/><b>Patient:</b> ${escapeHtml(d.age)}<br/><b>When:</b> ${escapeHtml(d.when)}</p>
       <p style="color:#475569;font-size:13px;line-height:1.6">The first doctor to accept gets the appointment.</p>
       <p style="margin:22px 0"><a href="https://app.vyasaa.com/app/bookings" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">See the request →</a></p>`),
+  };
+}
+
+/** To the Vyasa team: a patient has waited and no doctor has even opened the request. */
+export function careRequestWaitingTeamEmail(d: { id: number; minutes: number; wants: string; complaint: string; patient: string; area: string; specialty: string; asked: { name: string; phone: string; clinic: string }[] }): { subject: string; html: string } {
+  const rows = d.asked.slice(0, 12).map(a => `<li>${escapeHtml(a.name)}${a.clinic ? ` · ${escapeHtml(a.clinic)}` : ''}${a.phone ? ` · <a href="tel:${escapeHtml(a.phone)}">${escapeHtml(a.phone)}</a>` : ''}</li>`).join('');
+  return {
+    subject: `A patient has waited ${d.minutes} min — no doctor has opened the request (#${d.id})`,
+    html: layout('A patient is waiting for a doctor', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">Request #${d.id}: ${escapeHtml(d.wants)}${d.area ? ` in ${escapeHtml(d.area)}` : ''}${d.specialty ? ` · ${escapeHtml(d.specialty)}` : ''}.</p>
+      <p style="color:#0f172a;font-size:14px;line-height:1.7"><b>Problem:</b> ${escapeHtml(d.complaint)}<br/><b>Patient:</b> ${escapeHtml(d.patient)}</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">${d.asked.length ? `Sent to ${d.asked.length} doctor${d.asked.length === 1 ? '' : 's'}, none has opened it. A call to their clinic may help:` : 'No doctor could be found for it.'}</p>
+      ${rows ? `<ul style="color:#0f172a;font-size:14px;line-height:1.8">${rows}</ul>` : ''}
+      <p style="margin:22px 0"><a href="https://app.vyasaa.com/crm/live" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Open CRM Live →</a></p>`),
   };
 }
 

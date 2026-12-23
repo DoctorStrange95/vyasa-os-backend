@@ -9,10 +9,11 @@ import { maybeEncrypt, maybeDecrypt } from '../lib/crypto';
 import { sendMail, emailCodeEmail, newPartnerSignupEmail, newBookingDoctorEmail } from '../lib/mailer';
 import { waNewBookingDoctor } from '../lib/whatsapp';
 import { findNearbyDoctors, findRemoteDoctors, requestExpiry, type NearbyDoctor } from '../lib/careMatch';
+import { addRemotePair, sendToDoctors, widenRequest, fallbackAfterMin, WIDEN_EVERY_MIN, CARE_MODES, CARE_WINDOWS } from '../lib/careFlow';
 import { notifyUser } from '../lib/realtime';
 import { photoUrl } from '../lib/doctorPhoto';
 import { addNotification, notifyClinicDesk } from '../lib/notify';
-import { newCareRequestDoctorEmail, newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
+import { newPartnerOrderEmail, partnerOrderUpdateEmail } from '../lib/mailer';
 import { findNearbyPartners, splitTests, matchTests } from '../lib/partnerMatch';
 import { creditSignup } from '../lib/referrals';
 import { sendPush } from '../lib/push';
@@ -1176,8 +1177,8 @@ router.get('/records/labs/:id/report', requireAuth, handle(async (req, res) => {
 }));
 
 // ─── Ask nearby doctors (in person) ─────────────────────────────────────────
-const WINDOWS: Record<string, string> = { now: 'Now (within 30 min)', morning: 'Morning (before 12 pm)', afternoon: 'Afternoon (12–5 pm)', evening: 'Evening (after 5 pm)', any: 'Any time' };
-const MODES: Record<string, string> = { clinic: 'At the clinic', phone: 'Phone call', video: 'Video call' };
+const WINDOWS = CARE_WINDOWS;
+const MODES = CARE_MODES;
 
 function careToApi(r: Record<string, any>) {
   return {
@@ -1196,6 +1197,14 @@ function careToApi(r: Record<string, any>) {
     done: r.status === 'accepted' && r.appt_status === 'completed',
     sentTo: Number(r.sent_to ?? 0), seenBy: Number(r.seen_by ?? 0), declinedBy: Number(r.declined_by ?? 0),
     radiusKm: r.radius_km == null ? null : Number(r.radius_km), byDistance: r.lat != null, area: r.city || r.pincode || '',
+    // The server keeps searching while the patient is away: when it next widens, and whether it can go further.
+    nextWidenAt: r.status === 'open' && !r.widen_done && !r.direct_doctor_id
+      ? new Date(new Date(r.widened_at ?? r.created_at).getTime() + WIDEN_EVERY_MIN * 60_000).toISOString() : null,
+    widenDone: !!r.widen_done,
+    // A clinic visit: phone / video doctors are asked too (the patient agreed) if no one accepts by this time.
+    fallbackMode: r.fallback_mode === 'phone' || r.fallback_mode === 'video' ? r.fallback_mode : null,
+    fallbackAt: (r.fallback_mode === 'phone' || r.fallback_mode === 'video') && r.created_at
+      ? new Date(new Date(r.created_at).getTime() + fallbackAfterMin(r.time_window) * 60_000).toISOString() : null,
     accepted: r.status === 'accepted' ? {
       doctorName: r.doctor_name ?? '', specialty: r.doctor_specialty ?? '', degrees: r.doctor_degrees ?? '', photoUrl: r.doctor_photo ?? '', clinicName: r.clinic_name ?? '', clinicAddress: r.clinic_address ?? '',
       clinicPhone: r.clinic_phone ?? '', time: r.accepted_time ?? '', lat: r.clinic_lat ?? null, lng: r.clinic_lng ?? null,
@@ -1216,6 +1225,9 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   const remote = mode !== 'clinic';
   // Telemedicine Practice Guidelines (2020): the patient agrees to a remote consult.
   if (remote && b.teleConsent !== true) fail('Please agree to a phone / video consultation');
+  // A clinic visit: "if no clinic doctor accepts in time, ask phone / video doctors too" — with the same consent.
+  const fallbackMode = !remote && (b.fallbackMode === 'phone' || b.fallbackMode === 'video') ? b.fallbackMode : null;
+  if (fallbackMode && b.teleConsent !== true) fail('Please agree to a phone / video consultation if no clinic doctor accepts');
   const date = str(b.date, 10);
   const today = todayIST();
   const week = new Date(Date.now() + 5.5 * 3_600_000 + 7 * 86_400_000).toISOString().slice(0, 10);
@@ -1273,40 +1285,13 @@ router.post('/care-requests', requireAuth, handle(async (req, res) => {
   const age = profile.dob ? Math.floor((Date.now() - new Date(profile.dob).getTime()) / (365.25 * 86_400_000)) : (profile.age ?? null);
   const [row] = await sql`
     INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
-                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode, direct_doctor_id)
+                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode, direct_doctor_id, fallback_mode)
     VALUES (${accountId}, ${profile.id}, ${name}, ${age}, ${profile.sex ?? null}, ${specialty || direct?.specialty || ''}, ${complaint}, ${date}, ${window},
-            ${lat}, ${lng}, ${city || state || null}, ${pincode || null}, ${remote ? null : radiusKm}, ${maxFee}, ${expires.toISOString()}, ${mode}, ${direct?.id ?? null})
+            ${lat}, ${lng}, ${city || state || null}, ${pincode || null}, ${remote ? null : radiusKm}, ${maxFee}, ${expires.toISOString()}, ${mode}, ${direct?.id ?? null}, ${fallbackMode})
     RETURNING *`;
   await sendToDoctors(row, doctors);
   res.status(201).json(careToApi({ ...row, sent_to: doctors.length, direct_doctor_name: direct?.name ?? null }));
 }));
-
-/** Add these doctors to a request: they see it pop up at once and get an email. */
-async function sendToDoctors(row: Record<string, any>, doctors: NearbyDoctor[]) {
-  const date = row.pref_date as string, window = row.time_window as string, specialty = (row.specialty as string) ?? '';
-  const complaint = row.complaint as string, city = (row.city as string) ?? '', pincode = (row.pincode as string) ?? '';
-  const how = MODES[row.mode as string] ?? 'At the clinic';
-  const when = `${how} · ${window === 'now' ? 'Now' : `${new Date(`${date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${WINDOWS[window] ?? 'Any time'}`}`;
-  const who = `${row.patient_age ?? '—'} yrs, ${row.patient_sex === 'F' ? 'female' : row.patient_sex === 'M' ? 'male' : 'other'}`;
-  // One insert for all of them (it used to be one database trip per doctor).
-  if (doctors.length) {
-    await sql`
-      INSERT INTO care_request_targets (request_id, doctor_id, clinic_id, distance_km)
-      SELECT ${row.id}, t.doctor_id, t.clinic_id, t.km
-      FROM unnest(${doctors.map(d => d.doctor_id)}::int[], ${doctors.map(d => d.clinic_id)}::text[], ${doctors.map(d => d.km)}::float8[])
-           AS t(doctor_id, clinic_id, km)
-      ON CONFLICT DO NOTHING`;
-  }
-  for (const d of doctors) {
-    // Pops up on the doctor's screen at once, wherever they are in the app.
-    notifyUser(d.doctor_id, 'care_request', { id: Number(row.id) });
-    void sendPush(d.doctor_id, { title: 'A patient near you needs a doctor', body: `${how} · tap to accept before someone else does`, link: '/app/bookings', tag: `care:${row.id}`, urgent: true });
-    if (!d.email) continue;
-    const area = d.km != null ? `about ${d.km < 1 ? '<1' : Math.round(d.km)} km from ${d.clinic_name}` : (city || pincode);
-    const m = newCareRequestDoctorEmail({ doctorName: d.name, specialty, complaint, when, area, age: who, mode: row.mode as string });
-    sendMail(d.email, m.subject, m.html);
-  }
-}
 
 // Few doctors nearby: ask phone / video doctors too, with the same details.
 // The two requests are linked — whichever is accepted first, the other closes.
@@ -1320,32 +1305,9 @@ router.post('/care-requests/:id/also-remote', requireAuth, handle(async (req, re
     SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${me}
       AND status = 'open' AND expires_at > NOW() AND mode = 'clinic' AND pair_id IS NULL`;
   if (!orig) { res.status(404).json({ error: 'This request is no longer open' }); return; }
-  const [acct] = await sql`SELECT state FROM users WHERE id = ${me}`;
-  const state = (acct?.state as string | null) ?? '';
-  let doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state, lat: orig.lat ?? null, lng: orig.lng ?? null });
-  if (!doctors.length && state) doctors = await findRemoteDoctors({ specialty: orig.specialty ?? '', mode, state: '', lat: orig.lat ?? null, lng: orig.lng ?? null });
-  // Not the doctors who already have the clinic request.
-  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${orig.id}`).map(t => Number(t.doctor_id)));
-  doctors = doctors.filter(d => !asked.has(d.doctor_id));
-  if (!doctors.length) {
-    res.status(404).json({ error: `No other doctors are taking ${mode} consults on Vyasa right now. Your request to doctors nearby is still open.` });
-    return;
-  }
-  const [row] = await sql`
-    INSERT INTO care_requests (account_id, profile_id, patient_name, patient_age, patient_sex, specialty, complaint, pref_date, time_window,
-                               lat, lng, city, pincode, radius_km, max_fee, expires_at, mode, pair_id)
-    VALUES (${me}, ${orig.profile_id}, ${orig.patient_name}, ${orig.patient_age}, ${orig.patient_sex}, ${orig.specialty}, ${orig.complaint},
-            ${orig.pref_date}, ${orig.time_window}, ${orig.lat}, ${orig.lng}, ${orig.city}, ${orig.pincode}, ${null}, ${null}, ${orig.expires_at}, ${mode}, ${orig.id})
-    RETURNING *`;
-  const [linked] = await sql`UPDATE care_requests SET pair_id = ${row.id} WHERE id = ${orig.id} AND pair_id IS NULL AND status = 'open' RETURNING id`;
-  if (!linked) {
-    // Accepted / cancelled / linked meanwhile: drop the new one before anyone sees it.
-    await sql`DELETE FROM care_requests WHERE id = ${row.id}`;
-    res.status(409).json({ error: 'This request changed just now — check its status' });
-    return;
-  }
-  await sendToDoctors(row, doctors);
-  res.status(201).json(careToApi({ ...row, sent_to: doctors.length }));
+  const r = await addRemotePair(orig, mode);
+  if ('error' in r) { res.status(r.status).json({ error: r.error }); return; }
+  res.status(201).json(careToApi({ ...r.row, sent_to: r.sentTo }));
 }));
 
 // Search wider: a larger distance (up to 50 km), plus doctors who became
@@ -1356,21 +1318,45 @@ router.post('/care-requests/:id/widen', requireAuth, handle(async (req, res) => 
     SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}
       AND status = 'open' AND expires_at > NOW()`;
   if (!row) { res.status(404).json({ error: 'This request is no longer open' }); return; }
-  const remote = row.mode === 'phone' || row.mode === 'video';
-  const current = Number(row.radius_km) || 10;
-  const radiusKm = Math.min(50, Math.max(current * 2, current + 5));
-  // Phone / video: widen from the state to all of India (and pick up newly available doctors).
-  const found = remote
-    ? await findRemoteDoctors({ specialty: row.specialty ?? '', mode: row.mode, state: '', lat: row.lat ?? null, lng: row.lng ?? null })
-    : await findNearbyDoctors({
-      specialty: row.specialty ?? '', lat: row.lat ?? null, lng: row.lng ?? null, radiusKm,
-      city: row.city ?? '', pincode: row.pincode ?? '', maxFee: row.max_fee ?? null,
-    });
-  const asked = new Set((await sql`SELECT doctor_id FROM care_request_targets WHERE request_id = ${row.id}`).map(t => Number(t.doctor_id)));
-  const fresh = found.filter(d => !asked.has(d.doctor_id));
-  if (fresh.length) await sendToDoctors(row, fresh);
-  if (!remote) await sql`UPDATE care_requests SET radius_km = ${radiusKm} WHERE id = ${row.id}`;
-  res.json({ added: fresh.length, radiusKm: remote ? null : radiusKm, maxed: remote || radiusKm >= 50 || row.lat == null, wide: remote });
+  res.json(await widenRequest(row));
+}));
+
+// No one has accepted yet: clinics near the patient they can call or book themselves,
+// nearest first — the doctors asked first, then any doctor if few match the speciality.
+router.get('/care-requests/:id/options', requireAuth, handle(async (req, res) => {
+  if (!patientOnly(req, res)) return;
+  const [row] = await sql`SELECT * FROM care_requests WHERE id = ${Number(req.params.id)} AND account_id = ${req.user!.userId}`;
+  if (!row) { res.status(404).json({ error: 'Request not found' }); return; }
+  const near = { lat: row.lat ?? null, lng: row.lng ?? null, radiusKm: 50, city: row.city ?? '', pincode: row.pincode ?? '', maxFee: null };
+  let found = await findNearbyDoctors({ specialty: row.specialty ?? '', ...near });
+  if (found.length < 3 && row.specialty) {
+    const seen = new Set(found.map(d => d.doctor_id));
+    found = [...found, ...(await findNearbyDoctors({ specialty: '', ...near })).filter(d => !seen.has(d.doctor_id))];
+  }
+  found = found.slice(0, 8);
+  if (!found.length) { res.json({ clinics: [] }); return; }
+  const info = await sql`
+    SELECT u.id, COALESCE(NULLIF(p.doctor_name, ''), u.name) AS name, u.specialty, u.profile_slug,
+           c.id AS clinic_id, c.name AS clinic_name, c.address, c.city, c.phone, c.fee, c.lat, c.lng,
+           EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(c.schedule, '[]'::jsonb)) d WHERE (d->>'open')::boolean) AS has_schedule
+    FROM unnest(${found.map(d => d.doctor_id)}::int[], ${found.map(d => d.clinic_id)}::text[]) AS f(doctor_id, clinic_id)
+    JOIN users u ON u.id = f.doctor_id
+    LEFT JOIN pad_settings p ON p.user_id = u.id
+    JOIN clinics c ON c.id = f.clinic_id`;
+  const byId = new Map(info.map(i => [Number(i.id), i]));
+  res.json({
+    clinics: found.map(d => {
+      const i = byId.get(d.doctor_id);
+      if (!i) return null;
+      return {
+        doctorName: String(i.name ?? ''), specialty: i.specialty ?? '', slug: i.profile_slug ?? '',
+        clinicName: i.clinic_name ?? '', address: [i.address, i.city].filter(Boolean).join(', '), phone: i.phone ?? '',
+        fee: i.fee == null ? null : Number(i.fee), km: d.km, lat: i.lat ?? null, lng: i.lng ?? null,
+        // Book a time on the doctor's own timetable (the clinic still confirms).
+        canBook: !!i.profile_slug && i.has_schedule === true,
+      };
+    }).filter(Boolean),
+  });
 }));
 
 router.get('/care-requests', requireAuth, handle(async (req, res) => {

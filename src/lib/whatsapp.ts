@@ -71,6 +71,16 @@ export function waNewBookingDoctor(doctorPhone: string, d: {
   sendWhatsApp(doctorPhone, 'new_booking_doctor', [d.patientName, d.patientPhone, d.date, d.time]);
 }
 
+// Template "patient_waiting_doctor":
+//   A patient is waiting for a doctor on Vyasa 🩺
+//   Wants: {{1}}
+//   Where: {{2}}
+//   Open Vyasa to accept before someone else does: https://app.vyasaa.com/app/bookings
+// (No patient name or problem: it may show on a lock screen.)
+export function waPatientWaitingDoctor(doctorPhone: string, d: { wants: string; where: string }): void {
+  sendWhatsApp(doctorPhone, 'patient_waiting_doctor', [d.wants, d.where || 'near your clinic']);
+}
+
 // Template "booking_confirmed_patient":
 //   Your appointment is confirmed ✅
 //   Doctor: Dr. {{1}}

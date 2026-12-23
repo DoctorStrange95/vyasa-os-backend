@@ -30,6 +30,8 @@ function pushText(n: { type: string; title: string; message: string }): { title:
   switch (n.type) {
     case 'campaign': return null;
     case 'booking_request': return { title: 'New booking request', body: 'Tap to see it and confirm a time', urgent: true };
+    case 'care_desk_booked': return { title: 'Your front desk booked a patient for you', body: 'Tap to see the time' };
+    case 'care_request_desk': return { title: 'A patient nearby needs a doctor', body: 'Tap to give them a time with your doctor', urgent: true };
     case 'payment_reported': return { title: 'A patient says they paid', body: 'Check and confirm to release the prescription' };
     case 'patient_files': return { title: 'A patient sent reports', body: 'Tap to view them before the visit' };
     case 'invite': return { title: n.title, body: n.message };
