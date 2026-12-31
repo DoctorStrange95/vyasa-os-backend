@@ -60,7 +60,15 @@ async function sendViaBrevoApi(to: string, subject: string, html: string, cc: st
 const TEAL = '#0d9488';
 const NAVY = '#0f2040';
 
-function layout(title: string, body: string): string {
+/** An optional picture across the top of an email, under the Vyasa header. */
+export interface EmailBanner { url: string; alt?: string; link?: string }
+const bannerRow = (b?: EmailBanner) => {
+  if (!b?.url || !/^https?:\/\//.test(b.url)) return '';
+  const img = `<img src="${escapeHtml(b.url)}" width="520" alt="${escapeHtml(b.alt ?? '')}" style="display:block;width:100%;max-width:520px;height:auto;border:0" />`;
+  return `<tr><td style="padding:0;line-height:0">${b.link ? `<a href="${escapeHtml(b.link)}">${img}</a>` : img}</td></tr>`;
+};
+
+function layout(title: string, body: string, banner?: EmailBanner): string {
   return `<!doctype html><html><body style="margin:0;padding:0;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif">
   <table width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 0">
     <tr><td align="center">
@@ -70,7 +78,7 @@ function layout(title: string, body: string): string {
             <td><img src="https://www.vyasaa.com/logo.png" width="36" height="36" alt="Vyasa" style="display:block;border-radius:8px" /></td>
             <td style="padding-left:12px"><span style="color:#ffffff;font-size:18px;font-weight:bold">Vyasa Integrated Healthcare</span></td>
           </tr></table>
-        </td></tr>
+        </td></tr>${bannerRow(banner)}
         <tr><td style="padding:28px">
           <h2 style="margin:0 0 14px;color:#0f172a;font-size:20px">${title}</h2>
           ${body}
@@ -186,13 +194,21 @@ export function colleagueInviteEmail(d: { inviter: string; specialty: string; no
 }
 
 /** A campaign email: the message, an optional button, the unsubscribe line and an open pixel. */
-export function campaignEmail(d: { title: string; bodyHtml: string; ctaLabel?: string; ctaUrl?: string; unsubscribeUrl: string; pixelUrl: string }): string {
+export function campaignEmail(d: { title: string; bodyHtml: string; ctaLabel?: string; ctaUrl?: string; unsubscribeUrl: string; pixelUrl: string; image?: EmailBanner }): string {
   const button = d.ctaLabel && d.ctaUrl
     ? `<p style="margin:24px 0"><a href="${d.ctaUrl}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">${escapeHtml(d.ctaLabel)}</a></p>` : '';
   return layout(d.title, `${d.bodyHtml}${button}
     <p style="color:#94a3b8;font-size:11px;line-height:1.6;margin-top:28px">You're receiving this because you have an account on Vyasa.
       <a href="${d.unsubscribeUrl}" style="color:#94a3b8">Unsubscribe from updates</a> — you'll still get messages about your bookings and orders.</p>
-    <img src="${d.pixelUrl}" width="1" height="1" alt="" style="display:block;border:0;width:1px;height:1px" />`);
+    <img src="${d.pixelUrl}" width="1" height="1" alt="" style="display:block;border:0;width:1px;height:1px" />`, d.image);
+}
+
+/** An email from the Vyasa team to one person (CRM → person → Email). Replies reach the team inbox. */
+export function directEmail(d: { title: string; bodyHtml: string; ctaLabel?: string; ctaUrl?: string; image?: EmailBanner }): string {
+  const button = d.ctaLabel && d.ctaUrl
+    ? `<p style="margin:24px 0"><a href="${escapeHtml(d.ctaUrl)}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">${escapeHtml(d.ctaLabel)}</a></p>` : '';
+  return layout(d.title, `${d.bodyHtml}${button}
+    <p style="color:#94a3b8;font-size:11px;line-height:1.6;margin-top:28px">Sent by the Vyasa team. Just reply to this email to reach us.</p>`, d.image);
 }
 
 export function escapeHtml(value: string): string {

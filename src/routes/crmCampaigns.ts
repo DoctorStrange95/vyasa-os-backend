@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express';
-import { createHmac } from 'crypto';
+import { createHmac, randomBytes } from 'crypto';
 import sql from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { loadPeople, filterPeople, type Person } from './crm';
-import { campaignEmail, escapeHtml, sendMailNow } from '../lib/mailer';
+import { campaignEmail, directEmail, escapeHtml, sendMailNow, sendReplyableMail, type EmailBanner } from '../lib/mailer';
+import { putFile, readFile, sniffType, storageReady } from '../lib/storage';
 import { notifyUser } from '../lib/realtime';
 import { getSettings } from '../lib/settings';
 import { recordEvent } from '../lib/events';
@@ -67,6 +68,7 @@ const paragraphs = (t: string) => t.split(/\n{2,}/).map(par =>
 function campaignToApi(c: Record<string, any>) {
   return {
     id: Number(c.id), name: c.name, channel: c.channel, push: !!c.push, subject: c.subject ?? '', body: c.body ?? '', ctaLabel: c.cta_label ?? '', ctaUrl: c.cta_url ?? '',
+    imageUrl: c.image_url ?? '', imageAlt: c.image_alt ?? '',
     audience: c.audience ?? {}, status: c.status, scheduledAt: c.scheduled_at ?? null, createdAt: c.created_at, startedAt: c.started_at ?? null, finishedAt: c.finished_at ?? null,
     stats: {
       recipients: Number(c.recipients ?? 0), sent: Number(c.n_sent ?? 0), failed: Number(c.n_failed ?? 0), queued: Number(c.n_queued ?? 0),
@@ -94,9 +96,103 @@ function fields(b: Record<string, unknown>) {
   return {
     name: str(b.name, 120) || 'Untitled campaign', channel, subject: str(b.subject, 200), body: str(b.body, 5000),
     cta_label: str(b.ctaLabel, 60) || null, cta_url: ctaUrl || null, audience: JSON.stringify(audienceOf(b.audience)),
-    push: b.push === true,
+    push: b.push === true, image_url: pictureUrl(b.imageUrl), image_alt: str(b.imageAlt, 150) || null,
   };
 }
+
+// ─── Email pictures ──────────────────────────────────────────────────────────
+// A picture for the top of an email lives in R2 under email-images/, with an id that
+// can't be guessed. Emails link to it on the app (app.vyasaa.com/mail-img/…), which
+// Cloudflare serves straight from R2 and keeps at the edge — so it shows even while
+// this server is asleep. Only pictures uploaded here are ever served that way.
+
+const PICTURE_FILE = /^([A-Za-z0-9_-]{16})\.(jpg|png|gif|webp)$/;
+const PICTURE_MAX = 3 * 1024 * 1024;
+const APP_ORIGIN = () => (process.env.FRONTEND_URL || 'https://app.vyasaa.com').replace(/\/$/, '');
+const LOCAL_APP = () => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(APP_ORIGIN());
+
+/** Where an email picture is reached. On a test computer the app can't serve it, so this server does. */
+function pictureBase(req: Request): string {
+  return LOCAL_APP() ? `${req.protocol}://${req.get('host')}/t/img` : `${APP_ORIGIN()}/mail-img`;
+}
+/** A picture address a campaign or email may use: https (or this test computer's own server). */
+function pictureUrl(v: unknown): string | null {
+  const u = str(v, 500);
+  if (!u) return null;
+  if (/^https:\/\//.test(u) || (LOCAL_APP() && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u))) return u;
+  throw new Error('The picture must be uploaded here (or be an https:// link)');
+}
+const bannerOf = (c: Record<string, any>, link?: string): EmailBanner | undefined =>
+  c.image_url ? { url: c.image_url, alt: c.image_alt || c.subject || c.name || '', link } : undefined;
+
+/** Upload a picture for an email (base64). Returns the address to put in the email. */
+campaigns.post('/images', async (req, res) => {
+  try {
+    if (!storageReady()) { res.status(503).json({ error: 'File storage (R2) isn\'t set up, so pictures can\'t be kept' }); return; }
+    const raw = str(req.body?.data, 6_000_000).replace(/^data:[^;]+;base64,/, '');
+    const body = Buffer.from(raw, 'base64');
+    if (!body.length) { res.status(400).json({ error: 'Choose a picture' }); return; }
+    if (body.length > PICTURE_MAX) { res.status(413).json({ error: 'The picture is over 3 MB — use a smaller one (about 1200 pixels wide is plenty)' }); return; }
+    const gif = body.subarray(0, 6).toString('latin1');
+    const mime = gif === 'GIF87a' || gif === 'GIF89a' ? 'image/gif' : sniffType(body);
+    if (!mime || mime === 'application/pdf') { res.status(415).json({ error: 'Use a JPG, PNG, GIF or WebP picture' }); return; }
+    const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' }[mime];
+    const id = randomBytes(12).toString('base64url');
+    const key = `email-images/${id}.${ext}`;
+    await putFile(key, body, mime);
+    await sql`INSERT INTO email_images (id, r2_key, mime, bytes, name, created_by)
+              VALUES (${id}, ${key}, ${mime}, ${body.length}, ${str(req.body?.name, 120) || null}, ${req.user!.userId})`;
+    res.status(201).json({ url: `${pictureBase(req)}/${id}.${ext}` });
+  } catch (e) { console.error('[email picture]', e); res.status(500).json({ error: 'Could not keep the picture' }); }
+});
+
+/** One email from the team to one person (CRM → person → Email), sent through Brevo. */
+campaigns.post('/direct/:userId', async (req, res) => {
+  try {
+    const uid = Number(req.params.userId);
+    const [u] = await sql`SELECT id, name, email, city FROM users WHERE id = ${uid}`;
+    if (!u) { res.status(404).json({ error: 'Not found' }); return; }
+    if (!/@/.test(String(u.email ?? '')) || /\.invalid$/i.test(String(u.email))) { res.status(400).json({ error: 'This person has no email address' }); return; }
+    const subject = personalise(str(req.body?.subject, 200), u as { name: string; city: string });
+    const body = personalise(str(req.body?.body, 5000), u as { name: string; city: string });
+    if (!subject || !body) { res.status(400).json({ error: 'Write a subject and a message' }); return; }
+    const ctaUrl = str(req.body?.ctaUrl, 500), ctaLabel = str(req.body?.ctaLabel, 60);
+    if (ctaUrl && !/^https:\/\//.test(ctaUrl)) { res.status(400).json({ error: 'The button link must start with https://' }); return; }
+    const imageUrl = pictureUrl(req.body?.imageUrl);
+    await sendReplyableMail(String(u.email), subject, directEmail({
+      title: escapeHtml(subject), bodyHtml: paragraphs(body),
+      ctaLabel: ctaLabel && ctaUrl ? ctaLabel : undefined, ctaUrl: ctaLabel && ctaUrl ? ctaUrl : undefined,
+      image: imageUrl ? { url: imageUrl, alt: str(req.body?.imageAlt, 150) || subject, link: ctaLabel && ctaUrl ? ctaUrl : undefined } : undefined,
+    }));
+    await sql`INSERT INTO email_logs (sent_by, recipient_id, recipient_email, recipient_name, template_name, subject)
+              VALUES (${req.user!.userId}, ${uid}, ${u.email}, ${u.name ?? ''}, 'crm_direct', ${subject})`;
+    res.json({ ok: true, to: u.email });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : 'Could not send';
+    if (/not set up/i.test(msg)) { res.status(503).json({ error: 'Email sending isn\'t set up yet — add the Brevo key in Render (see Health)' }); return; }
+    if (/picture must/i.test(msg)) { res.status(400).json({ error: msg }); return; }
+    console.error('[crm direct email]', e);
+    recordEvent('email_failed', 'CRM email to one person not sent', { reason: msg.slice(0, 200) });
+    res.status(502).json({ error: 'The email could not be sent. Please try again.' });
+  }
+});
+
+/** The picture itself, for email clients (normally reached through the app's /mail-img/ helper). */
+tracking.get('/img/:file', async (req, res) => {
+  const m = PICTURE_FILE.exec(String(req.params.file));
+  if (!m) { res.status(404).end(); return; }
+  try {
+    const [row] = await sql`SELECT r2_key, mime FROM email_images WHERE id = ${m[1]}`;
+    if (!row) { res.status(404).end(); return; }
+    const f = await readFile(String(row.r2_key));
+    res.setHeader('Content-Type', String(row.mime));
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    // Email apps and the CRM preview show it from other addresses (the default allows only this one).
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.end(f.body);
+  } catch (e) { console.error('[email picture read]', e); res.status(404).end(); }
+});
 
 // ─── Admin ───────────────────────────────────────────────────────────────────
 campaigns.get('/', async (_req, res) => {
@@ -141,8 +237,8 @@ campaigns.post('/', async (req, res) => {
   try {
     const f = fields(req.body ?? {});
     const [c] = await sql`
-      INSERT INTO crm_campaigns (name, channel, subject, body, cta_label, cta_url, audience, push, created_by)
-      VALUES (${f.name}, ${f.channel}, ${f.subject}, ${f.body}, ${f.cta_label}, ${f.cta_url}, ${f.audience}::jsonb, ${f.push}, ${req.user!.userId}) RETURNING id`;
+      INSERT INTO crm_campaigns (name, channel, subject, body, cta_label, cta_url, audience, push, image_url, image_alt, created_by)
+      VALUES (${f.name}, ${f.channel}, ${f.subject}, ${f.body}, ${f.cta_label}, ${f.cta_url}, ${f.audience}::jsonb, ${f.push}, ${f.image_url}, ${f.image_alt}, ${req.user!.userId}) RETURNING id`;
     res.status(201).json(campaignToApi((await campaignById(Number(c.id)))!));
   } catch (e) { res.status(400).json({ error: e instanceof Error ? e.message : 'Could not save' }); }
 });
@@ -152,7 +248,7 @@ campaigns.put('/:id', async (req, res) => {
     const f = fields(req.body ?? {});
     const [c] = await sql`
       UPDATE crm_campaigns SET name = ${f.name}, channel = ${f.channel}, subject = ${f.subject}, body = ${f.body}, cta_label = ${f.cta_label},
-        cta_url = ${f.cta_url}, audience = ${f.audience}::jsonb, push = ${f.push}
+        cta_url = ${f.cta_url}, audience = ${f.audience}::jsonb, push = ${f.push}, image_url = ${f.image_url}, image_alt = ${f.image_alt}
       WHERE id = ${Number(req.params.id)} AND status = 'draft' RETURNING id`;
     if (!c) { res.status(409).json({ error: 'Only a draft can be changed' }); return; }
     res.json(campaignToApi((await campaignById(Number(c.id)))!));
@@ -170,6 +266,7 @@ campaigns.post('/:id/test', async (req, res) => {
     await sendMailNow(me.email as string, `[Test] ${personalise(c.subject || c.name, me as { name: string; city: string })}`, campaignEmail({
       title: personalise(c.subject || c.name, me as { name: string; city: string }), bodyHtml: paragraphs(personalise(c.body, me as { name: string; city: string })),
       ctaLabel: c.cta_label ?? undefined, ctaUrl: c.cta_url ?? undefined, unsubscribeUrl: `${API()}/t/u/${t}`, pixelUrl: `${API()}/t/o/${t}.gif`,
+      image: bannerOf(c, c.cta_url ?? undefined),
     }));
     res.json({ ok: true, to: me.email });
   } catch (e) { console.error('[campaign test]', e); res.status(500).json({ error: e instanceof Error ? e.message : 'Could not send the test' }); }
@@ -320,6 +417,7 @@ export async function tick(): Promise<void> {
             title: subject, bodyHtml: paragraphs(personalise(c.body, u as { name: string; city: string })),
             ctaLabel: c.cta_label ?? undefined, ctaUrl: c.cta_url ? `${API()}/t/c/${t}` : undefined,
             unsubscribeUrl: `${API()}/t/u/${t}`, pixelUrl: `${API()}/t/o/${t}.gif`,
+            image: bannerOf(c, c.cta_url ? `${API()}/t/c/${t}` : undefined),
           }), { 'List-Unsubscribe': `<${API()}/t/u/${t}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
           await sql`UPDATE crm_campaign_recipients SET status = 'sent', sent_at = NOW() WHERE campaign_id = ${cid} AND user_id = ${uid}`;
           await sql`INSERT INTO email_logs (sent_by, recipient_id, recipient_email, recipient_name, template_name, subject)

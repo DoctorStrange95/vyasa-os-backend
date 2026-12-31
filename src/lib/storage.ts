@@ -43,6 +43,13 @@ export async function fileLink(key: string, filename: string, mime: string, seco
   }), { expiresIn: seconds });
 }
 
+/** The file's bytes, for the few files that are served publicly (email pictures). */
+export async function readFile(key: string): Promise<{ body: Buffer; mime: string }> {
+  const r = await s3().send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
+  const bytes = await r.Body!.transformToByteArray();
+  return { body: Buffer.from(bytes), mime: r.ContentType ?? 'application/octet-stream' };
+}
+
 export async function deleteFile(key: string): Promise<void> {
   await s3().send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }));
 }

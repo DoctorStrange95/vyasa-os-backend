@@ -1348,6 +1348,21 @@ export async function runMigrations() {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)`;
   await sql`ALTER TABLE crm_campaigns ADD COLUMN IF NOT EXISTS push BOOLEAN NOT NULL DEFAULT false`;
+  // Pictures for emails (a campaign banner, or one in an email to one person). Kept in R2 under
+  // email-images/ with an id that can't be guessed; only these are ever served publicly
+  // (by the app's /mail-img/ helper), so health records stay private.
+  await sql`
+    CREATE TABLE IF NOT EXISTS email_images (
+      id TEXT PRIMARY KEY,
+      r2_key TEXT NOT NULL,
+      mime TEXT NOT NULL,
+      bytes INTEGER,
+      name TEXT,
+      created_by INTEGER,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`;
+  await sql`ALTER TABLE crm_campaigns ADD COLUMN IF NOT EXISTS image_url TEXT`;
+  await sql`ALTER TABLE crm_campaigns ADD COLUMN IF NOT EXISTS image_alt TEXT`;
   // Follow-up reminders sent to patients (one per visit and account).
   await sql`
     CREATE TABLE IF NOT EXISTS followup_reminders (
