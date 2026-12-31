@@ -6,6 +6,7 @@ import { addNotification } from '../lib/notify';
 import { storageReady } from '../lib/storage';
 import { cleanSetting, DEFAULTS, getSettings, saveSetting } from '../lib/settings';
 import { relayHealth } from './calls';
+import { consultDraftReminderEmail, sendMail } from '../lib/mailer';
 
 // ─── CRM: Live · Attention · Health · Settings ───────────────────────────────
 // What's happening now, which places need help, what's broken, and every
@@ -315,6 +316,54 @@ function byPerson(rows: VisitorRow[]): VisitorRow[] {
   }
   return [...m.values()];
 }
+
+// ─── Unfinished consult forms: counts, and one reminder email each ───────────
+// Counts only — never names, numbers or problems. A form counts as finished once that email's account
+// has sent any request since, however they got there.
+async function draftCounts() {
+  await sql`DELETE FROM consult_drafts WHERE created_at < NOW() - INTERVAL '30 days'`;
+  const [c] = await sql`
+    WITH d AS (
+      SELECT cd.*, EXISTS (
+        SELECT 1 FROM care_requests cr JOIN users u ON u.id = cr.account_id
+        WHERE cd.email IS NOT NULL AND lower(u.email) = cd.email AND cr.created_at >= cd.created_at
+      ) AS finished_elsewhere
+      FROM consult_drafts cd
+    ), w AS (SELECT *, (done_at IS NULL AND NOT finished_elsewhere) AS waiting FROM d)
+    SELECT COUNT(*) FILTER (WHERE waiting)::int AS open,
+           COUNT(*) FILTER (WHERE waiting AND email IS NOT NULL)::int AS with_email,
+           COUNT(*) FILTER (WHERE waiting AND email IS NULL AND has_phone)::int AS phone_only,
+           COUNT(*) FILTER (WHERE waiting AND email IS NOT NULL AND reminded_at IS NULL AND updated_at < NOW() - INTERVAL '30 minutes')::int AS can_remind,
+           COUNT(*) FILTER (WHERE reminded_at IS NOT NULL)::int AS reminded,
+           COUNT(*) FILTER (WHERE NOT waiting)::int AS finished
+    FROM w`;
+  return { open: c.open, withEmail: c.with_email, phoneOnly: c.phone_only, canRemind: c.can_remind, reminded: c.reminded, finished: c.finished };
+}
+
+router.get('/consult-drafts', async (_req: Request, res: Response) => {
+  try { res.json(await draftCounts()); }
+  catch (e) { console.error('[crm drafts]', e); res.status(500).json({ error: 'Could not load' }); }
+});
+
+/** POST /consult-drafts/remind — one email to each unfinished form with an email (not in the last 30 minutes). */
+router.post('/consult-drafts/remind', async (_req: Request, res: Response) => {
+  try {
+    const rows = await sql`
+      UPDATE consult_drafts cd SET reminded_at = NOW()
+      WHERE cd.done_at IS NULL AND cd.email IS NOT NULL AND cd.reminded_at IS NULL
+        AND cd.updated_at < NOW() - INTERVAL '30 minutes' AND cd.created_at > NOW() - INTERVAL '30 days'
+        AND NOT EXISTS (
+          SELECT 1 FROM care_requests cr JOIN users u ON u.id = cr.account_id
+          WHERE lower(u.email) = cd.email AND cr.created_at >= cd.created_at)
+      RETURNING cd.token, cd.email`;
+    const app = (process.env.FRONTEND_URL || 'https://app.vyasaa.com').replace(/\/$/, '');
+    for (const r of rows) {
+      const m = consultDraftReminderEmail(`${app}/patient/ask?draft=${encodeURIComponent(String(r.token))}`);
+      sendMail(String(r.email), m.subject, m.html);
+    }
+    res.json({ sent: rows.length, ...(await draftCounts()) });
+  } catch (e) { console.error('[crm drafts remind]', e); res.status(500).json({ error: 'Could not send' }); }
+});
 
 router.get('/visitors', async (req: Request, res: Response) => {
   const days = [1, 7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;

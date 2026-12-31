@@ -179,6 +179,18 @@ export function followUpReminderEmail(d: { name: string; forWhom: string; doctor
   };
 }
 
+/** To someone who filled the consult form but didn't finish: one reminder, no health details in it. */
+export function consultDraftReminderEmail(link: string): { subject: string; html: string } {
+  return {
+    subject: 'Your doctor consultation is one step away',
+    html: layout('Your request is saved', `
+      <p style="color:#475569;font-size:14px;line-height:1.7">You started a request to consult a doctor on Vyasa, but it wasn't sent to doctors yet.</p>
+      <p style="color:#475569;font-size:14px;line-height:1.7">Your details are saved. Tap below, check them, and send — a doctor can call or see you soon after.</p>
+      <p style="margin:22px 0"><a href="${link}" style="background:${TEAL};color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;font-size:14px">Continue my request →</a></p>
+      <p style="color:#94a3b8;font-size:12px;line-height:1.6">Already sorted, or didn't ask for this? You can ignore this email — we won't remind you again. The saved details are deleted after 30 days.</p>`),
+  };
+}
+
 /** A doctor's one-time invitation to a colleague. */
 export function colleagueInviteEmail(d: { inviter: string; specialty: string; note: string; link: string }): { subject: string; html: string } {
   const who = escapeHtml(d.inviter);

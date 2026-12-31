@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { createHash, randomInt, randomUUID } from 'crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
 import sql from '../db';
 import { requireAuth, AuthPayload } from '../middleware/auth';
@@ -808,6 +808,56 @@ router.post('/quick-verify', handle(async (req, res) => {
 }));
 
 // ─── POST /portal/reset-password — for every kind of account ────────────────
+// ─── Unfinished consult forms (signed-out visitors) ──────────────────────────
+// Saved when the visitor agrees and taps "Yes, send", and again when they give an email at the last step.
+// The token is the only key: it opens the form again from the reminder email.
+const DRAFT_TOKEN = /^[A-Za-z0-9_-]{24,64}$/;
+
+/** POST /portal/consult-draft — { token?, form, email? } → { token } */
+router.post('/consult-draft', handle(async (req, res) => {
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const form = b.form && typeof b.form === 'object' && !Array.isArray(b.form) ? JSON.stringify(b.form) : '';
+  if (!form || form.length > 6000) fail('Nothing to save');
+  const email = str(b.email, 160).toLowerCase();
+  const mail = emailOk(email) ? email : null;
+  const g = (b.form as { g?: { phone?: unknown } }).g;
+  const hasPhone = String(g?.phone ?? '').replace(/\D/g, '').length >= 10;
+  const given = typeof b.token === 'string' && DRAFT_TOKEN.test(b.token) ? b.token : '';
+  if (given) {
+    const [row] = await sql`
+      UPDATE consult_drafts SET form = ${maybeEncrypt(form)}, email = COALESCE(${mail}, email), has_phone = ${hasPhone}, updated_at = NOW()
+      WHERE token = ${given} AND done_at IS NULL RETURNING token`;
+    if (row) { res.json({ token: given }); return; }
+  }
+  const token = randomBytes(24).toString('base64url');
+  await sql`INSERT INTO consult_drafts (token, form, email, has_phone) VALUES (${token}, ${maybeEncrypt(form)}, ${mail}, ${hasPhone})`;
+  res.json({ token });
+}));
+
+/** GET /portal/consult-draft/:token — the saved form, to continue it (from the reminder email). */
+router.get('/consult-draft/:token', handle(async (req, res) => {
+  const token = String(req.params.token ?? '');
+  const [row] = DRAFT_TOKEN.test(token) ? await sql`
+    SELECT form FROM consult_drafts cd WHERE cd.token = ${token} AND cd.done_at IS NULL
+      AND cd.created_at > NOW() - INTERVAL '30 days'
+      -- Sent since from that email's account (any way): the link is used up, so it can never send twice.
+      AND NOT EXISTS (
+        SELECT 1 FROM care_requests cr JOIN users u ON u.id = cr.account_id
+        WHERE cd.email IS NOT NULL AND lower(u.email) = cd.email AND cr.created_at >= cd.created_at)` : [];
+  if (!row) { res.status(404).json({ error: 'This link has expired, or the request was already sent.' }); return; }
+  let form: unknown = null;
+  try { form = JSON.parse(maybeDecrypt(row.form as string) ?? 'null'); } catch { form = null; }
+  if (!form) { res.status(404).json({ error: 'This link has expired, or the request was already sent.' }); return; }
+  res.json({ form });
+}));
+
+/** POST /portal/consult-draft/:token/done — the request went to doctors: never remind. */
+router.post('/consult-draft/:token/done', handle(async (req, res) => {
+  const token = String(req.params.token ?? '');
+  if (DRAFT_TOKEN.test(token)) await sql`UPDATE consult_drafts SET done_at = NOW() WHERE token = ${token} AND done_at IS NULL`;
+  res.json({ ok: true });
+}));
+
 router.post('/reset-password', handle(async (req, res) => {
   const email = str(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';

@@ -143,6 +143,8 @@ app.use('/portal/claim-record', authLimiter);
 app.use('/portal/link', authLimiter);
 app.use('/auth/google', authLimiter);
 app.use('/portal/email-code', authLimiter);
+// Saving a consult form someone hasn't finished: its own allowance (never eats into sign-in attempts).
+app.use('/portal/consult-draft', rateLimit({ windowMs: 15 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many tries. Please wait a few minutes.' } }));
 app.use('/portal/quick-code', authLimiter);
 app.use('/portal/quick-verify', authLimiter);
 app.use('/portal/signup', authLimiter);

@@ -2049,6 +2049,20 @@ export async function runMigrations() {
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS released_by TEXT`;
   await sql`ALTER TABLE partner_orders ADD COLUMN IF NOT EXISTS report_no TEXT`;
 
+  // A consult form a signed-out visitor filled and agreed to send, but didn't finish signing in for.
+  // Kept 30 days so the team can send one "continue your request" email. form and phone are encrypted.
+  await sql`
+    CREATE TABLE IF NOT EXISTS consult_drafts (
+      token TEXT PRIMARY KEY,
+      form TEXT NOT NULL,
+      email TEXT,
+      has_phone BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW(),
+      done_at TIMESTAMPTZ,
+      reminded_at TIMESTAMPTZ
+    )`;
+
   // ── Backfill: every practising user gets a tenant id ──────────────────────
   // Runs before the row-level backfill below, so rescued records are filed
   // under the clinic their owner ends up with rather than a placeholder.
