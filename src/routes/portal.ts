@@ -655,7 +655,7 @@ router.post('/mrn-login', handle(async (req, res) => {
   if (Number(recent?.n) >= 6) { res.status(429).json({ error: 'Too many codes asked for. Try again in an hour, or use your password.' }); return; }
   const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
   await sql`INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (${email}, 'login', ${hashCode(email, 'login', code)}, NOW() + make_interval(mins => ${CODE_MINUTES}))`;
-  const mail = emailCodeEmail(code, 'login');
+  const mail = emailCodeEmail(code, 'login', 'mrn');
   sendMail(email, mail.subject, mail.html);
   res.json({ codeSent: true, to: MRN_MASK(email) });
 }));
@@ -725,6 +725,86 @@ router.post('/signup', handle(async (req, res) => {
     accessToken, refreshToken,
     user: { id: user.id, name: user.name, email: user.email, role: user.role, clinicId: '', approvalStatus: user.approval_status },
   });
+}));
+
+// ─── Patients by email code only: no password to make up ────────────────────
+// Used by the consult form's last step (a signed-out visitor) and "Email me a sign-in code".
+// The code proves the email is theirs; a password can be chosen later ("Forgot password").
+// Patient accounts only: a doctor's, clinic's or partner's email never signs in this way.
+
+/** POST /portal/quick-code — { email, intent?: 'signin' } → a 6-digit code: sign-in if the account exists, sign-up if not. */
+router.post('/quick-code', handle(async (req, res) => {
+  const email = str(req.body?.email, 160).toLowerCase();
+  if (!emailOk(email)) fail('Enter a valid email address');
+  const [user] = await sql`SELECT id, role FROM users WHERE email = ${email}`;
+  if (user && user.role !== 'patient') {
+    res.status(409).json({ error: 'This email is used for a doctor, clinic or partner account on Vyasa. Use another email for your patient account.' });
+    return;
+  }
+  if (!user && req.body?.intent === 'signin') { res.status(404).json({ error: 'No Vyasa account uses this email yet.', noAccount: true }); return; }
+  const purpose = user ? 'login' : 'signup';
+  const [recent] = await sql`
+    SELECT COUNT(*)::int AS n, MAX(created_at) AS last FROM email_codes
+    WHERE email = ${email} AND purpose = ${purpose} AND created_at > NOW() - INTERVAL '1 hour'`;
+  if (recent?.last && Date.now() - new Date(recent.last).getTime() < 45_000) {
+    res.status(429).json({ error: 'A code was just sent. Wait a minute before asking for another.' }); return;
+  }
+  if (Number(recent?.n) >= 6) { res.status(429).json({ error: 'Too many codes asked for. Try again in an hour.' }); return; }
+  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  await sql`
+    INSERT INTO email_codes (email, purpose, code_hash, expires_at)
+    VALUES (${email}, ${purpose}, ${hashCode(email, purpose, code)}, NOW() + make_interval(mins => ${CODE_MINUTES}))`;
+  const mail = emailCodeEmail(code, purpose, 'email');
+  sendMail(email, mail.subject, mail.html);
+  res.json({ ok: true, existing: !!user });
+}));
+
+/**
+ * POST /portal/quick-verify — { email, code, name?, phone?, age?, sex? } → signed in.
+ * An existing patient is signed in (their details are left as they are). A new email makes the
+ * account: the name is needed; mobile, age and sex fill their own profile when given.
+ */
+router.post('/quick-verify', handle(async (req, res) => {
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const email = str(b.email, 160).toLowerCase();
+  if (!emailOk(email)) fail('Enter a valid email address');
+  const code = str(b.code, 6);
+  const signIn = async (u: Record<string, any>, isNew: boolean) => {
+    const payload: AuthPayload = { userId: Number(u.id), email: u.email, role: 'patient', clinicId: '', name: u.name, approvalStatus: u.approval_status };
+    const { accessToken, refreshToken } = makeTokens(payload);
+    await sql`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (${u.id}, ${refreshToken}, ${new Date(Date.now() + 30 * 86_400_000).toISOString()})`;
+    logLoginSession(req, { id: Number(u.id), name: u.name, email: u.email, role: 'patient' }).catch(() => {});
+    res.status(isNew ? 201 : 200).json({ accessToken, refreshToken, isNew,
+      user: { id: u.id, name: u.name, email: u.email, role: 'patient', clinicId: '', approvalStatus: u.approval_status } });
+  };
+  const [user] = await sql`SELECT id, name, email, role, approval_status FROM users WHERE email = ${email}`;
+  if (user) {
+    if (user.role !== 'patient') fail('This email is used for a doctor, clinic or partner account on Vyasa. Use another email for your patient account.');
+    if (user.approval_status === 'suspended') { res.status(403).json({ error: 'This account has been blocked. Please contact support@vyasaa.com.' }); return; }
+    if (!(await useCode(email, 'login', code))) fail('That code is wrong or has expired. Ask for a new one.');
+    return signIn(user, false);
+  }
+  // A new patient: check the details before using up the code, so a typo doesn't cost a new code.
+  const details = cleanProfile({ name: b.name, phone: b.phone, ...(b.age !== undefined && b.age !== '' ? { age: b.age } : {}), ...(b.sex ? { sex: b.sex } : {}) }, true);
+  if (!details.name) fail('Enter your full name');
+  if (!(await useCode(email, 'signup', code))) fail('That code is wrong or has expired. Ask for a new one.');
+  const name = details.name as string;
+  const phone = (details.phone as string | null | undefined) ?? null;
+  let created: Record<string, any>;
+  try {
+    [created] = await sql`
+      INSERT INTO users (name, email, password_hash, role, phone, approval_status, public_profile_enabled, accepting_patients, show_in_directory, password_set)
+      VALUES (${name}, ${email}, ${await bcrypt.hash(randomUUID(), 10)}, 'patient', ${phone}, 'approved', false, false, false, false)
+      RETURNING id, name, email, role, approval_status`;
+  } catch {
+    res.status(409).json({ error: 'This email already has a Vyasa account. Ask for a new code to sign in.' }); return;
+  }
+  await creditSignup(Number(created.id), b.refCode, b.refSource);
+  await sql`
+    INSERT INTO patient_profiles (id, account_id, relation, name, age, sex, phone)
+    VALUES (${`pp-${randomUUID()}`}, ${created.id}, 'self', ${maybeEncrypt(name)}, ${(details.age as number | undefined) ?? null},
+            ${(details.sex as string | undefined) ?? null}, ${maybeEncrypt(phone)})`;
+  return signIn(created, true);
 }));
 
 // ─── POST /portal/reset-password — for every kind of account ────────────────

@@ -12,6 +12,7 @@ export interface AppSettings {
   campaignDailyCap: number;          // campaign emails a day
   doctorCertificateRequired: boolean;// doctors must upload their registration certificate at sign-up
   proPopupEnabled: boolean;          // show the Pro / prelaunch popup after sign-in at all
+  guestConsult: boolean;             // a signed-out visitor fills the consult form first, signs in at the last step
   plans: Plans;                      // price per kind of account (doctor, clinic, pharmacy, lab)
 }
 
@@ -30,6 +31,7 @@ export const DEFAULTS = (): AppSettings => ({
   campaignDailyCap: Math.max(1, Number(process.env.CRM_DAILY_EMAIL_CAP) || 250),
   doctorCertificateRequired: true,
   proPopupEnabled: true,
+  guestConsult: false,
   plans: {
     doctor: { price: 499, list: 999, on: true },
     clinic: { price: 1999, list: 2999, on: true },
@@ -63,6 +65,7 @@ export function cleanSetting(key: string, v: unknown): { value: unknown } | { er
     case 'freeUntil': return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? { value: v } : { error: 'Choose a date' };
     case 'proPaymentsEnabled':
     case 'proPopupEnabled':
+    case 'guestConsult':
     case 'doctorCertificateRequired': return typeof v === 'boolean' ? { value: v } : { error: 'Choose on or off' };
     case 'proPrice': { const n = Math.round(Number(v)); return n >= 1 && n <= 100000 ? { value: n } : { error: 'Enter a price between ₹1 and ₹1,00,000' }; }
     case 'proListPrice': { const n = Math.round(Number(v)); return n >= 0 && n <= 100000 ? { value: n } : { error: 'Enter 0 or a price' }; }

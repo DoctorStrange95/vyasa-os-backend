@@ -345,7 +345,8 @@ router.get('/visitors', async (req: Request, res: Response) => {
         COUNT(*) FILTER (WHERE event_type IN ('page_view', 'web_view'))::int AS views,
         bool_or((event_type = 'web_tap' AND metadata->>'kind' IN ('consult', 'video', 'find', 'doctor', 'patient_signup'))
                 OR path ~ '^/(patient/ask|dr/|find|doctors-in/|specialists/|consult-online)') AS looked,
-        bool_or(site IS DISTINCT FROM 'web' AND path ~ '^/(login|signup/patient)') AS signin_page,
+        -- The sign-in page, or the consult form's own last step ("save it to your account") for a signed-out visitor.
+        bool_or((site IS DISTINCT FROM 'web' AND path ~ '^/(login|signup/patient)') OR event_type = 'consult_last_step') AS signin_page,
         bool_or(user_id IS NOT NULL) AS signed,
         bool_or((site = 'web' AND path ~ '^/(doctors|pharmacy|labs)$')
                 OR (event_type = 'web_tap' AND metadata->>'kind' IN ('doctor_signup', 'clinic_signup', 'pharmacy_signup', 'lab_signup'))) AS pro_interest,
@@ -441,6 +442,6 @@ publicSettings.get('/', async (_req: Request, res: Response) => {
   try {
     const st = await getSettings();
     res.setHeader('Cache-Control', 'public, max-age=60');
-    res.json({ freeUntil: st.freeUntil, proPaymentsEnabled: st.proPaymentsEnabled, doctorCertificateRequired: st.doctorCertificateRequired, proPopupEnabled: st.proPopupEnabled });
-  } catch { res.json({ freeUntil: DEFAULTS().freeUntil, proPaymentsEnabled: false, doctorCertificateRequired: true, proPopupEnabled: true }); }
+    res.json({ freeUntil: st.freeUntil, proPaymentsEnabled: st.proPaymentsEnabled, doctorCertificateRequired: st.doctorCertificateRequired, proPopupEnabled: st.proPopupEnabled, guestConsult: st.guestConsult });
+  } catch { res.json({ freeUntil: DEFAULTS().freeUntil, proPaymentsEnabled: false, doctorCertificateRequired: true, proPopupEnabled: true, guestConsult: false }); }
 });

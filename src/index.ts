@@ -143,6 +143,8 @@ app.use('/portal/claim-record', authLimiter);
 app.use('/portal/link', authLimiter);
 app.use('/auth/google', authLimiter);
 app.use('/portal/email-code', authLimiter);
+app.use('/portal/quick-code', authLimiter);
+app.use('/portal/quick-verify', authLimiter);
 app.use('/portal/signup', authLimiter);
 app.use('/portal/reset-password', authLimiter);
 
