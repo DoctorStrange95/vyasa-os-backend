@@ -260,6 +260,179 @@ router.put('/settings/:key', async (req: Request, res: Response) => {
   } catch (e) { console.error('[crm setting save]', e); res.status(500).json({ error: 'Could not save' }); }
 });
 
+// ─── Visitors: where people come from and where they stop ───────────────────
+// Built from page_events: the website and the app send each visit with one anonymous
+// visitor id. Once that visitor signs in, the id is linked to the account, so the
+// account's consult requests and bookings tell us who reached the end.
+// Counts only — no names. Vyasa's own team (doctors, staff, admins with older
+// accounts) is left out, so their daily use doesn't swamp the numbers.
+
+const VISIT_BOT = 'bot|crawl|spider|slurp|facebookexternalhit|headless|lighthouse|pingdom|uptime|preview';
+
+/** Midnight in India, `daysBack` days ago. */
+function istMidnight(daysBack: number): Date {
+  const ist = new Date(Date.now() + 330 * 60_000);
+  ist.setUTCHours(0, 0, 0, 0);
+  return new Date(ist.getTime() - 330 * 60_000 - daysBack * 86_400_000);
+}
+
+/** A plain name for the page someone first landed on. */
+function landingLabel(site: string | null, p: string | null): string {
+  if (!p) return 'Unknown';
+  const web = site === 'web';
+  if (p.startsWith('/dr/')) return 'Doctor profile pages';
+  if (p.startsWith('/doctors-in/')) return 'Doctors-in-city pages';
+  if (p.startsWith('/specialists/')) return 'Specialist pages';
+  if (/^\/(pharmacies-in|labs-in)\//.test(p)) return 'Pharmacy / lab city pages';
+  if (web) return p === '/' ? 'Website home' : `Website ${p}`.slice(0, 60);
+  if (p === '/') return 'App home';
+  if (p.startsWith('/login')) return 'Sign-in page';
+  if (p.startsWith('/signup/patient')) return 'Patient sign-up';
+  if (p.startsWith('/patient/ask')) return 'Consult form';
+  if (p.startsWith('/r/') || p.startsWith('/invite')) return 'Invite links';
+  if (p.startsWith('/card')) return 'Health card links';
+  if (p.startsWith('/call/')) return 'Call links';
+  return `App ${p.replace(/\/\d+(?=\/|$)/g, '/…')}`.slice(0, 60);
+}
+
+type VisitorRow = {
+  v: string; source: string | null; campaign: string | null; city: string | null; landing: string | null; landing_site: string | null;
+  phone: boolean | null; views: number; looked: boolean; signin_page: boolean; signed: boolean; pro_interest: boolean; pro_form: boolean;
+  first_at: string; uid: number | null; role: string | null; new_account: boolean | null; sent: boolean | null;
+};
+
+/** Devices that signed in to the same account are one person: their visits are joined, first visit first. */
+function byPerson(rows: VisitorRow[]): VisitorRow[] {
+  const m = new Map<string, VisitorRow>();
+  for (const r of [...rows].sort((a, b) => new Date(a.first_at).getTime() - new Date(b.first_at).getTime())) {
+    const key = r.uid ? `u${r.uid}` : `v${r.v}`;
+    const p = m.get(key);
+    if (!p) { m.set(key, { ...r }); continue; }
+    p.source ??= r.source; p.campaign ??= r.campaign; p.city ??= r.city;
+    p.phone = p.phone || r.phone; p.views += r.views;
+    p.looked ||= r.looked; p.signin_page ||= r.signin_page; p.signed ||= r.signed;
+    p.pro_interest ||= r.pro_interest; p.pro_form ||= r.pro_form;
+  }
+  return [...m.values()];
+}
+
+router.get('/visitors', async (req: Request, res: Response) => {
+  const days = [1, 7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
+  const since = istMidnight(days - 1);
+  const chartDays = days === 1 ? 7 : days;
+  const chartSince = istMidnight(chartDays - 1);
+
+  const rows = await sql`
+    WITH ev AS (
+      SELECT visitor_id AS v, created_at, event_type, path, site, source, campaign, city, user_id, user_agent, metadata
+      FROM page_events
+      WHERE created_at >= ${since} AND visitor_id IS NOT NULL AND (user_agent IS NULL OR user_agent !~* ${VISIT_BOT})
+    ),
+    link AS (
+      SELECT DISTINCT ON (pe.visitor_id) pe.visitor_id AS v, pe.user_id
+      FROM page_events pe
+      WHERE pe.user_id IS NOT NULL AND pe.visitor_id IN (SELECT v FROM ev)
+      ORDER BY pe.visitor_id, pe.created_at DESC
+    ),
+    pv AS (
+      SELECT v,
+        (array_agg(source ORDER BY created_at) FILTER (WHERE source IS NOT NULL))[1] AS source,
+        (array_agg(campaign ORDER BY created_at) FILTER (WHERE campaign IS NOT NULL))[1] AS campaign,
+        (array_agg(city ORDER BY created_at) FILTER (WHERE city IS NOT NULL))[1] AS city,
+        (array_agg(path ORDER BY created_at))[1] AS landing,
+        (array_agg(site ORDER BY created_at))[1] AS landing_site,
+        bool_or(user_agent ~* 'mobi|android|iphone|ipad') AS phone,
+        COUNT(*) FILTER (WHERE event_type IN ('page_view', 'web_view'))::int AS views,
+        bool_or((event_type = 'web_tap' AND metadata->>'kind' IN ('consult', 'video', 'find', 'doctor', 'patient_signup'))
+                OR path ~ '^/(patient/ask|dr/|find|doctors-in/|specialists/|consult-online)') AS looked,
+        bool_or(site IS DISTINCT FROM 'web' AND path ~ '^/(login|signup/patient)') AS signin_page,
+        bool_or(user_id IS NOT NULL) AS signed,
+        bool_or((site = 'web' AND path ~ '^/(doctors|pharmacy|labs)$')
+                OR (event_type = 'web_tap' AND metadata->>'kind' IN ('doctor_signup', 'clinic_signup', 'pharmacy_signup', 'lab_signup'))) AS pro_interest,
+        bool_or(site IS DISTINCT FROM 'web' AND path ~ '^/(register|org-register|signup/(pharmacy|lab))') AS pro_form,
+        MIN(created_at) AS first_at
+      FROM ev GROUP BY v
+    )
+    SELECT pv.*, u.id AS uid, u.role, (u.created_at >= ${since}) AS new_account,
+      (u.role = 'patient' AND (
+         EXISTS (SELECT 1 FROM care_requests c WHERE c.account_id = u.id AND c.created_at >= ${since})
+      OR EXISTS (SELECT 1 FROM booking_requests b WHERE b.account_id = u.id AND b.created_at >= ${since}))) AS sent
+    FROM pv LEFT JOIN link ON link.v = pv.v LEFT JOIN users u ON u.id = link.user_id` as unknown as VisitorRow[];
+
+  const daily = await sql`
+    WITH d AS (
+      SELECT DISTINCT to_char(created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day, visitor_id AS v
+      FROM page_events
+      WHERE created_at >= ${chartSince} AND visitor_id IS NOT NULL AND (user_agent IS NULL OR user_agent !~* ${VISIT_BOT})
+    ),
+    team AS (
+      SELECT DISTINCT pe.visitor_id AS v FROM page_events pe JOIN users u ON u.id = pe.user_id
+      WHERE pe.visitor_id IN (SELECT v FROM d) AND u.role <> 'patient' AND (u.role = 'superadmin' OR u.created_at < ${chartSince})
+    )
+    SELECT day, COUNT(*)::int AS visitors FROM d WHERE v NOT IN (SELECT v FROM team) GROUP BY day`;
+  const [first] = await sql`SELECT MIN(created_at) AS at FROM page_events WHERE visitor_id IS NOT NULL`;
+
+  // The team's own use is left out; a doctor who signed up in this period still counts.
+  const people = byPerson(rows).filter(r => !(r.role && r.role !== 'patient' && (r.role === 'superadmin' || !r.new_account)));
+  const patientStep = (r: VisitorRow) => (r.sent ? 5 : r.signed && r.role === 'patient' ? 4 : r.signin_page ? 3 : r.looked ? 2 : 1);
+  const proStep = (r: VisitorRow) => (r.role && r.role !== 'patient' ? 3 : r.pro_form ? 2 : r.pro_interest ? 1 : 0);
+  const patients = people.filter(r => !r.role || r.role === 'patient');
+  const pros = people.filter(r => r.role !== 'patient');
+  const atLeast = (list: VisitorRow[], step: (r: VisitorRow) => number, k: number) => list.filter(r => step(r) >= k).length;
+
+  type Group = { visitors: number; looked: number; signedIn: number; sent: number; proSignups: number };
+  const group = (key: (r: VisitorRow) => string | null) => {
+    const m = new Map<string, Group>();
+    for (const r of people) {
+      const k = key(r);
+      if (!k) continue;
+      const g = m.get(k) ?? { visitors: 0, looked: 0, signedIn: 0, sent: 0, proSignups: 0 };
+      g.visitors++;
+      if (r.role !== 'patient' && r.role) g.proSignups++;
+      else { const s = patientStep(r); if (s >= 2) g.looked++; if (s >= 4) g.signedIn++; if (s >= 5) g.sent++; }
+      m.set(k, g);
+    }
+    return [...m.entries()].map(([name, g]) => ({ name, ...g })).sort((a, b) => b.visitors - a.visitors || b.sent - a.sent);
+  };
+
+  const byDay = new Map(daily.map(d => [String(d.day), Number(d.visitors)]));
+  const chart: { day: string; visitors: number }[] = [];
+  for (let i = chartDays - 1; i >= 0; i--) {
+    const day = new Date(istMidnight(i).getTime() + 330 * 60_000).toISOString().slice(0, 10);
+    chart.push({ day, visitors: byDay.get(day) ?? 0 });
+  }
+
+  res.json({
+    days,
+    trackingSince: first?.at ?? null,
+    totals: {
+      visitors: people.length,
+      views: people.reduce((n, r) => n + (r.views || 0), 0),
+      phone: people.filter(r => r.phone).length,
+      newPatients: people.filter(r => r.role === 'patient' && r.new_account).length,
+      sent: people.filter(r => r.sent).length,
+    },
+    funnel: [
+      { key: 'visited', label: 'Visited Vyasa', count: patients.length },
+      { key: 'looked', label: 'Looked for a doctor', hint: 'Tapped Consult now / Find doctors, or opened a doctor page', count: atLeast(patients, patientStep, 2) },
+      { key: 'signin', label: 'Reached sign-in or sign-up', count: atLeast(patients, patientStep, 3) },
+      { key: 'signed', label: 'Signed in or made an account', count: atLeast(patients, patientStep, 4) },
+      { key: 'sent', label: 'Sent a consult request or booking', count: atLeast(patients, patientStep, 5) },
+    ],
+    proFunnel: [
+      { key: 'interest', label: 'Looked at the doctor / clinic / pharmacy / lab pages', count: atLeast(pros, proStep, 1) },
+      { key: 'form', label: 'Opened a sign-up form', count: atLeast(pros, proStep, 2) },
+      { key: 'joined', label: 'Made an account', count: atLeast(pros, proStep, 3) },
+    ],
+    sources: group(r => r.source || 'Direct'),
+    campaigns: group(r => r.campaign).slice(0, 10),
+    cities: group(r => r.city).slice(0, 12),
+    unknownCity: people.filter(r => !r.city).length,
+    pages: group(r => landingLabel(r.landing_site, r.landing)).slice(0, 10),
+    chart,
+  });
+});
+
 export default router;
 
 /** The few settings every app screen needs (no sign-in): the prelaunch date and whether Pro is on. */

@@ -710,6 +710,16 @@ router.get('/people/:id', async (req: Request, res: Response) => {
       }
       stats = [{ label: 'Activity', value: person.activityLabel }];
     }
+    // How they first found Vyasa: the earliest visit of any device they've used while signed in.
+    const [came] = await sql`
+      SELECT pe.source, pe.campaign, pe.city, pe.created_at FROM page_events pe
+      WHERE pe.visitor_id IN (SELECT DISTINCT visitor_id FROM page_events WHERE user_id = ${id} AND visitor_id IS NOT NULL)
+      ORDER BY pe.created_at LIMIT 1`;
+    if (came) {
+      const from = [came.source || 'Direct', came.campaign ? `“${came.campaign}”` : '', came.city ?? ''].filter(Boolean).join(' · ');
+      stats.push({ label: 'Came from', value: from });
+      ev.push({ at: came.created_at, kind: 'joined', text: `First visit to Vyasa · from ${from}` });
+    }
     ev.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
     const notes = await sql`

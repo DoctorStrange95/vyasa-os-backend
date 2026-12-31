@@ -902,6 +902,17 @@ export async function runMigrations() {
   await sql`CREATE INDEX IF NOT EXISTS idx_page_events_user ON page_events(user_id, created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_page_events_time ON page_events(created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_page_events_session ON page_events(session_id, created_at)`;
+  // Where visitors come from (CRM → Visitors). One anonymous visitor id is shared by the
+  // website and the app, so a visit can be followed to a sign-up. City is approximate —
+  // from the hosting edge (Vercel / Cloudflare), never GPS.
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS visitor_id TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS site TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS source TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS campaign TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS city TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS region TEXT`;
+  await sql`ALTER TABLE page_events ADD COLUMN IF NOT EXISTS country TEXT`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_page_events_visitor ON page_events(visitor_id, created_at) WHERE visitor_id IS NOT NULL`;
 
   // User feedback — any logged-in user submits (rating + note + optional screenshot),
   // shown by name in the SuperAdmin Feedback tab. Additive; not linked to any existing table.

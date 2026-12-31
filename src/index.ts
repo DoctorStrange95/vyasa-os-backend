@@ -750,12 +750,30 @@ app.post('/admin/users/:id/delete', requireSuperAdmin, async (req, res) => {
 
 // ─── Public event tracking (no auth — fires before login) ────────────────────
 
+const BOT_UA = /bot|crawl|spider|slurp|facebookexternalhit|headless|lighthouse|pingdom|uptime|preview/i;
+const text = (v: unknown, n: number): string | null => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
+// City / region / country come from the website's and app's edge helpers (Vercel, Cloudflare).
+const edge = (req: any, h: string): string | null => {
+  const v = req.headers[h];
+  if (typeof v !== 'string' || !v) return null;
+  try { return text(decodeURIComponent(v), 60); } catch { return text(v, 60); }
+};
+
 async function insertEvent(req: any, e: any) {
+  const ua = req.headers['user-agent'] ?? null;
+  const site = e.site === 'web' || e.site === 'app' ? e.site : null;
+  if (site === 'web' && ua && BOT_UA.test(ua)) return; // search-engine robots aren't visitors
+  const visitor = typeof e.visitor_id === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(e.visitor_id) ? e.visitor_id : null;
+  const city = edge(req, 'x-vy-city');
+  // Sent through an edge helper: the address is the helper's, not the visitor's — not kept.
+  const ip = req.headers['x-vy-edge'] ? null : (req.ip ?? null);
   await sql`
-    INSERT INTO page_events (event_type, metadata, ip_address, user_agent, user_id, user_name, role, clinic_id, path, session_id)
+    INSERT INTO page_events (event_type, metadata, ip_address, user_agent, user_id, user_name, role, clinic_id, path, session_id,
+                             visitor_id, site, source, campaign, city, region, country)
     VALUES (
-      ${e.event_type}, ${JSON.stringify(e.metadata ?? {})}, ${req.ip ?? null}, ${req.headers['user-agent'] ?? null},
-      ${e.user_id ?? null}, ${e.user_name ?? null}, ${e.role ?? null}, ${e.clinic_id ?? null}, ${e.path ?? null}, ${e.session_id ?? null}
+      ${String(e.event_type).slice(0, 40)}, ${JSON.stringify(e.metadata ?? {})}, ${ip}, ${ua},
+      ${e.user_id ?? null}, ${e.user_name ?? null}, ${e.role ?? null}, ${e.clinic_id ?? null}, ${text(e.path, 300)}, ${text(e.session_id, 60)},
+      ${visitor}, ${site}, ${text(e.source, 60)}, ${text(e.campaign, 80)}, ${city}, ${edge(req, 'x-vy-region')}, ${edge(req, 'x-vy-country')}
     )
   `;
 }
